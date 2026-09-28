@@ -8,6 +8,8 @@
 
   import { useCoreClient } from '#lib/core/context.js';
   import { i18n } from '#lib/i18n.js';
+  import { buildMergeSourceBadges } from '#lib/rooms/merge-source-badges.js';
+  import { mergedRooms } from '#lib/rooms/merged-rooms.svelte.js';
   import { roomSectionPath } from '#lib/rooms/permalink.js';
   import { useRoomList } from '#lib/rooms/room-list.svelte.js';
   import AppPageShell from '#lib/ui/primitives/AppPageShell.svelte';
@@ -16,9 +18,12 @@
   import '#lib/ui/primitives/form-control.css';
 
   import { formatDate, formatTime } from '../room/timeline-format';
+  import MessageSourceIndicator from '../room/MessageSourceIndicator.svelte';
   import Avatar from '#lib/ui/primitives/Avatar.svelte';
   import { MessageSearch } from './message-search.svelte.js';
   import {
+    resolveMergeRooms,
+    resolveMergeTarget,
     resolveRoomTarget,
     resolveSpaceRooms,
     resolveSpaceTarget,
@@ -37,10 +42,22 @@
   const roomList = useRoomList();
   const senders = new SenderDirectory(core);
 
+  // Merges have no real room_id, so merge: resolves through this candidate
+  // list instead of roomList.rooms. Shared by the query resolver and the
+  // autocomplete/chip-label lookups below.
+  let mergeCandidates = $derived(
+    mergedRooms.list.map((merge) => ({
+      id: merge.id,
+      name: merge.name,
+      childRoomIds: merge.children.map((child) => child.roomId),
+    }))
+  );
+
   const search = new MessageSearch(core, () => ({
     roomId: (value) => resolveRoomTarget(roomList.rooms, value),
     userId: (value) => resolveUserTarget(knownSenders(), value),
     spaceRooms: (value) => resolveSpaceRooms(roomList.rooms, value),
+    mergeRooms: (value) => resolveMergeRooms(mergeCandidates, value),
   }));
 
   search.query = page.url.searchParams.get('q') ?? '';
@@ -60,6 +77,11 @@
 
   let spaces = $derived(roomList.rooms.filter((room) => room.is_space && room.state === 'joined'));
 
+  // A merge's avatar is its primary child's, matching MergedRoomPage.
+  function mergeAvatar(primaryRoomId: string): string | null {
+    return roomList.rooms.find((room) => room.room_id === primaryRoomId)?.avatar_url ?? null;
+  }
+
   let suggestions = $derived(
     suggestionsOpen
       ? suggestionsFor(
@@ -77,6 +99,12 @@
               alias: space.canonical_alias,
               name: space.name,
               avatarUrl: space.avatar_url,
+            })),
+            merges: mergedRooms.list.map((merge) => ({
+              id: merge.id,
+              alias: null,
+              name: merge.name,
+              avatarUrl: mergeAvatar(merge.primary),
             })),
           },
           showOperatorList
@@ -147,6 +175,10 @@
       const spaceId = resolveSpaceTarget(roomList.rooms, chip.value);
       return spaceId === undefined ? chip.value : roomList.labelFor(spaceId);
     }
+    if (chip.operator === 'merge') {
+      const mergeId = resolveMergeTarget(mergeCandidates, chip.value);
+      return mergeId === undefined ? chip.value : (mergedRooms.merges[mergeId]?.name ?? chip.value);
+    }
     return chip.value;
   }
 
@@ -168,6 +200,22 @@
   let scopeSpaceId = $derived(
     spaceScopeToken ? resolveSpaceTarget(roomList.rooms, spaceScopeToken.value) : undefined
   );
+
+  // MessageIndex::search() already returns one globally ranked result set
+  // for a merge: filter, so a merge: chip switches to a flat rendering
+  // instead of the per-room-heading grouping below.
+  let mergeScopeToken = $derived(
+    field.chips.find((chip) => chip.operator === 'merge' && !chip.negated)
+  );
+  let flatResults = $derived(mergeScopeToken !== undefined);
+
+  let scopedMerge = $derived.by(() => {
+    if (!mergeScopeToken) return undefined;
+    const mergeId = resolveMergeTarget(mergeCandidates, mergeScopeToken.value);
+    return mergeId === undefined ? undefined : mergedRooms.merges[mergeId];
+  });
+
+  let sourceBadges = $derived(buildMergeSourceBadges(scopedMerge, roomList.rooms));
 
   function spaceTokenValue(space: (typeof spaces)[number]): string {
     const target = space.canonical_alias ?? space.name ?? space.room_id;
@@ -453,6 +501,40 @@
 
     <p class="announcement" role="status" aria-live="polite">{status}</p>
 
+    {#snippet hitRow(hit: SearchHitView)}
+      {@const snippet = snippetAround(hit.body, terms)}
+      {@const sourceBadge = sourceBadges.get(hit.room_id)}
+      <li>
+        <button class="hit-row" type="button" onclick={() => void openHit(hit)}>
+          <Avatar
+            id={hit.sender}
+            src={senders.identity(hit.sender).avatarUrl}
+            name={senders.identity(hit.sender).displayName}
+            size="small"
+          />
+          <span class="hit-text">
+            <span class="hit-meta">
+              {#if sourceBadge}
+                <MessageSourceIndicator badge={sourceBadge} />
+              {/if}
+              <span class="hit-sender">{senders.identity(hit.sender).displayName}</span>
+              <time datetime={new Date(hit.origin_server_ts).toISOString()}>
+                {formatDate(hit.origin_server_ts)}
+                {formatTime(hit.origin_server_ts)}
+              </time>
+            </span>
+            <span class="hit-body">
+              {#if snippet.clippedStart}…{/if}
+              {#each snippet.segments as segment, index (index)}
+                {#if segment.match}<mark>{segment.text}</mark>{:else}{segment.text}{/if}
+              {/each}
+              {#if snippet.clippedEnd}…{/if}
+            </span>
+          </span>
+        </button>
+      </li>
+    {/snippet}
+
     <div class="results">
       {#if !search.runnable}
         <p class="hint">{$i18n.t('search.hint')}</p>
@@ -474,42 +556,24 @@
         </div>
       {:else}
         <p class="count">{$i18n.t('search.count', { count: search.hits.length })}</p>
-        {#each search.groups as group (group.key)}
-          <section class="group">
-            <h2>{roomList.labelFor(group.roomId)}</h2>
-            <ul class="hit-list">
-              {#each group.hits as hit (hit.event_id)}
-                {@const snippet = snippetAround(hit.body, terms)}
-                <li>
-                  <button class="hit-row" type="button" onclick={() => void openHit(hit)}>
-                    <Avatar
-                      id={hit.sender}
-                      src={senders.identity(hit.sender).avatarUrl}
-                      name={senders.identity(hit.sender).displayName}
-                      size="small"
-                    />
-                    <span class="hit-text">
-                      <span class="hit-meta">
-                        <span class="hit-sender">{senders.identity(hit.sender).displayName}</span>
-                        <time datetime={new Date(hit.origin_server_ts).toISOString()}>
-                          {formatDate(hit.origin_server_ts)}
-                          {formatTime(hit.origin_server_ts)}
-                        </time>
-                      </span>
-                      <span class="hit-body">
-                        {#if snippet.clippedStart}…{/if}
-                        {#each snippet.segments as segment, index (index)}
-                          {#if segment.match}<mark>{segment.text}</mark>{:else}{segment.text}{/if}
-                        {/each}
-                        {#if snippet.clippedEnd}…{/if}
-                      </span>
-                    </span>
-                  </button>
-                </li>
-              {/each}
-            </ul>
-          </section>
-        {/each}
+        {#if flatResults}
+          <ul class="hit-list">
+            {#each search.hits as hit (hit.event_id)}
+              {@render hitRow(hit)}
+            {/each}
+          </ul>
+        {:else}
+          {#each search.groups as group (group.key)}
+            <section class="group">
+              <h2>{roomList.labelFor(group.roomId)}</h2>
+              <ul class="hit-list">
+                {#each group.hits as hit (hit.event_id)}
+                  {@render hitRow(hit)}
+                {/each}
+              </ul>
+            </section>
+          {/each}
+        {/if}
 
         {#if !search.exhausted}
           <div class="load-more">

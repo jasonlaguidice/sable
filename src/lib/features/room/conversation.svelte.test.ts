@@ -26,9 +26,24 @@ function item(eventId: string, sender: string): TimelineItemView {
 function setup(items: TimelineItemView[], userId: string, store: Partial<PersonaStore> = {}) {
   const sendMessage = vi.fn(() => Promise.resolve());
   const editMessage = vi.fn(() => Promise.resolve());
+  const retrySend = vi.fn();
+  const cancelSend = vi.fn();
+  const toggleReaction = vi.fn();
+  const votePoll = vi.fn();
+  const endPoll = vi.fn();
+  const redact = vi.fn();
   const core = {
     session: { user_id: userId },
-    commands: { sendMessage, editMessage },
+    commands: {
+      sendMessage,
+      editMessage,
+      retrySend,
+      cancelSend,
+      toggleReaction,
+      votePoll,
+      endPoll,
+      redact,
+    },
   } as unknown as CoreClient;
   const personas = {
     personas: [],
@@ -42,9 +57,53 @@ function setup(items: TimelineItemView[], userId: string, store: Partial<Persona
   return {
     sendMessage,
     editMessage,
+    retrySend,
+    cancelSend,
+    toggleReaction,
+    votePoll,
+    endPoll,
+    redact,
     conversation: new Conversation({ core, personas, timeline, roomId: () => ROOM }),
   };
 }
+
+const OTHER_ROOM = '!other:example.org';
+
+test('retrySend routes to the explicit room id it is given, not a fixed room', () => {
+  const { conversation, retrySend } = setup([], '@kris:example.org');
+  conversation.retrySend(OTHER_ROOM, 'transaction-1');
+  expect(retrySend).toHaveBeenCalledWith(OTHER_ROOM, 'transaction-1', null);
+});
+
+test('cancelSend routes to the explicit room id it is given', () => {
+  const { conversation, cancelSend } = setup([], '@kris:example.org');
+  conversation.cancelSend(OTHER_ROOM, 'transaction-1');
+  expect(cancelSend).toHaveBeenCalledWith(OTHER_ROOM, 'transaction-1', null);
+});
+
+test('toggleReaction routes to the explicit room id it is given', () => {
+  const { conversation, toggleReaction } = setup([], '@kris:example.org');
+  conversation.toggleReaction(OTHER_ROOM, '$event', '👍');
+  expect(toggleReaction).toHaveBeenCalledWith(OTHER_ROOM, '$event', '👍', null, null);
+});
+
+test('votePoll routes to the explicit room id it is given', () => {
+  const { conversation, votePoll } = setup([], '@kris:example.org');
+  conversation.votePoll(OTHER_ROOM, '$event', ['a']);
+  expect(votePoll).toHaveBeenCalledWith(OTHER_ROOM, '$event', ['a'], null);
+});
+
+test('endPoll routes to the explicit room id it is given', () => {
+  const { conversation, endPoll } = setup([], '@kris:example.org');
+  conversation.endPoll(OTHER_ROOM, '$event');
+  expect(endPoll).toHaveBeenCalledWith(OTHER_ROOM, '$event', null);
+});
+
+test('redact routes to the explicit room id it is given', () => {
+  const { conversation, redact } = setup([], '@kris:example.org');
+  conversation.redact(OTHER_ROOM, '$event', 'oops');
+  expect(redact).toHaveBeenCalledWith(OTHER_ROOM, '$event', 'oops', null);
+});
 
 test('a reply notifies the author it answers', async () => {
   const { conversation, sendMessage } = setup(
@@ -180,7 +239,7 @@ function scheduling() {
   return new Conversation({
     core,
     personas: { personas: [] } as unknown as PersonaStore,
-    timeline: { items: [] } as unknown as RoomTimeline,
+    timeline: { items: [] },
     roomId: () => ROOM,
     encrypted: () => true,
   });
@@ -205,4 +264,28 @@ test('with the preference off an encrypted room refuses the schedule instead of 
     'encrypted'
   );
   expect(scheduledQueue()).toHaveLength(0);
+});
+
+test('fetchMissingReplyDetails fetches each reply in its own item room', () => {
+  const fetchEventDetails = vi.fn(() => Promise.resolve());
+  const core = { session: { user_id: '@kris:example.org' }, commands: { fetchEventDetails } };
+  const reply = (eventId: string): TimelineItemView =>
+    ({
+      ...item(eventId, '@ana:example.org'),
+      in_reply_to: { event_id: '$parent', body: null },
+    }) as unknown as TimelineItemView;
+  const inChild = reply('$in-child');
+  const inTarget = reply('$in-target');
+  const conversation = new Conversation({
+    core: core as unknown as CoreClient,
+    personas: {} as PersonaStore,
+    timeline: { items: [inChild, inTarget] },
+    roomId: () => ROOM,
+    itemRoomId: (candidate) => (candidate === inChild ? OTHER_ROOM : undefined),
+  });
+
+  conversation.fetchMissingReplyDetails();
+
+  expect(fetchEventDetails).toHaveBeenCalledWith(OTHER_ROOM, '$in-child', null);
+  expect(fetchEventDetails).toHaveBeenCalledWith(ROOM, '$in-target', null);
 });

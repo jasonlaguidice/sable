@@ -11,7 +11,9 @@ import { applyDiffs } from '#src/transport';
 import { bufferSubscription } from '#lib/core/buffered-subscription.js';
 import type { CoreClient } from '#lib/core/client.svelte.js';
 
+import { mergeUnread, type MergeUnreadSource } from './merge-unread.js';
 import { readRoomListSnapshot, writeRoomListSnapshot } from './room-list-snapshot.js';
+import type { UnreadCount } from './spaces.js';
 import {
   type NotificationModeResolver,
   roomNotifications,
@@ -118,6 +120,9 @@ export class RoomList {
     this.notificationModeIsLoading(room.room_id)
       ? { unread: 0, highlight: 0, marked: room.marked_unread, notifying: 0 }
       : roomUnread(room, this.notificationMode(room.room_id));
+
+  readonly unreadForMerge = (merge: MergeUnreadSource): UnreadCount =>
+    mergeUnread(merge, (roomId) => this.byId(roomId), this.unreadFor);
 
   readonly notificationsFor: RoomUnread = (room) =>
     this.notificationModeIsLoading(room.room_id)

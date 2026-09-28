@@ -18,6 +18,7 @@ export interface SuggestionSources {
   rooms: SuggestionRoom[];
   senders: SuggestionSender[];
   spaces?: SuggestionRoom[];
+  merges?: SuggestionRoom[];
 }
 
 const ATTACHMENT_VALUES = ['image', 'video', 'audio', 'file', 'link'];
@@ -25,6 +26,7 @@ const ATTACHMENT_VALUES = ['image', 'video', 'audio', 'file', 'link'];
 const OPERATOR_HINTS: Record<SearchOperator, string> = {
   in: 'room',
   space: 'space',
+  merge: 'merge',
   from: 'sender',
   mentions: 'pings a user',
   has: 'attachment',
@@ -87,14 +89,17 @@ export function suggestionsFor(
 
   if (!partial.hasColon) {
     if (partial.operator === '' && !includeOperatorList) return [];
-    return SEARCH_OPERATORS.filter((operator) => operator.startsWith(partial.operator))
-      .map((operator) => ({
+    // Unlike the value lists below, which can be arbitrarily large and are
+    // capped at MAX_SUGGESTIONS, SEARCH_OPERATORS is small and fixed, so
+    // it's never truncated.
+    return SEARCH_OPERATORS.filter((operator) => operator.startsWith(partial.operator)).map(
+      (operator) => ({
         id: `operator:${operator}`,
         label: `${operator}:`,
         detail: OPERATOR_HINTS[operator],
         insert: `${partial.negated}${operator}:`,
-      }))
-      .slice(0, MAX_SUGGESTIONS);
+      })
+    );
   }
 
   const operator = partial.operator as SearchOperator;
@@ -136,6 +141,20 @@ export function suggestionsFor(
             label: space.name ?? target,
             detail: space.alias,
             avatarUrl: space.avatarUrl,
+            insert: `${prefix}${quoteIfNeeded(target)} `,
+          };
+        })
+        .slice(0, MAX_SUGGESTIONS);
+
+    case 'merge':
+      return (sources.merges ?? [])
+        .filter((merge) => partial.value === '' || matches(merge.name ?? '', partial.value))
+        .map((merge) => {
+          const target = merge.name ?? merge.id;
+          return {
+            id: `merge:${merge.id}`,
+            label: merge.name ?? target,
+            avatarUrl: merge.avatarUrl,
             insert: `${prefix}${quoteIfNeeded(target)} `,
           };
         })

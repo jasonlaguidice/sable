@@ -21,7 +21,17 @@ import { readRecent, writeRecent } from '#lib/emoji/recent-packs.svelte.js';
 import { adoptRecentReactions, recentReactionEntries } from '#lib/emoji/recents.svelte.js';
 import { SpaceSidebar } from '#lib/spaces/sidebar-layout.svelte.js';
 
-import { draftsDocument, recentEmojiDocument, workspaceDocument } from './sync-documents';
+import { mergedRooms } from '#lib/rooms/merged-rooms.svelte.js';
+
+import { preferences } from './preferences.svelte';
+import {
+  draftsDocument,
+  mergedRoomsDocument,
+  recentEmojiDocument,
+  scheduledDocument,
+  settingsDocument,
+  workspaceDocument,
+} from './sync-documents';
 
 const gif = {
   id: 'abc',
@@ -140,5 +150,77 @@ describe('the recent emoji document', () => {
   it('reads what an older client wrote as pairs', () => {
     expect(recentEmojiDocument.adopt({ recent_emoji: [['🐈', 3]] })).toBe(true);
     expect(recentReactionEntries()).toEqual([{ emoji: '🐈', total: 3 }]);
+  });
+});
+
+describe('per-document sync gating', () => {
+  // The bug: every document shared one gate, !preferences.settingsSync,
+  // around accountSync.start(), so merges, scheduled messages, and drafts
+  // never persisted without the unrelated "Sync settings across devices"
+  // preference on. Now the gate applies only to genuinely optional
+  // documents; content documents stay unconditionally enabled.
+  const settingsSyncBefore = preferences.settingsSync;
+
+  afterEach(() => {
+    preferences.settingsSync = settingsSyncBefore;
+  });
+
+  it('gates settings/workspace/recent-emoji behind settingsSync, on and off', () => {
+    preferences.settingsSync = false;
+    expect(settingsDocument.enabled?.()).toBe(false);
+    expect(workspaceDocument(new SpaceSidebar()).enabled?.()).toBe(false);
+    expect(recentEmojiDocument.enabled?.()).toBe(false);
+
+    preferences.settingsSync = true;
+    expect(settingsDocument.enabled?.()).toBe(true);
+    expect(workspaceDocument(new SpaceSidebar()).enabled?.()).toBe(true);
+    expect(recentEmojiDocument.enabled?.()).toBe(true);
+  });
+
+  it('never gates scheduled messages or merges on settingsSync, since they have no other home', () => {
+    preferences.settingsSync = false;
+
+    expect(scheduledDocument.enabled?.() ?? true).toBe(true);
+    expect(mergedRoomsDocument.enabled?.() ?? true).toBe(true);
+  });
+
+  it('drafts gate on their own syncDrafts preference, independent of settingsSync', () => {
+    preferences.settingsSync = false;
+    expect(draftsDocument.enabled?.()).toBe(true);
+  });
+});
+
+describe('the merged rooms document', () => {
+  afterEach(() => {
+    mergedRooms.replace({});
+  });
+
+  it('survives its own snapshot -> real JSON round-trip -> adopt cycle, as a reload would', () => {
+    mergedRooms.createMerge('Jane Doe', ['!a:example.org', '!b:example.org'], '!a:example.org');
+
+    const { content } = mergedRoomsDocument.snapshot();
+    // A real reload doesn't hand `adopt` the live snapshot object back; it
+    // goes over the wire as JSON first. Round-tripping through JSON here is
+    // deliberate, distinguishing "this survives a reload" from "this
+    // object happens to satisfy its own parser," and surfacing a `$state`
+    // proxy serializing strangely, which a same-process handoff never would.
+    const wireContent = JSON.parse(JSON.stringify(content)) as unknown;
+
+    // Simulate the fresh, empty state a real page load starts from, before
+    // `AccountSync`'s own initial pull calls `adopt` with what the server
+    // actually holds.
+    mergedRooms.replace({});
+    expect(mergedRooms.list).toHaveLength(0);
+
+    expect(mergedRoomsDocument.adopt(wireContent)).toBe(true);
+
+    expect(mergedRooms.list).toHaveLength(1);
+    const restored = mergedRooms.list[0];
+    expect(restored.name).toBe('Jane Doe');
+    expect(restored.primary).toBe('!a:example.org');
+    expect(restored.children.map((child) => child.roomId)).toEqual([
+      '!a:example.org',
+      '!b:example.org',
+    ]);
   });
 });

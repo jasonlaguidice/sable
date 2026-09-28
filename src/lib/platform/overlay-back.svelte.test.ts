@@ -8,6 +8,7 @@ import * as fakeHistory from './overlay-back-history.test.svelte.js';
 vi.mock('$app/navigation', () => ({ goto: fakeHistory.goto }));
 vi.mock('$app/state', () => ({ page: fakeHistory.pageStub }));
 
+import { overlayHistorySettled } from './overlay-back.svelte.js';
 import Harness from './OverlayBackHarness.test.svelte';
 
 async function settle(): Promise<void> {
@@ -88,4 +89,26 @@ test('closing from inside pops the entries it pushed, and no more', async () => 
   await settle();
 
   expect(fakeHistory.entries()).toBe(1);
+});
+
+test('history settles only once a torn-down overlay has popped its entries', async () => {
+  const component = mount(Harness, {
+    target: document.body,
+    props: { open: true, nested: true, onClose: vi.fn() },
+  });
+  await settle();
+  expect(fakeHistory.entries()).toBe(3);
+
+  const popEvents = vi.fn();
+  addEventListener('popstate', popEvents);
+  void unmount(component);
+  await overlayHistorySettled();
+  removeEventListener('popstate', popEvents);
+
+  expect(fakeHistory.entries()).toBe(1);
+  expect(popEvents).toHaveBeenCalledOnce();
+});
+
+test('history is already settled when no overlay has released an entry', async () => {
+  await expect(overlayHistorySettled()).resolves.toBeUndefined();
 });

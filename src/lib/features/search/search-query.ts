@@ -3,6 +3,7 @@ import type { SearchAttachment, SearchFilter } from '#src/generated/protocol';
 export type SearchOperator =
   | 'in'
   | 'space'
+  | 'merge'
   | 'from'
   | 'mentions'
   | 'has'
@@ -29,6 +30,7 @@ export interface ParsedQuery {
 export const SEARCH_OPERATORS: readonly SearchOperator[] = [
   'in',
   'space',
+  'merge',
   'from',
   'mentions',
   'has',
@@ -130,6 +132,7 @@ export interface QueryResolvers {
   roomId: (value: string) => string | undefined;
   userId: (value: string) => string | undefined;
   spaceRooms: (value: string) => string[] | undefined;
+  mergeRooms: (value: string) => string[] | undefined;
 }
 
 export interface ResolvedQuery {
@@ -164,6 +167,12 @@ export function toSearchFilter(parsed: ParsedQuery, resolve: QueryResolvers): Re
       }
       case 'space': {
         const roomIds = resolve.spaceRooms(token.value);
+        if (roomIds) (token.negated ? filter.not_rooms : filter.rooms).push(...roomIds);
+        else unresolved.push(token);
+        break;
+      }
+      case 'merge': {
+        const roomIds = resolve.mergeRooms(token.value);
         if (roomIds) (token.negated ? filter.not_rooms : filter.rooms).push(...roomIds);
         else unresolved.push(token);
         break;

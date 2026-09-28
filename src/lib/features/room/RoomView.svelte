@@ -41,6 +41,8 @@
     roomPathParamFromId,
     useRoomList,
   } from '#lib/rooms/room-list.svelte.js';
+  import { mentionCount as accountMentionCount } from '#lib/rooms/merge-mention-count.js';
+  import { mergedRooms } from '#lib/rooms/merged-rooms.svelte.js';
   import { RoomMemberLoader } from '#lib/rooms/room-members.svelte.js';
   import { activeRoomTimeline } from '#lib/rooms/timeline.svelte.js';
   import ScheduledMessages from '#lib/features/composer/ScheduledMessages.svelte';
@@ -71,6 +73,7 @@
   import RoomReadReceipts from './RoomReadReceipts.svelte';
   import RoomSettingsDialog from './RoomSettingsDialog.svelte';
   import TimelineList from './TimelineList.svelte';
+  import { typingLabel as formatTypingLabel } from './TypingIndicator.svelte';
   import MediaViewer, { type MediaItem } from './MediaViewer.svelte';
   import { timelineMediaItems } from './media-items.js';
   import { parsePowerLevelTags, type PowerLevelTagMap } from './settings/power-level-tags.js';
@@ -270,9 +273,7 @@
     void abbreviations.load(resolvedRoomId, key === '' ? [] : key.split(','));
   });
   let mentionCount = $derived(
-    roomList.rooms
-      .filter((room) => room.state === 'joined' && !room.is_space)
-      .reduce((total, room) => total + roomList.notificationsFor(room).highlight, 0)
+    accountMentionCount(roomList.rooms, roomList.notificationsFor, mergedRooms.merges)
   );
   let pageTitle = $derived(
     mentionCount > 0 ? `(${mentionCount}) ${roomName} - Sable` : `${roomName} - Sable`
@@ -280,22 +281,11 @@
   const sidePanels = createMediaQuery(BREAKPOINTS.sidePanels);
   let desktop = $derived(sidePanels.matches);
   let typingUserIds = $derived(roomList.typingUserIds(resolvedRoomId));
-  let typingLabel = $derived.by(() => {
-    if (preferences.hideTypingIndicators || typingUserIds.length === 0) return null;
-    const names = typingUserIds.slice(0, 3).map(memberDisplayName);
-    if (names.some((name) => name === null)) return $i18n.t('timeline.unknownTyping');
-    if (names.length === 1) return $i18n.t('timeline.oneTyping', { name: names[0] });
-    if (names.length === 2)
-      return $i18n.t('timeline.twoTyping', { name1: names[0], name2: names[1] });
-    if (names.length === 3 && typingUserIds.length === 3) {
-      return $i18n.t('timeline.threeTyping', { name1: names[0], name2: names[1], name3: names[2] });
-    }
-    return $i18n.t('timeline.manyTyping', {
-      name1: names[0],
-      name2: names[1],
-      count: typingUserIds.length - 2,
-    });
-  });
+  let typingLabel = $derived(
+    preferences.hideTypingIndicators
+      ? null
+      : formatTypingLabel(typingUserIds.map(memberDisplayName), $i18n.t)
+  );
 
   $effect(() => {
     void resolvedRoomId;
@@ -786,9 +776,15 @@
           onCancelSend={conversation.cancelSend}
           onToggleReaction={conversation.toggleReaction}
           onDelete={conversation.redact}
-          onReply={conversation.reply}
+          onReply={(roomId, eventId) => {
+            void roomId;
+            conversation.reply(eventId);
+          }}
           onOpenThread={openThread}
-          onEdit={conversation.edit}
+          onEdit={(roomId, eventId, body, html, mediaCaption) => {
+            void roomId;
+            conversation.edit(eventId, body, html, mediaCaption);
+          }}
           roomId={resolvedRoomId}
           members={memberLoader.members}
           onJumpToEvent={jumpToEvent}
@@ -845,7 +841,9 @@
               {roomName}
               readOnly={permissions ? !permissions.can_post : false}
               encrypted={resolvedRoom?.encrypted ?? null}
-              onDeleteEdited={conversation.redact}
+              onDeleteEdited={(eventId, reason) => {
+                conversation.redact(resolvedRoomId, eventId, reason);
+              }}
               onEditLast={conversation.editLast}
             />
           {/key}

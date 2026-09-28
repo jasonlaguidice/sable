@@ -30,6 +30,7 @@
       sourcePack?: import('#src/generated/protocol').ImageSourcePackView | null
     ) => void;
     onToggleReaction?: (
+      roomId: string,
       eventId: string,
       key: string,
       sourcePack?: import('#src/generated/protocol').ImageSourcePackView | null
@@ -102,7 +103,7 @@
             press.fired = false;
             return;
           }
-          if (eventId) onToggleReaction?.(eventId, reaction.key);
+          if (eventId) onToggleReaction?.(roomId, eventId, reaction.key);
         }}
         oncontextmenu={mouseContextMenu((event) => {
           openDetails(event, index);

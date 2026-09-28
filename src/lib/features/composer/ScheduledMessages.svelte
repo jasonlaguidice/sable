@@ -13,25 +13,31 @@
 
   interface Props {
     roomId: string;
+    // Fetch all child scheduled sends then filter client side
+    roomIds?: readonly string[];
   }
 
-  let { roomId }: Props = $props();
+  let { roomId, roomIds }: Props = $props();
 
   const core = useCoreClient();
   let remote = $state.raw<ScheduledMessageView[]>([]);
   let expanded = $state(false);
 
-  let local = $derived(queueFor(roomId));
+  let local = $derived(roomIds ? roomIds.flatMap((id) => queueFor(id)) : queueFor(roomId));
   let total = $derived(remote.length + local.length);
 
   $effect(() => {
+    const merged = roomIds;
     const room = roomId;
     let alive = true;
 
     void core.commands
-      .scheduledMessages(room)
+      .scheduledMessages(merged ? null : room)
       .then((messages) => {
-        if (alive) remote = messages ?? [];
+        if (!alive) return;
+        remote = merged
+          ? (messages ?? []).filter((message) => merged.includes(message.room_id))
+          : (messages ?? []);
       })
       .catch((error: unknown) => {
         console.debug('[sable composer] scheduled messages unavailable', error);

@@ -225,8 +225,14 @@
       onRequestHistory={requestHistory}
       onRequestFuture={requestFuture}
       onRead={markRead}
-      onReply={conversation.reply}
-      onEdit={conversation.edit}
+      onReply={(itemRoomId, eventId) => {
+        void itemRoomId;
+        conversation.reply(eventId);
+      }}
+      onEdit={(itemRoomId, eventId, body, html, mediaCaption) => {
+        void itemRoomId;
+        conversation.edit(eventId, body, html, mediaCaption);
+      }}
       onDelete={conversation.redact}
       onToggleReaction={conversation.toggleReaction}
       onVotePoll={conversation.votePoll}
@@ -244,7 +250,9 @@
         threadRoot={rootEventId}
         {roomName}
         {readOnly}
-        onDeleteEdited={conversation.redact}
+        onDeleteEdited={(eventId, reason) => {
+          conversation.redact(roomId, eventId, reason);
+        }}
         onEditLast={conversation.editLast}
       />
     </div>

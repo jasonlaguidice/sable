@@ -3,16 +3,28 @@
 import { createRawSnippet, mount, tick, unmount } from 'svelte';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
-import type { TimelineItemView } from '#src/generated/protocol';
+import type { MemberView, TimelineItemView, UrlPreviewView } from '#src/generated/protocol';
 import type { CoreClient } from '#lib/core/client.svelte.js';
 import { RoomTimeline } from '#lib/rooms/timeline.svelte.js';
+import { preferences } from '#lib/settings/preferences.svelte.js';
 
 import { TIMELINE_LAYOUT } from './timeline-layout';
 
 vi.mock('#lib/core/context.js');
+
+import { core as baseCore } from '#lib/core/__mocks__/context.js';
+
+const core = Object.assign(baseCore, {
+  eventSource: vi.fn((): Promise<string> => Promise.resolve('{}')),
+  urlPreview: vi.fn((): Promise<UrlPreviewView | null> => Promise.resolve(null)),
+});
 vi.mock('#lib/rooms/room-list.svelte.js', () => ({ useRoomList: () => ({ rooms: [] }) }));
 vi.mock('#lib/personas/personas.svelte.js', () => ({
   usePersonaStore: () => ({ personas: [], load: () => Promise.resolve() }),
+}));
+vi.mock('#lib/rooms/presence.svelte.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('#lib/rooms/presence.svelte.js')>()),
+  usePresenceStore: () => ({ get: () => null, peek: () => null }),
 }));
 
 import TimelineListHarness from './TimelineListHarness.test.svelte';
@@ -113,6 +125,20 @@ function hiddenItem(id: string): TimelineItemView {
       avatar: null,
     },
   };
+}
+
+// Opens a row's context menu and runs "View source", since `onViewSource`
+// calls `core.commands.eventSource(roomId, eventId)` directly with the
+// roomId `TimelineItem` received.
+async function viewSource(message: Element): Promise<void> {
+  message.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  await tick();
+  const row = Array.from(document.querySelectorAll('.menu-item')).find((node) =>
+    node.textContent.includes('View source')
+  );
+  if (!(row instanceof HTMLElement)) throw new Error('"View source" menu row not found');
+  row.click();
+  await tick();
 }
 
 async function runAnimationFrames(): Promise<void> {
@@ -1768,5 +1794,562 @@ test('stops rendering the read marker once the reader is following live', async 
 
   expect(document.querySelector('.unread')).toBeNull();
   expect(document.querySelector('[data-item-id="arrival"]')).not.toBeNull();
+  await unmount(instance);
+});
+
+test('without itemRoomIds, every item resolves to the plain roomId prop unchanged', async () => {
+  const roomTimeline = timeline();
+  roomTimeline.items = [item('only')];
+  const instance = mount(TimelineListHarness, {
+    target: document.body,
+    props: {
+      list: {
+        timeline: roomTimeline,
+        roomId: '!real:example.org',
+        onRequestHistory: () => Promise.resolve(true),
+        onRequestFuture: async () => {},
+        onRead: async () => {},
+      },
+    },
+  });
+
+  viewport();
+  await tick();
+  await runAnimationFrames();
+
+  const message = document.querySelector('.message');
+  if (!message) throw new Error('message row not rendered');
+  await viewSource(message);
+
+  expect(core.eventSource).toHaveBeenLastCalledWith('!real:example.org', '$only');
+  await unmount(instance);
+});
+
+test('resolves each item roomId from itemRoomIds in a merged timeline', async () => {
+  const roomTimeline = timeline();
+  const itemA = item('a');
+  const itemB = item('b');
+  roomTimeline.items = [itemA, itemB];
+  const itemRoomIds = new WeakMap<TimelineItemView, string>([
+    [itemA, '!roomA:example.org'],
+    [itemB, '!roomB:example.org'],
+  ]);
+  const instance = mount(TimelineListHarness, {
+    target: document.body,
+    props: {
+      list: {
+        timeline: roomTimeline,
+        itemRoomIds,
+        onRequestHistory: () => Promise.resolve(true),
+        onRequestFuture: async () => {},
+        onRead: async () => {},
+      },
+    },
+  });
+
+  viewport();
+  await tick();
+  await runAnimationFrames();
+
+  const rows = document.querySelectorAll('.message');
+  expect(rows).toHaveLength(2);
+
+  await viewSource(rows[0]);
+  expect(core.eventSource).toHaveBeenLastCalledWith('!roomA:example.org', '$a');
+
+  await viewSource(rows[1]);
+  expect(core.eventSource).toHaveBeenLastCalledWith('!roomB:example.org', '$b');
+
+  await unmount(instance);
+});
+
+test('shows the pin action for both a merged row and a real single-room row', async () => {
+  // The pin action is available for both a merged row and a real
+  // single-room row, keyed by this item's own per-item roomId (itemRoomIds).
+  const roomTimeline = timeline();
+  const itemA = item('a');
+  roomTimeline.items = [itemA];
+  const itemRoomIds = new WeakMap<TimelineItemView, string>([[itemA, '!roomA:example.org']]);
+  const merged = mount(TimelineListHarness, {
+    target: document.body,
+    props: {
+      list: {
+        timeline: roomTimeline,
+        itemRoomIds,
+        onRequestHistory: () => Promise.resolve(true),
+        onRequestFuture: async () => {},
+        onRead: async () => {},
+      },
+    },
+  });
+
+  viewport();
+  await tick();
+  await runAnimationFrames();
+
+  const mergedRow = document.querySelector('.message');
+  if (!mergedRow) throw new Error('message was not rendered');
+  mergedRow.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  await tick();
+  expect(document.querySelector('.menu-surface')?.textContent).toContain('Pin message');
+
+  await unmount(merged);
+
+  const single = mount(TimelineListHarness, {
+    target: document.body,
+    props: {
+      list: {
+        timeline: roomTimeline,
+        roomId: '!roomA:example.org',
+        onRequestHistory: () => Promise.resolve(true),
+        onRequestFuture: async () => {},
+        onRead: async () => {},
+      },
+    },
+  });
+
+  viewport();
+  await tick();
+  await runAnimationFrames();
+
+  const singleRow = document.querySelector('.message');
+  if (!singleRow) throw new Error('message was not rendered');
+  singleRow.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  await tick();
+  expect(document.querySelector('.menu-surface')?.textContent).toContain('Pin message');
+
+  await unmount(single);
+});
+
+test('a same-sender run does not collapse across a merged room boundary', async () => {
+  const roomTimeline = timeline();
+  // Same sender and timestamp, so isCollapsed() alone would ordinarily
+  // group these two into one, hiding the second row's own header (and with
+  // it its source badge and per-item roomId-driven actions).
+  const itemA = item('a');
+  const itemB = item('b');
+  roomTimeline.items = [itemA, itemB];
+  const itemRoomIds = new WeakMap<TimelineItemView, string>([
+    [itemA, '!roomA:example.org'],
+    [itemB, '!roomB:example.org'],
+  ]);
+  const instance = mount(TimelineListHarness, {
+    target: document.body,
+    props: {
+      list: {
+        timeline: roomTimeline,
+        itemRoomIds,
+        onRequestHistory: () => Promise.resolve(true),
+        onRequestFuture: async () => {},
+        onRead: async () => {},
+      },
+    },
+  });
+
+  viewport();
+  await tick();
+  await runAnimationFrames();
+
+  const rows = document.querySelectorAll('.window-rows > .item');
+  expect(rows).toHaveLength(2);
+  expect(rows[1].classList.contains('collapsed')).toBe(false);
+  expect(rows[1].querySelector('header')).not.toBeNull();
+
+  await unmount(instance);
+});
+
+test('a same-sender run inside one child room still collapses as usual', async () => {
+  const roomTimeline = timeline();
+  const itemA = item('a');
+  const itemB = item('b');
+  roomTimeline.items = [itemA, itemB];
+  const itemRoomIds = new WeakMap<TimelineItemView, string>([
+    [itemA, '!roomA:example.org'],
+    [itemB, '!roomA:example.org'],
+  ]);
+  const instance = mount(TimelineListHarness, {
+    target: document.body,
+    props: {
+      list: {
+        timeline: roomTimeline,
+        itemRoomIds,
+        onRequestHistory: () => Promise.resolve(true),
+        onRequestFuture: async () => {},
+        onRead: async () => {},
+      },
+    },
+  });
+
+  viewport();
+  await tick();
+  await runAnimationFrames();
+
+  const rows = document.querySelectorAll('.window-rows > .item');
+  expect(rows).toHaveLength(2);
+  expect(rows[1].classList.contains('collapsed')).toBe(true);
+
+  await unmount(instance);
+});
+
+test('badges each row from sourceBadges, joined through the resolved roomId', async () => {
+  const roomTimeline = timeline();
+  const itemA = item('a');
+  const itemB = item('b');
+  roomTimeline.items = [itemA, itemB];
+  const itemRoomIds = new WeakMap<TimelineItemView, string>([
+    [itemA, '!roomA:example.org'],
+    [itemB, '!roomB:example.org'],
+  ]);
+  // icon is normally an mxc:// URI, which would route through MediaImage's
+  // fetchMedia (unmocked here). A plain URL dodges that since only
+  // title/encrypted-class are asserted below.
+  const sourceBadges = new Map([
+    ['!roomA:example.org', { icon: 'https://example.org/a.png', name: 'Room A', encrypted: true }],
+    ['!roomB:example.org', { icon: 'https://example.org/b.png', name: 'Room B', encrypted: false }],
+  ]);
+  const instance = mount(TimelineListHarness, {
+    target: document.body,
+    props: {
+      list: {
+        timeline: roomTimeline,
+        itemRoomIds,
+        sourceBadges,
+        onRequestHistory: () => Promise.resolve(true),
+        onRequestFuture: async () => {},
+        onRead: async () => {},
+      },
+    },
+  });
+
+  viewport();
+  await tick();
+  await runAnimationFrames();
+
+  const badges = document.querySelectorAll('.message-source');
+  expect(badges).toHaveLength(2);
+  expect(badges[0].getAttribute('title')).toBe('Room A');
+  expect(badges[1].getAttribute('title')).toBe('Room B');
+  expect(document.querySelectorAll('.message-encrypted')).toHaveLength(1);
+  expect(document.querySelectorAll('.message-unencrypted')).toHaveLength(1);
+
+  await unmount(instance);
+});
+
+test('a real single-room timeline never shows a source badge, even if sourceBadges is passed', async () => {
+  const roomTimeline = timeline();
+  roomTimeline.items = [item('only')];
+  const instance = mount(TimelineListHarness, {
+    target: document.body,
+    props: {
+      list: {
+        timeline: roomTimeline,
+        roomId: '!real:example.org',
+        // itemRoomIds is absent, so sourceBadge resolves to null before
+        // reaching Avatar. icon's value is inert here, kept as mxc:// anyway.
+        sourceBadges: new Map([
+          ['!real:example.org', { icon: 'mxc://example.org/x', name: 'x', encrypted: null }],
+        ]),
+        onRequestHistory: () => Promise.resolve(true),
+        onRequestFuture: async () => {},
+        onRead: async () => {},
+      },
+    },
+  });
+
+  viewport();
+  await tick();
+  await runAnimationFrames();
+
+  expect(document.querySelector('.message-source')).toBeNull();
+  await unmount(instance);
+});
+
+// --- The eight per-item action callbacks resolve each item's own roomId
+// via itemRoomIds. TimelineItem.svelte.test.ts covers every action's own
+// routing in isolation; these two confirm TimelineList itself wires the
+// per-item resolution through for a real interactive action (reply) and
+// that the plain single-room path (no itemRoomIds) is unaffected.
+
+test('a reply in a merged timeline carries the replied-to message own roomId', async () => {
+  const roomTimeline = timeline();
+  const itemA = item('a');
+  const itemB = item('b');
+  roomTimeline.items = [itemA, itemB];
+  const itemRoomIds = new WeakMap<TimelineItemView, string>([
+    [itemA, '!roomA:example.org'],
+    [itemB, '!roomB:example.org'],
+  ]);
+  const onReply = vi.fn();
+  const instance = mount(TimelineListHarness, {
+    target: document.body,
+    props: {
+      list: {
+        timeline: roomTimeline,
+        itemRoomIds,
+        onReply,
+        onRequestHistory: () => Promise.resolve(true),
+        onRequestFuture: async () => {},
+        onRead: async () => {},
+      },
+    },
+  });
+
+  viewport();
+  await tick();
+  await runAnimationFrames();
+
+  const rows = document.querySelectorAll('.message');
+  rows[1].dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  await tick();
+  const replyRow = Array.from(document.querySelectorAll('.menu-item')).find((node) =>
+    node.textContent.includes('Reply')
+  );
+  if (!(replyRow instanceof HTMLElement)) throw new Error('"Reply" menu row not found');
+  replyRow.click();
+
+  expect(onReply).toHaveBeenCalledWith('!roomB:example.org', '$b');
+  await unmount(instance);
+});
+
+test('a reply in a real single-room timeline carries the plain roomId prop', async () => {
+  const roomTimeline = timeline();
+  roomTimeline.items = [item('only')];
+  const onReply = vi.fn();
+  const instance = mount(TimelineListHarness, {
+    target: document.body,
+    props: {
+      list: {
+        timeline: roomTimeline,
+        roomId: '!real:example.org',
+        onReply,
+        onRequestHistory: () => Promise.resolve(true),
+        onRequestFuture: async () => {},
+        onRead: async () => {},
+      },
+    },
+  });
+
+  viewport();
+  await tick();
+  await runAnimationFrames();
+
+  const row = document.querySelector('.message');
+  if (!row) throw new Error('message row not rendered');
+  row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  await tick();
+  const replyRow = Array.from(document.querySelectorAll('.menu-item')).find((node) =>
+    node.textContent.includes('Reply')
+  );
+  if (!(replyRow instanceof HTMLElement)) throw new Error('"Reply" menu row not found');
+  replyRow.click();
+
+  expect(onReply).toHaveBeenCalledWith('!real:example.org', '$only');
+  await unmount(instance);
+});
+
+function linkItem(id: string, url: string): TimelineItemView {
+  const html = `<a href="${url}">${url}</a>`;
+  return {
+    ...item(id),
+    content: { kind: 'message', body: url, html, emote: false, notice: false, edited: false },
+  };
+}
+
+function member(userId: string, displayName: string): MemberView {
+  return {
+    user_id: userId,
+    display_name: displayName,
+    avatar_url: null,
+    power_level: 0,
+    membership: 'join',
+    member_ts: null,
+    kicked: false,
+    service: false,
+  };
+}
+
+test("encryptedFor resolves each merged row's link-preview consent from its own room", async () => {
+  const urlPreviews = preferences.urlPreviews;
+  const encryptedUrlPreviews = preferences.encryptedUrlPreviews;
+  preferences.urlPreviews = true;
+  preferences.encryptedUrlPreviews = false;
+  core.urlPreview.mockClear();
+  const roomTimeline = timeline();
+  const plain = linkItem('a', 'https://example.org/plain-room-link');
+  const secret = linkItem('b', 'https://example.org/encrypted-room-link');
+  roomTimeline.items = [plain, secret];
+  const itemRoomIds = new WeakMap<TimelineItemView, string>([
+    [plain, '!plain:example.org'],
+    [secret, '!secret:example.org'],
+  ]);
+  const instance = mount(TimelineListHarness, {
+    target: document.body,
+    props: {
+      list: {
+        timeline: roomTimeline,
+        itemRoomIds,
+        encryptedFor: (roomId: string) => roomId === '!secret:example.org',
+        onRequestHistory: () => Promise.resolve(true),
+        onRequestFuture: async () => {},
+        onRead: async () => {},
+      },
+    },
+  });
+
+  try {
+    viewport();
+    await tick();
+    await runAnimationFrames();
+
+    expect(core.urlPreview.mock.calls.map(([url]: unknown[]) => url)).toEqual([
+      'https://example.org/plain-room-link',
+    ]);
+  } finally {
+    await unmount(instance);
+    preferences.urlPreviews = urlPreviews;
+    preferences.encryptedUrlPreviews = encryptedUrlPreviews;
+  }
+});
+
+test("membersFor resolves each merged row's sender name from its own room", async () => {
+  const roomTimeline = timeline();
+  const itemA = { ...item('a'), sender: '@discord_1:example.org', sender_name: null };
+  const itemB = { ...item('b'), sender: '@telegram_2:example.org', sender_name: null };
+  roomTimeline.items = [itemA, itemB];
+  const itemRoomIds = new WeakMap<TimelineItemView, string>([
+    [itemA, '!discord:example.org'],
+    [itemB, '!telegram:example.org'],
+  ]);
+  const membersByRoom = new Map([
+    ['!discord:example.org', [member('@discord_1:example.org', 'Jane on Discord')]],
+    ['!telegram:example.org', [member('@telegram_2:example.org', 'Jane on Telegram')]],
+  ]);
+  const instance = mount(TimelineListHarness, {
+    target: document.body,
+    props: {
+      list: {
+        timeline: roomTimeline,
+        itemRoomIds,
+        membersFor: (roomId: string) => membersByRoom.get(roomId) ?? [],
+        onRequestHistory: () => Promise.resolve(true),
+        onRequestFuture: async () => {},
+        onRead: async () => {},
+      },
+    },
+  });
+
+  viewport();
+  await tick();
+  await runAnimationFrames();
+
+  const rows = document.querySelectorAll('.message');
+  expect(rows).toHaveLength(2);
+  expect(rows[0].textContent).toContain('Jane on Discord');
+  expect(rows[1].textContent).toContain('Jane on Telegram');
+
+  await unmount(instance);
+});
+
+test("opens a sender's profile with the room of the row it was opened from", async () => {
+  const roomTimeline = timeline();
+  const itemA = item('a');
+  const itemB = item('b');
+  roomTimeline.items = [itemA, itemB];
+  const itemRoomIds = new WeakMap<TimelineItemView, string>([
+    [itemA, '!roomA:example.org'],
+    [itemB, '!roomB:example.org'],
+  ]);
+  const onSenderProfile = vi.fn();
+  const instance = mount(TimelineListHarness, {
+    target: document.body,
+    props: {
+      list: {
+        timeline: roomTimeline,
+        itemRoomIds,
+        onSenderProfile,
+        onRequestHistory: () => Promise.resolve(true),
+        onRequestFuture: async () => {},
+        onRead: async () => {},
+      },
+    },
+  });
+
+  viewport();
+  await tick();
+  await runAnimationFrames();
+
+  const buttons = document.querySelectorAll<HTMLButtonElement>('.message .avatar-button');
+  expect(buttons).toHaveLength(2);
+  buttons[1].click();
+
+  expect(onSenderProfile).toHaveBeenCalledWith(
+    '@alice:example.org',
+    buttons[1],
+    '!roomB:example.org'
+  );
+  await unmount(instance);
+});
+
+test('the receipt dialog of a merged row lists readers from its own child room only', async () => {
+  vi.stubGlobal('matchMedia', () => ({
+    matches: true,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  }));
+  const reader = (userId: string, displayName: string): MemberView => ({
+    user_id: userId,
+    display_name: displayName,
+    avatar_url: null,
+    power_level: 0,
+    membership: 'join',
+    member_ts: null,
+    kicked: false,
+    service: false,
+  });
+  const members = [reader('@bob:example.org', 'Bob'), reader('@carol:example.org', 'Carol')];
+  const roomTimeline = timeline();
+  const firstA = item('a1');
+  const onlyB = { ...item('b1'), read_by: ['@bob:example.org'] };
+  const laterA = { ...item('a2'), read_by: ['@carol:example.org'] };
+  roomTimeline.items = [firstA, onlyB, laterA];
+  const itemRoomIds = new WeakMap<TimelineItemView, string>([
+    [firstA, '!roomA:example.org'],
+    [onlyB, '!roomB:example.org'],
+    [laterA, '!roomA:example.org'],
+  ]);
+  const instance = mount(TimelineListHarness, {
+    target: document.body,
+    props: {
+      list: {
+        timeline: roomTimeline,
+        itemRoomIds,
+        membersFor: () => members,
+        onRequestHistory: () => Promise.resolve(true),
+        onRequestFuture: async () => {},
+        onRead: async () => {},
+      },
+    },
+  });
+
+  viewport();
+  await tick();
+  await runAnimationFrames();
+
+  const message = document.querySelector('[data-item-id="a1"] .message');
+  if (!message) throw new Error('message row not rendered');
+  message.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  await tick();
+  const entry = [...document.querySelectorAll('.menu-surface [role="menuitem"]')].find((row) =>
+    row.textContent.includes('Read receipts')
+  );
+  if (!(entry instanceof HTMLElement)) throw new Error('read receipts entry was not rendered');
+  entry.click();
+  await tick();
+
+  const listed = [...document.querySelectorAll('.receipts-dialog li')].map((row) =>
+    row.textContent.trim()
+  );
+  expect(listed.some((row) => row.includes('Carol'))).toBe(true);
+  expect(listed.some((row) => row.includes('Bob'))).toBe(false);
   await unmount(instance);
 });

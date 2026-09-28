@@ -9,6 +9,7 @@ import type {
   RoomSummary,
 } from '#src/generated/protocol';
 
+import { mergeUnread, type MergeUnreadSource } from '#lib/rooms/merge-unread.js';
 import { roomNotifications, roomUnread } from '#lib/rooms/unread.js';
 import { setPreference } from '#lib/settings/preferences.svelte.js';
 
@@ -30,6 +31,8 @@ const roomsFixture = vi.hoisted(() => {
     byId: (roomId: string | null) => fixture.rooms.find((room) => room.room_id === roomId),
     notificationOverride: () => null,
     unreadFor: (room: RoomSummary) => roomUnread(room, fixture.notificationMode(room.room_id)),
+    unreadForMerge: (merge: MergeUnreadSource) =>
+      mergeUnread(merge, fixture.byId, fixture.unreadFor),
     notificationsFor: (room: RoomSummary) =>
       roomNotifications(room, fixture.notificationMode(room.room_id)),
     ...muteAware,
@@ -80,6 +83,8 @@ const presenceFixture = vi.hoisted(() => ({
 vi.mock('#lib/rooms/presence.svelte.js', () => ({
   usePresenceStore: () => ({ get: () => presenceFixture.entry }),
 }));
+
+import { mergedRooms } from '#lib/rooms/merged-rooms.svelte.js';
 
 import RoomNavHarness from './RoomNavHarness.test.svelte';
 
@@ -143,6 +148,7 @@ beforeEach(() => {
   core.roomPermissions.mockResolvedValue({ can_invite: false, can_manage_children: false });
   notificationSettings.mockReset();
   notificationSettings.mockResolvedValue({ room: null, default: 'mentions' });
+  mergedRooms.replace({});
 });
 
 afterEach(() => {
@@ -382,6 +388,268 @@ test('direct page lists joined direct rooms only', async () => {
 
   const instance = await mountNav();
   expect(roomNames()).toEqual(['DM']);
+  await unmount(instance);
+});
+
+test('a merged room replaces its children in the direct list with one row for the merge', async () => {
+  pageState.url.pathname = '/direct';
+  roomsFixture.rooms = [
+    makeRoom({ room_id: '!a:example.org', name: 'WhatsApp Bob', is_direct: true }),
+    makeRoom({ room_id: '!b:example.org', name: 'Signal Bob', is_direct: true }),
+    makeRoom({ room_id: '!c:example.org', name: 'Unrelated', is_direct: true }),
+  ];
+  mergedRooms.createMerge('Bob', ['!a:example.org', '!b:example.org'], '!a:example.org');
+
+  const instance = await mountNav();
+  expect(roomNames().toSorted()).toEqual(['Bob', 'Unrelated']);
+  await unmount(instance);
+});
+
+test('a merge row is sorted into the direct list by its most recent child activity, not pinned to an end', async () => {
+  pageState.url.pathname = '/direct';
+  roomsFixture.rooms = [
+    makeRoom({
+      room_id: '!old:example.org',
+      name: 'Old DM',
+      is_direct: true,
+      latest_event: latestAt(5),
+    }),
+    makeRoom({ room_id: '!a:example.org', name: 'A', is_direct: true, latest_event: latestAt(10) }),
+    makeRoom({ room_id: '!b:example.org', name: 'B', is_direct: true, latest_event: latestAt(50) }),
+    makeRoom({
+      room_id: '!new:example.org',
+      name: 'New DM',
+      is_direct: true,
+      latest_event: latestAt(100),
+    }),
+  ];
+  mergedRooms.createMerge('Merged', ['!a:example.org', '!b:example.org'], '!a:example.org');
+
+  const instance = await mountNav();
+  expect(roomNames()).toEqual(['New DM', 'Merged', 'Old DM']);
+  await unmount(instance);
+});
+
+test("a merge row's badge reflects the summed unread count across its children", async () => {
+  pageState.url.pathname = '/direct';
+  roomsFixture.rooms = [
+    makeRoom({ room_id: '!a:example.org', name: 'A', is_direct: true, unread: 3 }),
+    makeRoom({ room_id: '!b:example.org', name: 'B', is_direct: true, unread: 4 }),
+  ];
+  mergedRooms.createMerge('Merged', ['!a:example.org', '!b:example.org'], '!a:example.org');
+
+  const instance = await mountNav();
+  const row = Array.from(document.querySelectorAll('.room-row')).find((node) =>
+    node.textContent.includes('Merged')
+  );
+  expect(row?.querySelector('.unread-badge-count')?.textContent).toBe('7');
+  await unmount(instance);
+});
+
+test('muting the merge itself suppresses its own badge, the same way muting a real room does', async () => {
+  pageState.url.pathname = '/direct';
+  roomsFixture.rooms = [
+    makeRoom({ room_id: '!a:example.org', name: 'A', is_direct: true, unread: 3 }),
+    makeRoom({ room_id: '!b:example.org', name: 'B', is_direct: true, unread: 4 }),
+  ];
+  const mergeId = mergedRooms.createMerge(
+    'Merged',
+    ['!a:example.org', '!b:example.org'],
+    '!a:example.org'
+  );
+  mergedRooms.setNotifications(mergeId, 'mute');
+
+  const instance = await mountNav();
+  const row = Array.from(document.querySelectorAll('.room-row')).find((node) =>
+    node.textContent.includes('Merged')
+  );
+  expect(row?.querySelector('.unread-badge-count')).toBeNull();
+  await unmount(instance);
+});
+
+test("a muted child room drops out of the merge row's badge, the same as its own row", async () => {
+  pageState.url.pathname = '/direct';
+  roomsFixture.rooms = [
+    makeRoom({ room_id: '!a:example.org', name: 'A', is_direct: true, unread: 3 }),
+    makeRoom({ room_id: '!b:example.org', name: 'B', is_direct: true, unread: 4 }),
+  ];
+  roomsFixture.mutedRoomIds = new Set(['!a:example.org']);
+  mergedRooms.createMerge('Merged', ['!a:example.org', '!b:example.org'], '!a:example.org');
+
+  const instance = await mountNav();
+  const row = Array.from(document.querySelectorAll('.room-row')).find((node) =>
+    node.textContent.includes('Merged')
+  );
+  expect(row?.querySelector('.unread-badge-count')?.textContent).toBe('4');
+  await unmount(instance);
+});
+
+test("a merge row falls back to the merge name's initials when no avatar resolves", async () => {
+  pageState.url.pathname = '/direct';
+  roomsFixture.rooms = [
+    makeRoom({ room_id: '!a:example.org', name: 'A', is_direct: true }),
+    makeRoom({ room_id: '!b:example.org', name: 'B', is_direct: true }),
+  ];
+  mergedRooms.createMerge('Zed Bridge', ['!a:example.org', '!b:example.org'], '!a:example.org');
+
+  const instance = await mountNav();
+  const row = Array.from(document.querySelectorAll('.room-row')).find((node) =>
+    node.textContent.includes('Zed Bridge')
+  );
+  expect(row?.querySelector('.avatar-root')?.textContent.trim()).toBe('Z');
+  await unmount(instance);
+});
+
+test("a merge row picks up the primary child's avatar", async () => {
+  pageState.url.pathname = '/direct';
+  roomsFixture.rooms = [
+    makeRoom({
+      room_id: '!a:example.org',
+      name: 'A',
+      is_direct: true,
+      avatar_url: 'mxc://example.org/primary',
+    }),
+    makeRoom({ room_id: '!b:example.org', name: 'B', is_direct: true }),
+  ];
+  mergedRooms.createMerge('Merged', ['!a:example.org', '!b:example.org'], '!a:example.org');
+
+  const instance = await mountNav();
+  const row = Array.from(document.querySelectorAll('.room-row')).find((node) =>
+    node.textContent.includes('Merged')
+  );
+  // Checked via the synchronous `glyph` class, driven straight off
+  // `!merge.avatarUrl`; `MediaImage`'s async mxc:// load never resolves in
+  // this test environment.
+  expect(row?.querySelector('.room-avatar-icon')?.classList.contains('glyph')).toBe(false);
+  await unmount(instance);
+});
+
+test('a merge row does not link to any of its own hidden children', async () => {
+  pageState.url.pathname = '/direct';
+  roomsFixture.rooms = [
+    makeRoom({ room_id: '!a:example.org', name: 'A', is_direct: true }),
+    makeRoom({ room_id: '!b:example.org', name: 'B', is_direct: true }),
+  ];
+  mergedRooms.createMerge('Merged', ['!a:example.org', '!b:example.org'], '!a:example.org');
+
+  const instance = await mountNav();
+  const row = Array.from(document.querySelectorAll('.room-row')).find((node) =>
+    node.textContent.includes('Merged')
+  );
+  const href = row?.getAttribute('href') ?? '';
+  expect(href).not.toContain('!a%3Aexample.org');
+  expect(href).not.toContain('!b%3Aexample.org');
+  await unmount(instance);
+});
+
+test('right-clicking a merge row opens its own options menu, not the browser default menu', async () => {
+  pageState.url.pathname = '/direct';
+  roomsFixture.rooms = [
+    makeRoom({ room_id: '!a:example.org', name: 'A', is_direct: true }),
+    makeRoom({ room_id: '!b:example.org', name: 'B', is_direct: true }),
+  ];
+  mergedRooms.createMerge('Merged', ['!a:example.org', '!b:example.org'], '!a:example.org');
+
+  const instance = await mountNav();
+  const row = Array.from(document.querySelectorAll('.room-row')).find((node) =>
+    node.textContent.includes('Merged')
+  );
+  const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+  row?.dispatchEvent(event);
+  await tick();
+
+  expect(event.defaultPrevented).toBe(true);
+  expect(document.body.textContent).toContain('room.menuMergeSettings');
+  await unmount(instance);
+});
+
+test('the "..." trigger on a merge row opens the same options menu as right-click', async () => {
+  pageState.url.pathname = '/direct';
+  roomsFixture.rooms = [
+    makeRoom({ room_id: '!a:example.org', name: 'A', is_direct: true }),
+    makeRoom({ room_id: '!b:example.org', name: 'B', is_direct: true }),
+  ];
+  mergedRooms.createMerge('Merged', ['!a:example.org', '!b:example.org'], '!a:example.org');
+
+  const instance = await mountNav();
+  document.querySelector<HTMLButtonElement>('.room-options-trigger')?.click();
+  await tick();
+
+  expect(document.body.textContent).toContain('room.menuMergeSettings');
+  await unmount(instance);
+});
+
+test('picking "Merge Settings" from a merge row\'s menu opens its info dialog', async () => {
+  pageState.url.pathname = '/direct';
+  roomsFixture.rooms = [
+    makeRoom({ room_id: '!a:example.org', name: 'A', is_direct: true }),
+    makeRoom({ room_id: '!b:example.org', name: 'B', is_direct: true }),
+  ];
+  mergedRooms.createMerge('Merged', ['!a:example.org', '!b:example.org'], '!a:example.org');
+
+  const instance = await mountNav();
+  document.querySelector<HTMLButtonElement>('.room-options-trigger')?.click();
+  await tick();
+
+  const items = Array.from(document.querySelectorAll<HTMLElement>('.menu-item'));
+  items.find((item) => item.textContent.includes('room.menuMergeSettings'))?.click();
+  await tick();
+
+  expect(document.body.textContent).toContain('mergeInfo.generalTitle');
+  await unmount(instance);
+});
+
+test('a merge row shows an animated ring around its row and no subtext', async () => {
+  pageState.url.pathname = '/direct';
+  roomsFixture.rooms = [
+    makeRoom({ room_id: '!a:example.org', name: 'A', is_direct: true }),
+    makeRoom({ room_id: '!b:example.org', name: 'B', is_direct: true }),
+    makeRoom({ room_id: '!c:example.org', name: 'C', is_direct: true }),
+  ];
+  mergedRooms.createMerge(
+    'Merged',
+    ['!a:example.org', '!b:example.org', '!c:example.org'],
+    '!a:example.org'
+  );
+
+  const instance = await mountNav();
+  const row = Array.from(document.querySelectorAll('.room-row')).find((node) =>
+    node.textContent.includes('Merged')
+  );
+  const wrap = row?.closest('.room-row-wrap');
+  expect(wrap?.classList.contains('merged')).toBe(true);
+  expect(wrap?.querySelector('svg.merge-ring')).not.toBeNull();
+  expect(row?.querySelector('.room-avatar svg.merge-ring')).toBeNull();
+  const mask = wrap?.querySelector('svg.merge-ring mask');
+  expect(mask).not.toBeNull();
+  expect(mask?.querySelector('rect.merge-ring-shape')?.getAttribute('stroke')).toBe('white');
+  const colorRect = wrap?.querySelector('svg.merge-ring rect.merge-ring-color');
+  expect(colorRect?.getAttribute('fill')).toMatch(/^url\(#merge-ring-gradient-/);
+  expect(colorRect?.closest('g')?.getAttribute('mask')).toBe(`url(#${mask?.getAttribute('id')})`);
+  expect(colorRect?.classList.contains('merge-ring-color-spin')).toBe(true);
+  expect(wrap?.querySelector('svg.merge-ring linearGradient stop')).not.toBeNull();
+  expect(roomTopics()).toEqual([]);
+  await unmount(instance);
+});
+
+test("a merge row's ring stops animating when the in-app reduced motion setting is on", async () => {
+  pageState.url.pathname = '/direct';
+  roomsFixture.rooms = [
+    makeRoom({ room_id: '!a:example.org', name: 'A', is_direct: true }),
+    makeRoom({ room_id: '!b:example.org', name: 'B', is_direct: true }),
+  ];
+  mergedRooms.createMerge('Merged', ['!a:example.org', '!b:example.org'], '!a:example.org');
+  setPreference('reducedMotion', true);
+
+  const instance = await mountNav();
+  const row = Array.from(document.querySelectorAll('.room-row')).find((node) =>
+    node.textContent.includes('Merged')
+  );
+  const wrap = row?.closest('.room-row-wrap');
+  const colorRect = wrap?.querySelector('svg.merge-ring rect.merge-ring-color');
+  expect(colorRect?.classList.contains('merge-ring-color-spin')).toBe(false);
+
+  setPreference('reducedMotion', false);
   await unmount(instance);
 });
 
@@ -744,5 +1012,135 @@ test('a room set to all messages badges its unread messages in green', async () 
   expect(loud?.querySelector('.unread-badge-highlight')).not.toBeNull();
   expect(quiet?.querySelector('.unread-badge-dot')).not.toBeNull();
   expect(quiet?.querySelector('.unread-badge-highlight')).toBeNull();
+  await unmount(instance);
+});
+
+function rowNamed(name: string): Element | undefined {
+  return Array.from(document.querySelectorAll('.room-row')).find(
+    (node) => node.querySelector('.room-name')?.textContent === name
+  );
+}
+
+function badgeOf(row: Element | undefined): { classes: string[]; text: string } | null {
+  const badge = row?.querySelector('.unread-badge');
+  return badge ? { classes: [...badge.classList].toSorted(), text: badge.textContent } : null;
+}
+
+test('a merged row wears the same green numeric badge a normal DM does for the same state', async () => {
+  pageState.url.pathname = '/direct';
+  roomsFixture.rooms = [
+    makeRoom({ room_id: '!a:example.org', name: 'A', is_direct: true, unread: 6 }),
+    makeRoom({ room_id: '!b:example.org', name: 'B', is_direct: true }),
+    makeRoom({ room_id: '!solo:example.org', name: 'Solo', is_direct: true, unread: 6 }),
+  ];
+  roomsFixture.notificationMode = () => 'all';
+  mergedRooms.createMerge('Merged', ['!a:example.org', '!b:example.org'], '!a:example.org');
+
+  const instance = await mountNav();
+
+  expect(badgeOf(rowNamed('Solo'))?.classes).toContain('unread-badge-highlight');
+  expect(badgeOf(rowNamed('Solo'))?.text).toBe('6');
+  expect(badgeOf(rowNamed('Merged'))).toEqual(badgeOf(rowNamed('Solo')));
+  await unmount(instance);
+});
+
+test('a merge set to mentions only dots quiet traffic like a mentions-only DM', async () => {
+  pageState.url.pathname = '/direct';
+  roomsFixture.rooms = [
+    makeRoom({ room_id: '!a:example.org', name: 'A', is_direct: true, unread: 6 }),
+    makeRoom({ room_id: '!b:example.org', name: 'B', is_direct: true }),
+    makeRoom({ room_id: '!solo:example.org', name: 'Solo', is_direct: true, unread: 6 }),
+  ];
+  roomsFixture.notificationMode = (roomId: string) =>
+    roomId === '!solo:example.org' ? 'mentions' : 'all';
+  const mergeId = mergedRooms.createMerge(
+    'Merged',
+    ['!a:example.org', '!b:example.org'],
+    '!a:example.org'
+  );
+  mergedRooms.setNotifications(mergeId, 'mentions');
+
+  const instance = await mountNav();
+
+  expect(rowNamed('Merged')?.querySelector('.unread-badge-highlight')).toBeNull();
+  expect(badgeOf(rowNamed('Merged'))).toEqual(badgeOf(rowNamed('Solo')));
+  expect(rowNamed('Merged')?.querySelector('.room-mode')?.getAttribute('aria-label')).toBe(
+    'room.notifyMentions'
+  );
+  await unmount(instance);
+});
+
+test('the unread-only collapsed list leaves out a muted merge and keeps an unread one', async () => {
+  pageState.url.pathname = '/direct';
+  roomsFixture.rooms = [
+    makeRoom({ room_id: '!a:example.org', name: 'A', is_direct: true, unread: 3 }),
+    makeRoom({ room_id: '!b:example.org', name: 'B', is_direct: true }),
+    makeRoom({ room_id: '!c:example.org', name: 'C', is_direct: true, unread: 3 }),
+    makeRoom({ room_id: '!d:example.org', name: 'D', is_direct: true }),
+  ];
+  const muted = mergedRooms.createMerge(
+    'Muted merge',
+    ['!a:example.org', '!b:example.org'],
+    '!a:example.org'
+  );
+  mergedRooms.setNotifications(muted, 'mute');
+  mergedRooms.createMerge('Loud merge', ['!c:example.org', '!d:example.org'], '!c:example.org');
+
+  const instance = await mountNav();
+  document.querySelector<HTMLButtonElement>('.rooms-heading')?.click();
+  await tick();
+
+  expect(roomNames()).toEqual(['Loud merge']);
+  await unmount(instance);
+});
+
+test("a merged row shows its primary child's DM secondary line", async () => {
+  pageState.url.pathname = '/direct';
+  presenceFixture.entry = { statusMessage: 'In a meeting' };
+  roomsFixture.rooms = [
+    makeRoom({
+      room_id: '!a:example.org',
+      name: 'A',
+      is_direct: true,
+      direct_targets: ['@bob:example.org'],
+    }),
+    makeRoom({
+      room_id: '!b:example.org',
+      name: 'B',
+      topic: 'Other topic',
+      is_direct: true,
+      direct_targets: ['@bob2:example.org'],
+    }),
+  ];
+  mergedRooms.createMerge('Merged', ['!a:example.org', '!b:example.org'], '!a:example.org');
+
+  const instance = await mountNav();
+  await tick();
+
+  expect(rowNamed('Merged')?.querySelector('.room-text .room-topic')?.textContent).toBe(
+    'In a meeting'
+  );
+  await unmount(instance);
+});
+
+test("a merged row's secondary line prefers the primary child's topic", async () => {
+  pageState.url.pathname = '/direct';
+  presenceFixture.entry = { statusMessage: 'In a meeting' };
+  roomsFixture.rooms = [
+    makeRoom({
+      room_id: '!a:example.org',
+      name: 'A',
+      topic: 'Ship logs',
+      is_direct: true,
+      direct_targets: ['@bob:example.org'],
+    }),
+    makeRoom({ room_id: '!b:example.org', name: 'B', is_direct: true }),
+  ];
+  mergedRooms.createMerge('Merged', ['!a:example.org', '!b:example.org'], '!a:example.org');
+
+  const instance = await mountNav();
+  await tick();
+
+  expect(roomTopics()).toEqual(['Ship logs']);
   await unmount(instance);
 });

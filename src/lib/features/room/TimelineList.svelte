@@ -6,7 +6,8 @@
 
   import type { MemberView, TimelineItemView } from '#src/generated/protocol';
   import { i18n } from '#lib/i18n.js';
-  import type { RoomTimeline } from '#lib/rooms/timeline.svelte.js';
+  import { childCumulativeReadBy } from '#lib/rooms/merge-read-receipts.js';
+  import type { TimelineSnapshot } from '#lib/rooms/timeline.svelte.js';
   import { preferences } from '#lib/settings/preferences.svelte.js';
   import { motionMs, shouldReduceMotion } from '#lib/ui/motion.js';
   import {
@@ -23,7 +24,7 @@
   import { isEditableTarget } from '#lib/ui/shortcuts/binding.js';
 
   import MessageContextMenu from './MessageContextMenu.svelte';
-  import TimelineItem from './TimelineItem.svelte';
+  import TimelineItem, { type MessageSourceBadge } from './TimelineItem.svelte';
   import TimelineReadReceipt from './TimelineReadReceipt.svelte';
   import TimelineAnnouncements from './TimelineAnnouncements.svelte';
   import TimelineSkeleton from './TimelineSkeleton.svelte';
@@ -52,7 +53,7 @@
   const MAX_EMPTY_REFILLS = 5;
 
   interface Props {
-    timeline: RoomTimeline;
+    timeline: TimelineSnapshot;
     focusEventId?: string | null;
     onRequestHistory: () => Promise<boolean>;
     onRequestFuture: () => Promise<void>;
@@ -60,28 +61,50 @@
     onMatrixLink?: (link: MatrixLink, anchor: HTMLAnchorElement) => void;
     onCopyLink?: (eventId: string) => void;
     onMarkUnread?: (eventId: string) => void;
-    onSenderProfile?: (userId: string, anchor: HTMLElement) => void;
+    // The third argument is the room of the item the sender was opened from.
+    onSenderProfile?: (userId: string, anchor: HTMLElement, roomId: string | undefined) => void;
     onMentionUser?: (userId: string, name: string) => void;
-    onRetrySend?: (transactionId: string) => void;
-    onCancelSend?: (transactionId: string) => void;
+    // All eight of these carry the acting item's own room id as their first
+    // argument, resolved per item below via itemRoomIds, falling back to
+    // roomId for a real single-room timeline.
+    onRetrySend?: (roomId: string, transactionId: string) => void;
+    onCancelSend?: (roomId: string, transactionId: string) => void;
     currentUserId?: string | null;
     onToggleReaction?: (
+      roomId: string,
       eventId: string,
       key: string,
       sourcePack?: import('#src/generated/protocol').ImageSourcePackView | null
     ) => void;
-    onReply?: (eventId: string) => void;
+    onReply?: (roomId: string, eventId: string) => void;
     onOpenThread?: (rootEventId: string) => void;
-    onEdit?: (eventId: string, body: string, html: string | null) => void;
-    onDelete?: (eventId: string, reason: string | null) => void;
+    onEdit?: (
+      roomId: string,
+      eventId: string,
+      body: string,
+      html: string | null,
+      mediaCaption?: boolean
+    ) => void;
+    onDelete?: (roomId: string, eventId: string, reason: string | null) => void;
     roomId?: string;
+    // Per-item override for roomId, keyed by item identity (not item.id).
+    // Only ever set by a merged timeline. A real single-room timeline
+    // leaves every item resolving to the plain roomId prop.
+    itemRoomIds?: WeakMap<TimelineItemView, string>;
+    // Per-child-room display data for the source badge, keyed by the room
+    // id `itemRoomIds` resolves to. Meaningless without `itemRoomIds`.
+    sourceBadges?: ReadonlyMap<string, MessageSourceBadge>;
     members?: readonly MemberView[];
+    // Per-room values for `members` and `encrypted`, keyed by the room id
+    // each item resolves to. Only a merged timeline passes these.
+    membersFor?: (roomId: string) => readonly MemberView[];
+    encryptedFor?: (roomId: string) => boolean | null;
     onJumpToEvent?: (eventId: string) => void;
     onJumpToLive?: () => void;
     onOpenMedia?: (eventId: string) => void;
     onPersonaAvatarClick?: (source: string, displayName: string) => void;
-    onVotePoll?: (eventId: string, answers: string[]) => void;
-    onEndPoll?: (eventId: string) => void;
+    onVotePoll?: (roomId: string, eventId: string, answers: string[]) => void;
+    onEndPoll?: (roomId: string, eventId: string) => void;
     readOnly?: boolean;
     canRedactOthers?: boolean;
     encrypted?: boolean | null;
@@ -114,7 +137,11 @@
     onEdit,
     onDelete,
     roomId,
+    itemRoomIds,
+    sourceBadges,
     members = [],
+    membersFor,
+    encryptedFor,
     onJumpToEvent,
     onJumpToLive,
     onOpenMedia,
@@ -145,16 +172,36 @@
   let allItems = $derived(
     mergeAggregations(
       visibleTimelineItems(timeline.items, preferences, { readOnly }),
-      visibleAggregations(timeline.aggregations, preferences)
+      visibleAggregations(timeline.aggregations ?? [], preferences)
     )
   );
+  // `itemRoomIds` is only ever populated for a merged timeline, so this
+  // falls straight through to the plain `roomId` prop for a real room.
+  function resolveItemRoomId(item: TimelineItemView): string | undefined {
+    return itemRoomIds?.get(item) ?? roomId;
+  }
+  function resolveItemMembers(itemRoomId: string | undefined): readonly MemberView[] {
+    return membersFor && itemRoomId !== undefined ? membersFor(itemRoomId) : members;
+  }
+  function resolveItemEncrypted(itemRoomId: string | undefined): boolean | null {
+    return encryptedFor && itemRoomId !== undefined ? encryptedFor(itemRoomId) : encrypted;
+  }
   let visibleItems = $derived(
     followingRead ? allItems.filter((item) => item.content.kind !== 'read_marker') : allItems
   );
   let entries = $derived.by((): readonly TimelineEntry<RowValue>[] => {
     identity.reconcile(visibleItems);
     return visibleItems.map((item, index) => {
-      const collapsed = isCollapsed(visibleItems, index, preferences.replyPreviewStyle);
+      // A merged timeline interleaves messages from several real rooms, so a
+      // consecutive same-sender run must not silently span two source
+      // rooms, hiding the second message's header/badge/actions under the
+      // first. No-op for a real single-room timeline (itemRoomIds unset).
+      const crossesRoomBoundary =
+        itemRoomIds !== undefined &&
+        index > 0 &&
+        resolveItemRoomId(item) !== resolveItemRoomId(visibleItems[index - 1]);
+      const collapsed =
+        !crossesRoomBoundary && isCollapsed(visibleItems, index, preferences.replyPreviewStyle);
       return {
         key: identity.key(visibleItems, index),
         value: {
@@ -194,7 +241,21 @@
   let focusNavigation: AbortController | null = null;
   let visibleItemCount = 0;
   let personas = $derived(personaLookup(timeline.items));
-  let readersByItem = $derived(cumulativeReadBy(timeline.items));
+  let readersByItem = $derived(itemRoomIds ? null : cumulativeReadBy(timeline.items));
+  let childReadersByItem = $derived(
+    itemRoomIds ? childCumulativeReadBy(timeline.items, itemRoomIds) : null
+  );
+  function itemReaders(item: TimelineItemView): readonly string[] {
+    return childReadersByItem?.get(item) ?? readersByItem?.get(item.id) ?? item.read_by;
+  }
+  function itemSenderProfile(
+    itemRoomId: string | undefined
+  ): ((userId: string, anchor: HTMLElement) => void) | undefined {
+    if (!onSenderProfile) return undefined;
+    return (userId, anchor) => {
+      onSenderProfile(userId, anchor, itemRoomId);
+    };
+  }
   let personaOpen = $state(false);
   let noHistory = $derived(
     visibleItems.length === 0 && (historyExhausted || timeline.backwardPagination === 'end')
@@ -633,6 +694,10 @@
           <div class="window-rows">
             {#each rows as row (row.key)}
               {@const { item, collapsed, groupStart } = row.value}
+              {@const effectiveRoomId = resolveItemRoomId(item)}
+              {@const sourceBadge = itemRoomIds
+                ? (sourceBadges?.get(effectiveRoomId ?? '') ?? null)
+                : null}
               <div
                 class={['item', { collapsed, 'group-start': groupStart }]}
                 data-event-id={item.event_id ?? undefined}
@@ -655,7 +720,7 @@
                     {onMatrixLink}
                     {onCopyLink}
                     {onMarkUnread}
-                    {onSenderProfile}
+                    onSenderProfile={itemSenderProfile(effectiveRoomId)}
                     {onMentionUser}
                     {onRetrySend}
                     {onCancelSend}
@@ -666,9 +731,9 @@
                     {onEdit}
                     {onDelete}
                     {canRedactOthers}
-                    {encrypted}
-                    {members}
-                    readersForDialog={readersByItem.get(item.id) ?? item.read_by}
+                    encrypted={resolveItemEncrypted(effectiveRoomId)}
+                    members={resolveItemMembers(effectiveRoomId)}
+                    readersForDialog={itemReaders(item)}
                     layout={preferences.layout}
                     alignOwn={preferences.alignOwnMessages}
                     {onJumpToEvent}
@@ -677,7 +742,8 @@
                     {onVotePoll}
                     {onEndPoll}
                     onPersonaOpenChange={setPersonaOpen}
-                    {roomId}
+                    roomId={effectiveRoomId}
+                    {sourceBadge}
                   />
                 {/if}
               </div>

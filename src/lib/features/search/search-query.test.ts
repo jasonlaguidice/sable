@@ -7,6 +7,8 @@ const resolve = {
   userId: (value: string) => (value === 'erwan' ? '@erwan:example.org' : undefined),
   spaceRooms: (value: string) =>
     value === 'eng' ? ['!dev:example.org', '!ops:example.org'] : undefined,
+  mergeRooms: (value: string) =>
+    value === 'jane' ? ['!whatsapp:example.org', '!signal:example.org'] : undefined,
 };
 
 function filterFor(query: string) {
@@ -74,6 +76,26 @@ test('a negated space token denies its resolved room ids', () => {
 
 test('an unresolvable space is reported rather than silently widening the search', () => {
   const { filter, unresolved } = resolveFor('deploy space:unknown');
+
+  expect(filter.rooms).toEqual([]);
+  expect(unresolved.map((token) => token.value)).toEqual(['unknown']);
+});
+
+test('a merge token expands to its child room ids', () => {
+  const filter = filterFor('deploy merge:jane');
+
+  expect(filter.rooms).toEqual(['!whatsapp:example.org', '!signal:example.org']);
+});
+
+test('a negated merge token denies its child room ids', () => {
+  const filter = filterFor('deploy -merge:jane');
+
+  expect(filter.rooms).toEqual([]);
+  expect(filter.not_rooms).toEqual(['!whatsapp:example.org', '!signal:example.org']);
+});
+
+test('an unresolvable merge is reported rather than silently widening the search', () => {
+  const { filter, unresolved } = resolveFor('deploy merge:unknown');
 
   expect(filter.rooms).toEqual([]);
   expect(unresolved.map((token) => token.value)).toEqual(['unknown']);
@@ -181,6 +203,7 @@ test('a colon inside a matrix id survives', () => {
     roomId: () => undefined,
     userId: (value: string) => (value === '@erwan:example.org' ? value : undefined),
     spaceRooms: () => undefined,
+    mergeRooms: () => undefined,
   };
   const { filter } = toSearchFilter(parseSearchQuery('from:@erwan:example.org'), withId);
 

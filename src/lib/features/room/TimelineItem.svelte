@@ -78,6 +78,10 @@
     jumboEmoticonLevel,
     senderColor,
   } from './timeline-format';
+  import type { MessageSourceBadge as MergeSourceBadge } from '#lib/rooms/merge-source-badges.js';
+  import MessageSourceIndicator from './MessageSourceIndicator.svelte';
+
+  export type MessageSourceBadge = MergeSourceBadge;
 
   const SAVE_FEEDBACK_DELAY_MS = 300;
 
@@ -88,22 +92,33 @@
     replyPersona?: PerMessageProfileView | null;
     threadPersona?: PerMessageProfileView | null;
     roomId?: string;
+    // Set only inside a merged timeline. Unset for a real room.
+    sourceBadge?: MessageSourceBadge | null;
     highlighted?: boolean;
     onMatrixLink?: (link: MatrixLink, anchor: HTMLAnchorElement) => void;
     onSenderProfile?: (userId: string, anchor: HTMLElement) => void;
     onMentionUser?: (userId: string, name: string) => void;
-    onRetrySend?: (transactionId: string) => void;
-    onCancelSend?: (transactionId: string) => void;
+    // These eight take this row's own roomId first, resolved per item by
+    // TimelineList: the message's own room, not the send picker's target.
+    onRetrySend?: (roomId: string, transactionId: string) => void;
+    onCancelSend?: (roomId: string, transactionId: string) => void;
     currentUserId?: string | null;
     onToggleReaction?: (
+      roomId: string,
       eventId: string,
       key: string,
       sourcePack?: import('#src/generated/protocol').ImageSourcePackView | null
     ) => void;
-    onReply?: (eventId: string) => void;
+    onReply?: (roomId: string, eventId: string) => void;
     onOpenThread?: (rootEventId: string) => void;
-    onEdit?: (eventId: string, body: string, html: string | null, mediaCaption?: boolean) => void;
-    onDelete?: (eventId: string, reason: string | null) => void;
+    onEdit?: (
+      roomId: string,
+      eventId: string,
+      body: string,
+      html: string | null,
+      mediaCaption?: boolean
+    ) => void;
+    onDelete?: (roomId: string, eventId: string, reason: string | null) => void;
     onCopyLink?: (eventId: string) => void;
     onMarkUnread?: (eventId: string) => void;
     canRedactOthers?: boolean;
@@ -116,8 +131,8 @@
     onJumpToEvent?: (eventId: string) => void;
     onOpenMedia?: (eventId: string) => void;
     onPersonaAvatarClick?: (source: string, displayName: string) => void;
-    onVotePoll?: (eventId: string, answers: string[]) => void;
-    onEndPoll?: (eventId: string) => void;
+    onVotePoll?: (roomId: string, eventId: string, answers: string[]) => void;
+    onEndPoll?: (roomId: string, eventId: string) => void;
     onPersonaOpenChange?: (open: boolean) => void;
     placeholder?: boolean;
     placeholderCharacters?: number;
@@ -130,6 +145,7 @@
     replyPersona = null,
     threadPersona = null,
     roomId = '',
+    sourceBadge = null,
     highlighted = false,
     onMatrixLink,
     onSenderProfile,
@@ -322,7 +338,7 @@
             emoji: string,
             sourcePack?: import('#src/generated/protocol').ImageSourcePackView | null
           ) => {
-            onToggleReaction(eventId, emoji, sourcePack);
+            onToggleReaction(roomId, eventId, emoji, sourcePack);
           }
         : undefined,
       onAddReaction: onToggleReaction
@@ -347,13 +363,13 @@
           : undefined,
       onReply: onReply
         ? () => {
-            onReply(eventId);
+            onReply(roomId, eventId);
           }
         : undefined,
       onEdit:
         editable && onEdit && body !== null
           ? () => {
-              onEdit(editId, body, html, item.content.kind === 'image');
+              onEdit(roomId, editId, body, html, item.content.kind === 'image');
             }
           : undefined,
       onReproxy:
@@ -384,6 +400,8 @@
           : undefined,
       pinned,
       bookmarked,
+      // pinned already reflects PinnedEvents' union across every loaded
+      // room, so this is correct in a merged view too.
       onPin: roomId && eventId ? () => void togglePin(eventId) : undefined,
       onBookmark: roomId && eventId ? () => void toggleBookmark(eventId) : undefined,
       onForward:
@@ -623,7 +641,7 @@
   }
 
   function confirmDelete(reason: string | null): void {
-    if (item.event_id) onDelete?.(item.event_id, reason);
+    if (item.event_id) onDelete?.(roomId, item.event_id, reason);
   }
 
   function openSenderProfileAt(anchor: HTMLElement): void {
@@ -692,7 +710,7 @@
         {roomId}
         anchor={emoteAnchor ?? messageRow}
         onPick={(key, sourcePack) => {
-          onToggleReaction?.(item.event_id ?? '', key, sourcePack);
+          onToggleReaction?.(roomId, item.event_id ?? '', key, sourcePack);
         }}
       />
     {/if}
@@ -824,6 +842,9 @@
         <time datetime={new Date(item.timestamp).toISOString()}
           >{formatMessageTimestamp(item.timestamp)}</time
         >
+        {#if sourceBadge}
+          <MessageSourceIndicator badge={sourceBadge} />
+        {/if}
         {#if onMentionUser && item.sender && !collapsed}
           <SenderName
             displayName={senderName}
@@ -927,6 +948,9 @@
                 onclick={openSenderProfile}>{item.sender}</button
               >
             {/if}
+            {#if sourceBadge}
+              <MessageSourceIndicator badge={sourceBadge} />
+            {/if}
             <time datetime={new Date(item.timestamp).toISOString()}
               >{formatMessageTimestamp(item.timestamp)}</time
             >
@@ -1006,8 +1030,16 @@
               {encrypted}
               {onMatrixLink}
               {onOpenMedia}
-              {onVotePoll}
-              {onEndPoll}
+              onVotePoll={onVotePoll
+                ? (pollEventId: string, answers: string[]) => {
+                    onVotePoll(roomId, pollEventId, answers);
+                  }
+                : undefined}
+              onEndPoll={onEndPoll
+                ? (pollEventId: string) => {
+                    onEndPoll(roomId, pollEventId);
+                  }
+                : undefined}
               {onSenderProfile}
             />
           </div>
@@ -1100,7 +1132,7 @@
               <button
                 type="button"
                 onclick={() => {
-                  onRetrySend?.(transactionId);
+                  onRetrySend?.(roomId, transactionId);
                 }}
               >
                 {$i18n.t('timeline.retrySend')}
@@ -1108,7 +1140,7 @@
               <button
                 type="button"
                 onclick={() => {
-                  onCancelSend?.(transactionId);
+                  onCancelSend?.(roomId, transactionId);
                 }}
               >
                 {$i18n.t('timeline.cancelSend')}

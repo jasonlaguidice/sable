@@ -15,6 +15,7 @@
     type UnreadCount,
   } from '#lib/rooms/spaces.js';
   import { hasUnread } from '#lib/rooms/unread.js';
+  import { mergedRooms } from '#lib/rooms/merged-rooms.svelte.js';
   import {
     applyDrop,
     folderName,
@@ -36,11 +37,18 @@
   import RoomNav from './RoomNav.svelte';
   import UserQuickTools from './UserQuickTools.svelte';
   import { claimedRoomIds, isActiveSpace, markRoomsRead } from './nav-rooms.js';
+  import { buildMergeRows, mergedChildRoomIds, mergeRailRoom } from './merge-rows.js';
 
   interface Props {
     mobile?: boolean;
     onNavigate?: (href: string) => void;
     roomNavWidth?: number;
+  }
+
+  interface DirectEntry {
+    room: RoomSummary | null;
+    counts: UnreadCount;
+    timestamp: number;
   }
 
   const MIN_ROOM_NAV_WIDTH = 50;
@@ -83,28 +91,64 @@
   let homeRooms = $derived(
     roomList.rooms.filter((room) => room.state === 'joined' && !room.is_space)
   );
-  let homeUnread = $derived(unreadCounts(homeRooms));
+  let hiddenByMerge = $derived(mergedChildRoomIds(mergedRooms.list));
+  let mergeRows = $derived(
+    buildMergeRows(mergedRooms.list, (roomId) => roomList.byId(roomId), roomList.unreadForMerge)
+  );
+  let mergeUnreadTotal = $derived(
+    mergeRows.reduce<UnreadCount>((total, row) => addUnread(total, row.counts), {
+      unread: 0,
+      highlight: 0,
+    })
+  );
+  let homeUnread = $derived(
+    addUnread(
+      unreadCounts(homeRooms.filter((room) => !hiddenByMerge.has(room.room_id))),
+      mergeUnreadTotal
+    )
+  );
   let unspacedUnread = $derived(
     unreadCounts(homeRooms.filter((room) => !room.is_direct && !claimed.has(room.room_id)))
   );
   let allDirectRooms = $derived(
     roomList.rooms.filter((room) => room.state === 'joined' && room.is_direct)
   );
-  let directRooms = $derived(
-    allDirectRooms
-      .filter((room) => hasUnread(roomList.unreadFor(room)))
-      .sort(
-        (left, right) => (right.latest_event?.timestamp ?? 0) - (left.latest_event?.timestamp ?? 0)
-      )
+  let directEntries = $derived<DirectEntry[]>([
+    ...allDirectRooms
+      .filter((room) => !hiddenByMerge.has(room.room_id))
+      .map((room) => ({
+        room,
+        counts: roomList.unreadFor(room),
+        timestamp: room.latest_event?.timestamp ?? 0,
+      })),
+    ...mergeRows.map((row) => ({
+      room: mergeRailRoom(row),
+      counts: row.counts,
+      timestamp: row.timestamp,
+    })),
+  ]);
+  let directRailEntries = $derived(
+    directEntries
+      .filter((entry) => entry.room !== null && hasUnread(entry.counts))
+      .sort((left, right) => right.timestamp - left.timestamp)
       .slice(0, 3)
   );
-  let directUnread = $derived(
-    unreadCounts(
-      allDirectRooms.filter(
-        (room) => !directRooms.some((directRoom) => directRoom.room_id === room.room_id)
-      )
-    )
+  let directRooms = $derived(
+    directRailEntries.flatMap((entry) => (entry.room ? [entry.room] : []))
   );
+  let directUnread = $derived(
+    directEntries
+      .filter((entry) => !directRailEntries.includes(entry))
+      .reduce<UnreadCount>((total, entry) => addUnread(total, entry.counts), {
+        unread: 0,
+        highlight: 0,
+      })
+  );
+  let mergeCounts = $derived(new Map(mergeRows.map((row) => [row.id, row.counts])));
+
+  function railUnreadFor(room: RoomSummary): UnreadCount {
+    return mergeCounts.get(room.room_id) ?? roomList.unreadFor(room);
+  }
 
   function unreadCounts(rooms: readonly RoomSummary[]): UnreadCount {
     return rooms.reduce((total, room) => addUnread(total, roomList.unreadFor(room)), {
@@ -206,7 +250,7 @@
           {unspacedUnread}
           {directRooms}
           {directUnread}
-          unreadFor={roomList.unreadFor}
+          unreadFor={railUnreadFor}
           mobile
           {onNavigate}
           {...railProps}
@@ -227,7 +271,7 @@
           {unspacedUnread}
           {directRooms}
           {directUnread}
-          unreadFor={roomList.unreadFor}
+          unreadFor={railUnreadFor}
           compact={collapsed}
           {...railProps}
         />

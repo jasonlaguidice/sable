@@ -12,7 +12,7 @@
   import PaperPlaneIcon from 'phosphor-svelte/lib/PaperPlaneTiltIcon';
   import TextAaIcon from 'phosphor-svelte/lib/TextAaIcon';
   import type { Node as ProseMirrorNode } from 'prosemirror-model';
-  import { onDestroy, untrack } from 'svelte';
+  import { onDestroy, untrack, type Snippet } from 'svelte';
 
   import type { OutgoingMentions } from '#lib/core/client.svelte.js';
   import type { SendAttachmentOptions } from '#lib/core/commands.svelte.js';
@@ -123,6 +123,10 @@
     onDeleteEdited?: (eventId: string, reason: string | null) => void;
     onEditLast?: () => void;
     threadRoot?: string | null;
+    // Override for draft storage key since merged rooms don't have a real
+    // roomId and the merged room's target send roomId can possibly change
+    draftScope?: string;
+    targetPicker?: Snippet;
   }
 
   let {
@@ -145,6 +149,8 @@
     onDeleteEdited,
     onEditLast,
     threadRoot = null,
+    draftScope,
+    targetPicker,
   }: Props = $props();
 
   const core = useCoreClient();
@@ -156,7 +162,10 @@
   const listboxId = `composer-suggestions-${uid}`;
   const optionId = (index: number): string => `${listboxId}-${String(index)}`;
 
-  const draftKey = (): string => (threadRoot === null ? roomId : `${roomId}/${threadRoot}`);
+  const draftKey = (): string => {
+    const scope = draftScope ?? roomId;
+    return threadRoot === null ? scope : `${scope}/${threadRoot}`;
+  };
 
   let prefilledFor: string | null = null;
   let activeDraftKey = $state<string | null>(null);
@@ -992,6 +1001,9 @@
                 >
                   <TextAaIcon />
                 </IconButton>
+              {/if}
+              {#if targetPicker}
+                {@render targetPicker()}
               {/if}
               <IconButton
                 type={primaryAction === 'record' ? 'button' : 'submit'}

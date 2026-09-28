@@ -20,6 +20,10 @@ const sources = {
     { id: '!eng:example.org', alias: '#eng:example.org', name: 'Engineering', avatarUrl: null },
     { id: '!social:example.org', alias: null, name: 'Social', avatarUrl: null },
   ],
+  merges: [
+    { id: 'merge-jane', alias: null, name: 'Jane Doe', avatarUrl: null },
+    { id: 'merge-support', alias: null, name: 'Support Bridge', avatarUrl: null },
+  ],
 };
 
 test('a bare word suggests matching operators', () => {
@@ -37,6 +41,7 @@ test('the operator cheat-sheet is available on request', () => {
   expect(suggestionsFor('', sources, true).map((entry) => entry.label)).toEqual([
     'in:',
     'space:',
+    'merge:',
     'from:',
     'mentions:',
     'has:',
@@ -44,6 +49,10 @@ test('the operator cheat-sheet is available on request', () => {
     'after:',
     'during:',
   ]);
+  // Confirms this list isn't capped at MAX_SUGGESTIONS like the value
+  // lists below. SEARCH_OPERATORS is small and fixed, so there's nothing
+  // to truncate.
+  expect(suggestionsFor('', sources, true)).toHaveLength(9);
 });
 
 test('an operator suggestion explains what it takes', () => {
@@ -78,6 +87,25 @@ test('space: suggests joined spaces by alias and name', () => {
 
 test('space: falls back to nothing when no spaces are known', () => {
   expect(suggestionsFor('space:', { rooms: [], senders: [] })).toEqual([]);
+});
+
+test('merge: suggests configured merges by name', () => {
+  expect(suggestionsFor('merge:', sources).map((entry) => entry.label)).toEqual([
+    'Jane Doe',
+    'Support Bridge',
+  ]);
+  expect(suggestionsFor('merge:jane', sources).map((entry) => entry.label)).toEqual(['Jane Doe']);
+});
+
+test('merge: falls back to nothing when no merges are known', () => {
+  expect(suggestionsFor('merge:', { rooms: [], senders: [] })).toEqual([]);
+});
+
+test('a merge name with spaces is quoted on insert', () => {
+  const [suggestion] = suggestionsFor('merge:jane', sources);
+
+  expect(suggestion.insert).toBe('merge:"Jane Doe" ');
+  expect(applySuggestion('deploy merge:jane', suggestion)).toBe('deploy merge:"Jane Doe" ');
 });
 
 test('from: and mentions: suggest senders by name and insert their id', () => {

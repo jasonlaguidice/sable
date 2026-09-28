@@ -12,6 +12,23 @@ export type TimelineMode =
 type SubscriptionState = 'pending' | 'active' | 'stopped';
 const PAGINATION_DIFF_SETTLE_TIMEOUT = 2_000;
 
+// Read-only slice of RoomTimeline that TimelineList.svelte reads.
+// This is split out so merged-timeline.svelte.ts can be passed to the same
+// component without being a RoomTimeline itself.
+export interface TimelineSnapshot {
+  readonly items: readonly TimelineItemView[];
+  readonly loading: boolean;
+  readonly hasSnapshot: boolean;
+  readonly backwardPagination: BackwardPaginationState;
+  readonly forwardPagination: ForwardPaginationState;
+  readonly error: string | null;
+  readonly mode: TimelineMode;
+  // Optional: a merged timeline doesn't aggregate reactions/edits/redactions
+  // across its child rooms yet, so it simply omits this and TimelineList
+  // falls back to an empty list (no aggregation merging for that view).
+  readonly aggregations?: readonly TimelineItemView[];
+}
+
 const sharedTimelines = new WeakMap<CoreClient, ActiveRoomTimeline>();
 
 function focusFor(mode: TimelineMode): TimelineFocusView {

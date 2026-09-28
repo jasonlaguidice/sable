@@ -11,6 +11,7 @@ export function goto(_url: string, options: { state: App.PageState }): Promise<v
 export function go(delta?: number): void {
   stack = stack.slice(0, Math.max(1, stack.length + (delta ?? 0)));
   pageStub.state = stack[stack.length - 1];
+  setTimeout(() => dispatchEvent(new Event('popstate')));
 }
 
 export function entries(): number {

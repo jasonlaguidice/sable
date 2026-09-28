@@ -49,6 +49,36 @@ export function resolveSpaceRooms(
     .map((room) => room.room_id);
 }
 
+export interface MergeCandidate {
+  id: string;
+  name: string;
+  childRoomIds: readonly string[];
+}
+
+// Mirrors `resolveSpaceTarget`. A merge has no alias, only a name, so this
+// matches on the synthetic id or the merge's own name (case-insensitive).
+export function resolveMergeTarget(
+  merges: readonly Pick<MergeCandidate, 'id' | 'name'>[],
+  value: string
+): string | undefined {
+  const wanted = value.trim().toLocaleLowerCase();
+  if (wanted === '') return undefined;
+
+  return merges.find(
+    (merge) => merge.id.toLocaleLowerCase() === wanted || merge.name.toLocaleLowerCase() === wanted
+  )?.id;
+}
+
+export function resolveMergeRooms(
+  merges: readonly MergeCandidate[],
+  value: string
+): string[] | undefined {
+  const mergeId = resolveMergeTarget(merges, value);
+  if (mergeId === undefined) return undefined;
+
+  return merges.find((merge) => merge.id === mergeId)?.childRoomIds.slice();
+}
+
 export interface UserCandidate {
   userId: string;
   displayName: string;

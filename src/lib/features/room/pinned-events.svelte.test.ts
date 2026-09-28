@@ -1,9 +1,13 @@
 import { expect, test, vi } from 'vitest';
 
-import { PinnedEvents, type PinnedEventCommands } from './pinned-events.svelte.js';
+import { PinnedEvents } from './pinned-events.svelte.js';
 
-function fakeCore(pinnedEvents = vi.fn(() => Promise.resolve<string[]>([])), setPinned = vi.fn()) {
-  return { pinnedEvents, setPinned } as unknown as PinnedEventCommands;
+function fakeCore(
+  pinnedEvents: (roomId: string) => Promise<string[]> = () => Promise.resolve([]),
+  setPinned: (roomId: string, eventId: string, pinned: boolean) => Promise<string[]> = () =>
+    Promise.resolve([])
+) {
+  return { pinnedEvents, setPinned };
 }
 
 test('one load answers for every event in the room', async () => {
@@ -95,4 +99,83 @@ test('a failed load leaves the set intact rather than clearing it', async () => 
   await pins.load('!room:example.org');
 
   expect(pins.has('$a')).toBe(true);
+});
+
+test('loadMany unions pinned ids across every given room', async () => {
+  const pinnedEvents = vi.fn((roomId: string) =>
+    Promise.resolve(roomId === '!a:example.org' ? ['$a1', '$a2'] : ['$b1'])
+  );
+  const pins = new PinnedEvents(fakeCore(pinnedEvents));
+
+  await pins.loadMany(['!a:example.org', '!b:example.org']);
+
+  expect(pinnedEvents).toHaveBeenCalledTimes(2);
+  expect(pins.has('$a1')).toBe(true);
+  expect(pins.has('$a2')).toBe(true);
+  expect(pins.has('$b1')).toBe(true);
+});
+
+test('one room failing to load does not drop the others already loaded', async () => {
+  const pinnedEvents = vi.fn((roomId: string) =>
+    roomId === '!a:example.org' ? Promise.resolve(['$a1']) : Promise.reject(new Error('offline'))
+  );
+  const pins = new PinnedEvents(fakeCore(pinnedEvents));
+
+  await pins.loadMany(['!a:example.org', '!b:example.org']);
+
+  expect(pins.has('$a1')).toBe(true);
+});
+
+test('toggling one loaded room does not clobber another loaded room', async () => {
+  const pinnedEvents = vi.fn((roomId: string) =>
+    Promise.resolve(roomId === '!a:example.org' ? ['$a1'] : ['$b1'])
+  );
+  const setPinned = vi.fn(() => Promise.resolve(['$a1', '$a2']));
+  const pins = new PinnedEvents(fakeCore(pinnedEvents, setPinned));
+
+  await pins.loadMany(['!a:example.org', '!b:example.org']);
+  await pins.toggle('!a:example.org', '$a2');
+
+  expect(pins.has('$a1')).toBe(true);
+  expect(pins.has('$a2')).toBe(true);
+  // The room this toggle didn't touch keeps its own contribution.
+  expect(pins.has('$b1')).toBe(true);
+});
+
+test('toggling a room that is not currently loaded is a no-op on the shared set', async () => {
+  const pinnedEvents = vi.fn(() => Promise.resolve(['$a1']));
+  const setPinned = vi.fn(() => Promise.resolve(['$x']));
+  const pins = new PinnedEvents(fakeCore(pinnedEvents, setPinned));
+
+  await pins.loadMany(['!a:example.org']);
+  await pins.toggle('!not-loaded:example.org', '$x');
+
+  expect(pins.has('$x')).toBe(false);
+  expect(pins.has('$a1')).toBe(true);
+});
+
+test('shrinking the loaded set drops the removed room immediately, before refetching', async () => {
+  const pinnedEvents = vi.fn((roomId: string) =>
+    Promise.resolve(roomId === '!a:example.org' ? ['$a1'] : ['$b1'])
+  );
+  const pins = new PinnedEvents(fakeCore(pinnedEvents));
+
+  await pins.loadMany(['!a:example.org', '!b:example.org']);
+  expect(pins.has('$b1')).toBe(true);
+
+  await pins.loadMany(['!a:example.org']);
+
+  expect(pins.has('$a1')).toBe(true);
+  expect(pins.has('$b1')).toBe(false);
+});
+
+test('reloading the same room set (different order) refreshes without dropping state', async () => {
+  const pinnedEvents = vi.fn(() => Promise.resolve(['$a1']));
+  const pins = new PinnedEvents(fakeCore(pinnedEvents));
+
+  await pins.loadMany(['!a:example.org', '!b:example.org']);
+  await pins.loadMany(['!b:example.org', '!a:example.org']);
+
+  expect(pinnedEvents).toHaveBeenCalledTimes(4);
+  expect(pins.has('$a1')).toBe(true);
 });

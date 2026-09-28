@@ -3,6 +3,8 @@ import { expect, test } from 'vitest';
 import type { RoomSummary, SpaceChildEdge } from '#src/generated/protocol';
 
 import {
+  resolveMergeRooms,
+  resolveMergeTarget,
   resolveRoomTarget,
   resolveSpaceRooms,
   resolveSpaceTarget,
@@ -147,4 +149,40 @@ test('a space resolves to every non-space room in its subtree', () => {
 
 test('an unknown space resolves to nothing', () => {
   expect(resolveSpaceRooms(spaceRooms, 'nowhere')).toBeUndefined();
+});
+
+const merges = [
+  {
+    id: 'b6e1e6b2-0000-0000-0000-000000000000',
+    name: 'Jane Doe',
+    childRoomIds: ['!whatsapp:example.org', '!signal:example.org'],
+  },
+  {
+    id: 'c7f2f7c3-0000-0000-0000-000000000000',
+    name: 'Support Bridge',
+    childRoomIds: ['!telegram:example.org', '!discord:example.org'],
+  },
+];
+
+test('a merge resolves by its synthetic id or its name', () => {
+  expect(resolveMergeTarget(merges, 'b6e1e6b2-0000-0000-0000-000000000000')).toBe(
+    'b6e1e6b2-0000-0000-0000-000000000000'
+  );
+  expect(resolveMergeTarget(merges, 'Jane Doe')).toBe('b6e1e6b2-0000-0000-0000-000000000000');
+  expect(resolveMergeTarget(merges, 'jane doe')).toBe('b6e1e6b2-0000-0000-0000-000000000000');
+});
+
+test('an unknown merge name resolves to nothing', () => {
+  expect(resolveMergeTarget(merges, 'nowhere')).toBeUndefined();
+});
+
+test('a merge resolves to every one of its child room ids', () => {
+  expect(resolveMergeRooms(merges, 'Support Bridge')).toEqual([
+    '!telegram:example.org',
+    '!discord:example.org',
+  ]);
+});
+
+test('an unknown merge resolves to no rooms', () => {
+  expect(resolveMergeRooms(merges, 'nowhere')).toBeUndefined();
 });

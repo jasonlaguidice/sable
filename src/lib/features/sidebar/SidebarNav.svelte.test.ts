@@ -65,8 +65,10 @@ import SidebarNav from './SidebarNav.svelte';
 import { RoomList } from '#lib/rooms/room-list.svelte.js';
 import type { CoreClient } from '#lib/core/client.svelte.js';
 import { setPreference } from '#lib/settings/preferences.svelte.js';
+import { mergedRooms } from '#lib/rooms/merged-rooms.svelte.js';
 
 afterEach(() => {
+  mergedRooms.replace({});
   document.body.replaceChildren();
   localStorage.clear();
   setPreference('showHome', false);
@@ -305,6 +307,110 @@ test('a section totals its notifying rooms in green', async () => {
     const rooms = document.querySelector('.rail a[href="/rooms"]');
     expect(rooms?.querySelector('.unread-badge-count')?.textContent).toBe('4');
     expect(rooms?.querySelector('.unread-badge-highlight')).not.toBeNull();
+  } finally {
+    await unmount(instance);
+  }
+});
+
+function dm(roomId: string, unread: number, timestamp: number): RoomSummary {
+  return {
+    ...space(roomId, roomId.slice(1, 2).toUpperCase()),
+    is_space: false,
+    is_direct: true,
+    direct_targets: [`@${roomId.slice(1, 2)}:example.org`],
+    unread,
+    latest_event: { sender: null, body: 'hi', timestamp, sending: false, event_id: null },
+  };
+}
+
+async function mountWithRooms(rooms: RoomSummary[]) {
+  const core = {
+    subscribeEvents: () => () => {},
+    commands: {
+      subscribeRoomList: () => Promise.resolve({ subscription: 1, rooms }),
+      roomNotificationModes: (roomIds: readonly string[]) =>
+        Promise.resolve(
+          roomIds.map((room_id) => ({ room_id, room: null, default: 'all' as const }))
+        ),
+      unsubscribe: () => Promise.resolve(),
+    },
+  } as unknown as CoreClient;
+  const roomList = new RoomList(core);
+  fixture.roomList = roomList;
+  await roomList.start();
+  await vi.waitFor(() => {
+    expect(roomList.settled).toBe(true);
+  });
+  const instance = mount(SidebarNav, { target: document.body, props: { mobile: true } });
+  await tick();
+  return instance;
+}
+
+function directAvatars(): (string | null)[] {
+  return [...document.querySelectorAll('.rail a[href^="/direct/"]')].map((link) =>
+    link.getAttribute('href')
+  );
+}
+
+test('a muted merge adds nothing to the rail avatars or the Direct and Home totals', async () => {
+  setPreference('showHome', true);
+  const id = mergedRooms.createMerge(
+    'Muted',
+    ['!a:example.org', '!b:example.org'],
+    '!a:example.org'
+  );
+  mergedRooms.setNotifications(id, 'mute');
+  const instance = await mountWithRooms([dm('!a:example.org', 3, 10), dm('!b:example.org', 4, 20)]);
+  try {
+    expect(directAvatars()).toEqual([]);
+    expect(document.querySelector('.rail a[href="/direct"] .unread-badge')).toBeNull();
+    expect(document.querySelector('.rail a[href="/home"] .unread-badge')).toBeNull();
+  } finally {
+    await unmount(instance);
+  }
+});
+
+test('an unread merge takes one rail avatar linking to the merge, badged with its total', async () => {
+  const id = mergedRooms.createMerge(
+    'Merged',
+    ['!a:example.org', '!b:example.org'],
+    '!a:example.org'
+  );
+  const instance = await mountWithRooms([dm('!a:example.org', 3, 10), dm('!b:example.org', 4, 20)]);
+  try {
+    expect(directAvatars()).toEqual([`/direct/${id}`]);
+    const link = document.querySelector(`.rail a[href="/direct/${id}"]`);
+    expect(link?.getAttribute('aria-label')).toBe('Merged');
+    expect(link?.querySelector('.unread-badge-count')?.textContent).toBe('7');
+  } finally {
+    await unmount(instance);
+  }
+});
+
+test('the Direct total beyond the top three avatars applies a merge mode once', async () => {
+  const id = mergedRooms.createMerge(
+    'Merged',
+    ['!a:example.org', '!b:example.org'],
+    '!a:example.org'
+  );
+  mergedRooms.setNotifications(id, 'mute');
+  const instance = await mountWithRooms([
+    dm('!a:example.org', 3, 10),
+    dm('!b:example.org', 4, 20),
+    dm('!f:example.org', 2, 5),
+    dm('!c:example.org', 1, 30),
+    dm('!d:example.org', 1, 40),
+    dm('!e:example.org', 1, 50),
+  ]);
+  try {
+    expect(directAvatars()).toEqual([
+      '/direct/!e%3Aexample.org',
+      '/direct/!d%3Aexample.org',
+      '/direct/!c%3Aexample.org',
+    ]);
+    expect(document.querySelector('.rail a[href="/direct"] .unread-badge-count')?.textContent).toBe(
+      '2'
+    );
   } finally {
     await unmount(instance);
   }

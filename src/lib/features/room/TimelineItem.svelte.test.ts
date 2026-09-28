@@ -466,7 +466,10 @@ test('edits an own image caption without dropping its media details', async () =
   };
   const instance = mount(TimelineItemHarness, {
     target: document.body,
-    props: { core, item: { item: image, collapsed: false, onEdit } },
+    props: {
+      core,
+      item: { item: image, collapsed: false, roomId: '!room:example.org', onEdit },
+    },
   });
   await tick();
 
@@ -476,7 +479,7 @@ test('edits an own image caption without dropping its media details', async () =
   await tick();
   document.querySelector<HTMLButtonElement>('.message-actions button')?.click();
 
-  expect(onEdit).toHaveBeenCalledWith('$item', 'caption', null, true);
+  expect(onEdit).toHaveBeenCalledWith('!room:example.org', '$item', 'caption', null, true);
   await unmount(instance);
 });
 
@@ -579,12 +582,15 @@ test('opens an image from a mobile pointer interaction', async () => {
 
 test('opens a per-message profile avatar through viewer callback', async () => {
   const onPersonaAvatarClick = vi.fn();
+  // avatar_url is normally an mxc:// URI, routed through MediaImage's
+  // fetchMedia, unconfigured in this standalone test. A plain URL dodges
+  // that to test just the click-to-callback wiring.
   const persona = {
     ...item(false),
     per_message_profile: {
       id: 'kris',
       display_name: 'Kris',
-      avatar_url: 'mxc://example.org/kris',
+      avatar_url: 'https://example.org/kris.png',
       pronouns: [],
       color_on_light: null,
       color_on_dark: null,
@@ -610,7 +616,7 @@ test('opens a per-message profile avatar through viewer callback', async () => {
   avatarButton.click();
   await tick();
 
-  expect(onPersonaAvatarClick).toHaveBeenCalledWith('mxc://example.org/kris', 'Kris');
+  expect(onPersonaAvatarClick).toHaveBeenCalledWith('https://example.org/kris.png', 'Kris');
   expect(
     profileTrigger.getAttribute('aria-expanded') ?? profileTrigger.getAttribute('data-state')
   ).toMatch(/false|closed/);
@@ -782,6 +788,56 @@ test('opens message actions on right click', async () => {
   await tick();
 
   expect(document.querySelector('.menu-surface')?.textContent).toContain('Reply');
+  await unmount(instance);
+});
+
+test('shows the pin action for a normal (non-merged) room', async () => {
+  const instance = mount(TimelineItemHarness, {
+    target: document.body,
+    props: {
+      core,
+      item: { item: item(false), collapsed: false, roomId: '!room:example.org' },
+    },
+  });
+  await tick();
+  const message = document.querySelector('.message');
+  if (!message) throw new Error('message was not rendered');
+
+  message.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  await tick();
+
+  expect(document.querySelector('.menu-surface')?.textContent).toContain('Pin message');
+  await unmount(instance);
+});
+
+test('shows the pin action for a merged-view item', async () => {
+  // The pin action is available for a merged-view item, using this
+  // item's own per-item roomId.
+  //
+  // sourceBadge.icon is normally an mxc:// URI (resolveMergeChildIcon's
+  // output), which would route through MediaImage's unconfigured
+  // fetchMedia here. A plain URL dodges that, same tradeoff as
+  // RoomNav.svelte.test.ts.
+  const instance = mount(TimelineItemHarness, {
+    target: document.body,
+    props: {
+      core,
+      item: {
+        item: item(false),
+        collapsed: false,
+        roomId: '!room:example.org',
+        sourceBadge: { icon: '/icon.png', name: 'Telegram', encrypted: false },
+      },
+    },
+  });
+  await tick();
+  const message = document.querySelector('.message');
+  if (!message) throw new Error('message was not rendered');
+
+  message.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  await tick();
+
+  expect(document.querySelector('.menu-surface')?.textContent).toContain('Pin message');
   await unmount(instance);
 });
 
@@ -1124,6 +1180,11 @@ test('a touch context menu the row never saw pressed opens the sheet', async () 
   expect(document.querySelector('[data-dialog-content]')).not.toBeNull();
 
   await unmount(instance);
+  // Lifting the finger disarms the trailing-click guard so later tests' clicks land.
+  vi.useFakeTimers();
+  window.dispatchEvent(new PointerEvent('pointerup'));
+  vi.runAllTimers();
+  vi.useRealTimers();
 });
 
 test('a deleted message keeps its sender, its time and its menu', async () => {
@@ -1249,6 +1310,316 @@ test('a date divider stays a plain annotation with nothing to act on', async () 
   expect(document.querySelector('article')).toBeNull();
   expect(document.querySelector('.date-divider')).not.toBeNull();
 
+  await unmount(instance);
+});
+
+test('a real single-room message shows no source badge at all', async () => {
+  const instance = mount(TimelineItemHarness, {
+    target: document.body,
+    props: { core, item: { item: item(false), collapsed: false } },
+  });
+  await tick();
+
+  expect(document.querySelector('.message-source')).toBeNull();
+  await unmount(instance);
+});
+
+// sourceBadge.icon below is a plain URL rather than the mxc:// URI it would
+// carry in production, for the same reason noted on the pin-action test
+// above: fetchMedia isn't configured in this file, and none of these tests
+// assert anything about the resolved image itself.
+test('a merged-timeline message shows its source room icon', async () => {
+  const instance = mount(TimelineItemHarness, {
+    target: document.body,
+    props: {
+      core,
+      item: {
+        item: item(false),
+        collapsed: false,
+        sourceBadge: {
+          icon: 'https://example.org/signal.png',
+          name: 'Signal Bridge',
+          encrypted: null,
+        },
+      },
+    },
+  });
+  await tick();
+
+  const badge = document.querySelector('.message-source');
+  expect(badge).not.toBeNull();
+  expect(badge?.getAttribute('title')).toBe('Signal Bridge');
+  expect(badge?.textContent).toContain('Sent from Signal Bridge');
+  expect(document.querySelector('.message-encrypted')).toBeNull();
+  expect(document.querySelector('.message-unencrypted')).toBeNull();
+  await unmount(instance);
+});
+
+test('flags an encrypted source room explicitly', async () => {
+  const instance = mount(TimelineItemHarness, {
+    target: document.body,
+    props: {
+      core,
+      item: {
+        item: item(false),
+        collapsed: false,
+        sourceBadge: { icon: 'https://example.org/dm.png', name: 'Jane', encrypted: true },
+      },
+    },
+  });
+  await tick();
+
+  expect(document.querySelector('.message-encrypted')).not.toBeNull();
+  expect(document.querySelector('.message-encrypted')?.textContent).toContain(
+    'End-to-end encrypted'
+  );
+  expect(document.querySelector('.message-unencrypted')).toBeNull();
+  await unmount(instance);
+});
+
+test('flags a confirmed-unencrypted source room explicitly, not silently', async () => {
+  const instance = mount(TimelineItemHarness, {
+    target: document.body,
+    props: {
+      core,
+      item: {
+        item: item(false),
+        collapsed: false,
+        sourceBadge: {
+          icon: 'https://example.org/bridge.png',
+          name: 'WhatsApp Bridge',
+          encrypted: false,
+        },
+      },
+    },
+  });
+  await tick();
+
+  expect(document.querySelector('.message-unencrypted')).not.toBeNull();
+  expect(document.querySelector('.message-unencrypted')?.textContent).toContain('Not encrypted');
+  expect(document.querySelector('.message-encrypted')).toBeNull();
+  await unmount(instance);
+});
+
+test('shows neither encryption flag while the source room state has not loaded', async () => {
+  const instance = mount(TimelineItemHarness, {
+    target: document.body,
+    props: {
+      core,
+      item: {
+        item: item(false),
+        collapsed: false,
+        sourceBadge: { icon: 'https://example.org/unknown.png', name: 'Unknown', encrypted: null },
+      },
+    },
+  });
+  await tick();
+
+  expect(document.querySelector('.message-encrypted')).toBeNull();
+  expect(document.querySelector('.message-unencrypted')).toBeNull();
+  await unmount(instance);
+});
+
+test('the compact layout also carries the source badge', async () => {
+  const instance = mount(TimelineItemHarness, {
+    target: document.body,
+    props: {
+      core,
+      item: {
+        item: item(false),
+        collapsed: false,
+        layout: 'compact',
+        sourceBadge: {
+          icon: 'https://example.org/signal.png',
+          name: 'Signal Bridge',
+          encrypted: true,
+        },
+      },
+    },
+  });
+  await tick();
+
+  expect(document.querySelector('.compact-gutter .message-source')).not.toBeNull();
+  expect(document.querySelector('.compact-gutter .message-encrypted')).not.toBeNull();
+
+  await unmount(instance);
+});
+// --- The eight per-item actions pass through this row's own roomId,
+// tested here with a roomId that differs from the merged-view picker
+// target since TimelineItem has no notion of a picker.
+
+test('retrying a failed send passes this row its own roomId', async () => {
+  const onRetrySend = vi.fn();
+  const pending = {
+    ...item(false),
+    event_id: null,
+    transaction_id: 'tx-1',
+    send_state: { status: 'failed' as const, recoverable: false, error: 'offline' },
+  };
+  const instance = mount(TimelineItemHarness, {
+    target: document.body,
+    props: {
+      core,
+      item: { item: pending, collapsed: false, roomId: '!merged-child:example.org', onRetrySend },
+    },
+  });
+  await tick();
+
+  // Re-clicking on each retry sidesteps an occasional first-click miss
+  // from an earlier test's still-settling teardown. Harmless since
+  // `onRetrySend` is asserted against its final call, not call count.
+  await vi.waitFor(() => {
+    document.querySelector<HTMLButtonElement>('.send-failure button')?.click();
+    expect(onRetrySend).toHaveBeenCalledWith('!merged-child:example.org', 'tx-1');
+  });
+  await unmount(instance);
+});
+
+test('canceling a failed send passes this row its own roomId', async () => {
+  const onCancelSend = vi.fn();
+  const pending = {
+    ...item(false),
+    event_id: null,
+    transaction_id: 'tx-1',
+    send_state: { status: 'failed' as const, recoverable: false, error: 'offline' },
+  };
+  const instance = mount(TimelineItemHarness, {
+    target: document.body,
+    props: {
+      core,
+      item: { item: pending, collapsed: false, roomId: '!merged-child:example.org', onCancelSend },
+    },
+  });
+  await tick();
+
+  await vi.waitFor(() => {
+    document.querySelectorAll<HTMLButtonElement>('.send-failure button')[1]?.click();
+    expect(onCancelSend).toHaveBeenCalledWith('!merged-child:example.org', 'tx-1');
+  });
+  await unmount(instance);
+});
+
+test('toggling an existing reaction passes this row its own roomId', async () => {
+  const onToggleReaction = vi.fn();
+  const instance = mount(TimelineItemHarness, {
+    target: document.body,
+    props: {
+      core,
+      item: {
+        item: { ...item(false), reactions: [{ key: '👍', senders: ['@alice:example.org'] }] },
+        collapsed: false,
+        roomId: '!merged-child:example.org',
+        onToggleReaction,
+      },
+    },
+  });
+  await tick();
+
+  document.querySelector<HTMLButtonElement>('.reaction')?.click();
+
+  expect(onToggleReaction).toHaveBeenCalledWith('!merged-child:example.org', '$item', '👍');
+  await unmount(instance);
+});
+
+test('replying passes this row its own roomId alongside the event id', async () => {
+  const onReply = vi.fn();
+  const instance = mount(TimelineItemHarness, {
+    target: document.body,
+    props: {
+      core,
+      item: { item: item(false), collapsed: false, roomId: '!merged-child:example.org', onReply },
+    },
+  });
+  await tick();
+
+  document
+    .querySelector('.message')
+    ?.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  await tick();
+  document.querySelectorAll<HTMLElement>('.menu-surface .menu-item').forEach((menuItem) => {
+    if (menuItem.textContent.includes('Reply')) menuItem.click();
+  });
+
+  expect(onReply).toHaveBeenCalledWith('!merged-child:example.org', '$item');
+  await unmount(instance);
+});
+
+test('deleting a message passes this row its own roomId', async () => {
+  const onDelete = vi.fn();
+  const own = { ...item(false), is_own: true };
+  const instance = mount(TimelineItemHarness, {
+    target: document.body,
+    props: {
+      core,
+      item: { item: own, collapsed: false, roomId: '!merged-child:example.org', onDelete },
+    },
+  });
+  await tick();
+
+  document
+    .querySelector('.message')
+    ?.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  await tick();
+  document.querySelectorAll<HTMLElement>('.menu-surface .menu-item').forEach((menuItem) => {
+    if (menuItem.textContent.includes('Delete message')) menuItem.click();
+  });
+  await tick();
+
+  document.querySelector<HTMLButtonElement>('.dialog-form button[type="submit"]')?.click();
+
+  expect(onDelete).toHaveBeenCalledWith('!merged-child:example.org', '$item', null);
+  await unmount(instance);
+});
+
+function pollItem(): TimelineItemView {
+  return {
+    ...item(false),
+    content: {
+      kind: 'poll',
+      poll: {
+        question: 'Lunch?',
+        answers: [{ id: 'a1', text: 'Tacos', votes: 0, selected: false, voters: null }],
+        max_selections: 1,
+        undisclosed: false,
+        ended_at: null,
+        edited: false,
+      },
+    },
+  };
+}
+
+test('voting on a poll passes this row its own roomId', async () => {
+  const onVotePoll = vi.fn();
+  const instance = mount(TimelineItemHarness, {
+    target: document.body,
+    props: {
+      core,
+      item: { item: pollItem(), collapsed: false, roomId: '!merged-child:example.org', onVotePoll },
+    },
+  });
+  await tick();
+
+  document.querySelector<HTMLButtonElement>('.answer')?.click();
+
+  expect(onVotePoll).toHaveBeenCalledWith('!merged-child:example.org', '$item', ['a1']);
+  await unmount(instance);
+});
+
+test('ending a poll passes this row its own roomId', async () => {
+  const onEndPoll = vi.fn();
+  const own = { ...pollItem(), is_own: true };
+  const instance = mount(TimelineItemHarness, {
+    target: document.body,
+    props: {
+      core,
+      item: { item: own, collapsed: false, roomId: '!merged-child:example.org', onEndPoll },
+    },
+  });
+  await tick();
+
+  document.querySelector<HTMLButtonElement>('.end')?.click();
+
+  expect(onEndPoll).toHaveBeenCalledWith('!merged-child:example.org', '$item');
   await unmount(instance);
 });
 

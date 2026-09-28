@@ -2,14 +2,14 @@
   import { onDestroy } from 'svelte';
   import { on } from 'svelte/events';
 
-  import type { RoomTimeline } from '#lib/rooms/timeline.svelte.js';
+  import type { TimelineSnapshot } from '#lib/rooms/timeline.svelte.js';
 
   import { readReceiptEventId } from './timeline-format';
 
   const COALESCE_MS = 500;
 
   interface Props {
-    timeline: RoomTimeline;
+    timeline: Pick<TimelineSnapshot, 'items' | 'mode'>;
     /** The newest event whose row is fully scrolled past. */
     visibleEventId: string | null;
     onRead: (eventId: string) => Promise<void>;

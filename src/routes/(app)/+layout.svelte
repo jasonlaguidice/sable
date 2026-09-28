@@ -10,8 +10,14 @@
   import { BREAKPOINTS } from '#lib/ui/breakpoints.js';
   import { createMediaQuery } from '#lib/ui/media-query.svelte.js';
   import { useCoreClient } from '#lib/core/context.js';
-  import { findRoomByPathId, provideRoomList, RoomList } from '#lib/rooms/room-list.svelte.js';
+  import { mergedRooms, type Merge } from '#lib/rooms/merged-rooms.svelte.js';
+  import { provideRoomList, RoomList } from '#lib/rooms/room-list.svelte.js';
   import { roomSectionPath } from '#lib/rooms/permalink.js';
+  import {
+    conversationPath,
+    markConversationRead,
+    openConversationId,
+  } from '#lib/rooms/merge-navigation.js';
   import { provideSpaceSidebar, SpaceSidebar } from '#lib/spaces/sidebar-layout.svelte.js';
   import { PersonaStore, providePersonaStore } from '#lib/personas/personas.svelte.js';
   import { Bookmarks, provideBookmarks } from '#lib/features/room/bookmarks.svelte.js';
@@ -49,6 +55,7 @@
   import { accountSync } from '#lib/settings/account-sync.svelte.js';
   import {
     draftsDocument,
+    mergedRoomsDocument,
     recentEmojiDocument,
     scheduledDocument,
     settingsDocument,
@@ -85,7 +92,7 @@
   import ShortcutsHelpDialog from '#lib/ui/shortcuts/ShortcutsHelpDialog.svelte';
   import { registerGlobalShortcuts } from '#lib/ui/shortcuts/global-shortcuts.js';
   import { paletteState, shortcutsHelpState } from '#lib/ui/shortcuts/palette-state.svelte.js';
-  import { unreadRoomsByPriority } from '#lib/ui/shortcuts/room-jump.js';
+  import { unreadConversationsByPriority } from '#lib/ui/shortcuts/room-jump.js';
   import { markRoomsRead } from '#lib/features/sidebar/nav-rooms.js';
   import { hasUnread } from '#lib/rooms/unread.js';
   import { roomAtOffset } from '#lib/features/sidebar/visible-rooms.svelte.js';
@@ -118,7 +125,10 @@
     effectiveVolume(callUserIds.get(identity) ?? identity);
   const shareInbox = new ShareInbox();
 
-  let openRoomId = $derived(findRoomByPathId(roomList.rooms, page.params.roomId)?.room_id ?? null);
+  let openConversation = $derived(
+    openConversationId(roomList.rooms, mergedRooms.merges, page.params.roomId)
+  );
+
   let incoming = $derived(incomingCalls.calls.at(0) ?? null);
   let incomingProfile = $state.raw<{ name: string; avatar: string | null } | null>(null);
   let loadingAnimal = $derived(preferences.loadingAnimal || null);
@@ -223,11 +233,15 @@
     draftsDocument,
     recentEmojiDocument,
     scheduledDocument,
+    mergedRoomsDocument,
   ];
 
+  // This should sync even if the settings sync preference is unset, so this global
+  // toggle has to be adjusted and checks added for drafts and scheduled messages
+  // (and any other future features gated behind the sync toggle) individually
   $effect(() => {
     void core.accountRevision;
-    if (core.status !== 'ready' || !preferences.settingsSync) return;
+    if (core.status !== 'ready') return;
 
     return accountSync.start(core, syncDocuments);
   });
@@ -488,7 +502,9 @@
 
     void roomList.start();
     void spaceSidebar.start(core);
-    notifications.start(core, openNotification);
+    // rooms lets notifications resolve a hidden merge child's identity
+    // and avatar to its merge (see notifications.svelte.ts).
+    notifications.start(core, openNotification, () => roomList.rooms);
     presence.start(core);
     return () => {
       roomList.stop();
@@ -498,10 +514,10 @@
     };
   });
 
-  async function openNotification(roomId: string): Promise<void> {
+  async function openNotification(roomId: string, eventId: string | null = null): Promise<void> {
     await tick();
     await roomList.start();
-    await goto(roomSectionPath(roomList.rooms, roomId));
+    await goto(roomSectionPath(roomList.rooms, roomId, eventId ?? undefined));
   }
 
   $effect(() => {
@@ -542,7 +558,18 @@
 
   $effect(() => {
     if (core.status !== 'ready') return;
-    notifications.readRoom(visible ? openRoomId : null);
+    if (!visible || openConversation === null) {
+      notifications.readRoom(null);
+      return;
+    }
+    const merge = mergedRooms.merges[openConversation] as Merge | undefined;
+    if (merge === undefined) notifications.readRoom(openConversation);
+    else {
+      notifications.readMerge(
+        openConversation,
+        merge.children.map((child) => child.roomId)
+      );
+    }
   });
 
   $effect(() => {
@@ -588,8 +615,18 @@
 
   let unreadCycleIndex = 0;
 
-  function jumpToRoom(roomId: string): void {
-    void goto(roomSectionPath(roomList.rooms, roomId));
+  function jumpTo(conversationId: string): void {
+    void goto(conversationPath(roomList.rooms, mergedRooms.merges, conversationId));
+  }
+
+  function unreadConversations(excludeId: string | null): string[] {
+    return unreadConversationsByPriority(
+      roomList.rooms,
+      excludeId,
+      roomList.unreadFor,
+      mergedRooms.list,
+      roomList.unreadForMerge
+    );
   }
 
   $effect(() => {
@@ -613,40 +650,44 @@
         void goto(resolve('/(app)/settings'));
       },
       'navigation.previousRoom': () => {
-        const target = roomAtOffset(openRoomId, -1);
-        if (target) jumpToRoom(target);
+        const target = roomAtOffset(openConversation, -1);
+        if (target) jumpTo(target);
       },
       'navigation.nextRoom': () => {
-        const target = roomAtOffset(openRoomId, 1);
-        if (target) jumpToRoom(target);
+        const target = roomAtOffset(openConversation, 1);
+        if (target) jumpTo(target);
       },
       'room.markRead': () => {
-        const room = roomList.byId(openRoomId);
-        markRoomsRead([room], core.commands, readReceiptIsPrivate());
+        markConversationRead(
+          openConversation,
+          roomList.rooms,
+          mergedRooms.merges,
+          core.commands,
+          readReceiptIsPrivate()
+        );
       },
       'room.markAllRead': () => {
         markRoomsRead(roomList.rooms, core.commands, readReceiptIsPrivate());
       },
       'navigation.nextUnread': () => {
-        const unread = unreadRoomsByPriority(roomList.rooms, openRoomId, roomList.unreadFor);
-        const target = unread[0];
+        const target = unreadConversations(openConversation)[0];
         if (!target) return;
         unreadCycleIndex = 0;
-        jumpToRoom(target.room_id);
+        jumpTo(target);
       },
       'navigation.cycleNextUnread': () => {
-        const unread = unreadRoomsByPriority(roomList.rooms, null, roomList.unreadFor);
+        const unread = unreadConversations(null);
         if (unread.length === 0) return;
         unreadCycleIndex = (unreadCycleIndex + 1) % unread.length;
         const target = unread[unreadCycleIndex];
-        if (target) jumpToRoom(target.room_id);
+        if (target) jumpTo(target);
       },
       'navigation.cyclePreviousUnread': () => {
-        const unread = unreadRoomsByPriority(roomList.rooms, null, roomList.unreadFor);
+        const unread = unreadConversations(null);
         if (unread.length === 0) return;
         unreadCycleIndex = (unreadCycleIndex - 1 + unread.length) % unread.length;
         const target = unread[unreadCycleIndex];
-        if (target) jumpToRoom(target.room_id);
+        if (target) jumpTo(target);
       },
     });
   });

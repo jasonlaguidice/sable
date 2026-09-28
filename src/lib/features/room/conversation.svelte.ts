@@ -31,18 +31,30 @@ import {
   stripProxyHtml,
 } from '#lib/personas/persona.js';
 import type { PersonaStore } from '#lib/personas/personas.svelte.js';
-import type { RoomTimeline } from '#lib/rooms/timeline.svelte.js';
+import type { TimelineSnapshot } from '#lib/rooms/timeline.svelte.js';
 import { preferences } from '#lib/settings/preferences.svelte.js';
 
 const NO_MENTIONS: OutgoingMentions = { userIds: [], room: false };
 
 export type ConversationSendResult = { kind: 'gifSearch'; query: string };
 
+export type OwnMessage = {
+  item: TimelineItemView;
+  itemId: string;
+  body: string;
+  html: string | null;
+};
+
 export type ConversationDeps = {
   core: CoreClient;
   personas: PersonaStore;
-  timeline: RoomTimeline;
+  // Only .items is ever read. Narrowed to this field so MergedTimeline
+  // can construct a Conversation without pretending to be a RoomTimeline.
+  timeline: Pick<TimelineSnapshot, 'items'>;
   roomId: () => string;
+  // The room an individual timeline item lives in, for a timeline that
+  // spans several rooms. Items it leaves unresolved belong to `roomId`.
+  itemRoomId?: (item: TimelineItemView) => string | undefined;
   encrypted?: () => boolean | null;
   threadRoot?: string | null;
 };
@@ -52,8 +64,9 @@ export class Conversation {
 
   readonly #core: CoreClient;
   readonly #personas: PersonaStore;
-  readonly #timeline: RoomTimeline;
+  readonly #timeline: Pick<TimelineSnapshot, 'items'>;
   readonly #roomId: () => string;
+  readonly #itemRoomId: (item: TimelineItemView) => string | undefined;
   readonly #encrypted: () => boolean | null;
   readonly #threadRoot: string | null;
   /* eslint-disable-next-line svelte/prefer-svelte-reactivity */
@@ -64,6 +77,7 @@ export class Conversation {
     personas,
     timeline,
     roomId,
+    itemRoomId,
     encrypted,
     threadRoot = null,
   }: ConversationDeps) {
@@ -71,6 +85,7 @@ export class Conversation {
     this.#personas = personas;
     this.#timeline = timeline;
     this.#roomId = roomId;
+    this.#itemRoomId = itemRoomId ?? (() => undefined);
     this.#encrypted = encrypted ?? (() => null);
     this.#threadRoot = threadRoot;
   }
@@ -295,15 +310,22 @@ export class Conversation {
     await this.#core.commands.setTyping(targetRoomId, typing);
   };
 
-  readonly retrySend = (transactionId: string): void => {
-    void this.#core.commands.retrySend(this.#roomId(), transactionId, this.#threadRoot);
+  // These six take an explicit roomId first rather than closing over
+  // this.#roomId(). Each acts on one already-sent message/poll, which in a
+  // merged view lives in a specific child room that need not match the
+  // send-target picker's current target. Real single-room callers wire
+  // these point-free (e.g. onRetrySend={conversation.retrySend}), since
+  // TimelineItem's own per-item roomId is already correct there too.
+  readonly retrySend = (roomId: string, transactionId: string): void => {
+    void this.#core.commands.retrySend(roomId, transactionId, this.#threadRoot);
   };
 
-  readonly cancelSend = (transactionId: string): void => {
-    void this.#core.commands.cancelSend(this.#roomId(), transactionId, this.#threadRoot);
+  readonly cancelSend = (roomId: string, transactionId: string): void => {
+    void this.#core.commands.cancelSend(roomId, transactionId, this.#threadRoot);
   };
 
   readonly toggleReaction = (
+    roomId: string,
     eventId: string,
     key: string,
     sourcePack: ImageSourcePackView | null = null
@@ -315,7 +337,7 @@ export class Conversation {
           reaction.key === key && reaction.senders.includes(this.#core.session?.user_id ?? '')
       );
     void this.#core.commands.toggleReaction(
-      this.#roomId(),
+      roomId,
       eventId,
       key,
       this.#threadRoot,
@@ -323,16 +345,16 @@ export class Conversation {
     );
   };
 
-  readonly votePoll = (eventId: string, answers: string[]): void => {
-    void this.#core.commands.votePoll(this.#roomId(), eventId, answers, this.#threadRoot);
+  readonly votePoll = (roomId: string, eventId: string, answers: string[]): void => {
+    void this.#core.commands.votePoll(roomId, eventId, answers, this.#threadRoot);
   };
 
-  readonly endPoll = (eventId: string): void => {
-    void this.#core.commands.endPoll(this.#roomId(), eventId, this.#threadRoot);
+  readonly endPoll = (roomId: string, eventId: string): void => {
+    void this.#core.commands.endPoll(roomId, eventId, this.#threadRoot);
   };
 
-  readonly redact = (eventId: string, reason: string | null): void => {
-    void this.#core.commands.redact(this.#roomId(), eventId, reason, this.#threadRoot);
+  readonly redact = (roomId: string, eventId: string, reason: string | null): void => {
+    void this.#core.commands.redact(roomId, eventId, reason, this.#threadRoot);
   };
 
   readonly reply = (eventId: string): void => {
@@ -366,9 +388,9 @@ export class Conversation {
     this.context = { kind: 'edit', eventId, timelineItemId: item?.id, body, html, mediaCaption };
   };
 
-  readonly editLast = (): void => {
+  readonly lastOwnMessage = (): OwnMessage | null => {
     const userId = this.#core.session?.user_id;
-    if (!userId) return;
+    if (!userId) return null;
 
     for (let index = this.#timeline.items.length - 1; index >= 0; index -= 1) {
       const item = this.#timeline.items[index];
@@ -376,9 +398,14 @@ export class Conversation {
       if (!itemId || item.sender !== userId) continue;
       if (item.content.kind !== 'message') continue;
 
-      this.edit(itemId, item.content.body, item.content.html);
-      return;
+      return { item, itemId, body: item.content.body, html: item.content.html };
     }
+    return null;
+  };
+
+  readonly editLast = (): void => {
+    const last = this.lastOwnMessage();
+    if (last) this.edit(last.itemId, last.body, last.html);
   };
 
   readonly clearContext = (): void => {
@@ -389,6 +416,8 @@ export class Conversation {
     this.#requestedDetails.clear();
   };
 
+  // A reply lives in the same room as the event it answers, so each detail
+  // is fetched in the replying item's own room.
   readonly fetchMissingReplyDetails = (): void => {
     const roomId = this.#roomId();
 
@@ -401,7 +430,7 @@ export class Conversation {
 
       this.#requestedDetails.add(eventId);
       void this.#core.commands
-        .fetchEventDetails(roomId, eventId, this.#threadRoot)
+        .fetchEventDetails(this.#itemRoomId(item) ?? roomId, eventId, this.#threadRoot)
         .catch((error: unknown) => {
           console.debug('[sable room] reply details unavailable', error);
         });

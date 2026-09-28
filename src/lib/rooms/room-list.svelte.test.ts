@@ -448,3 +448,61 @@ test('looks rooms up by id and labels them by name, then alias, then id', () => 
   roomList.rooms = [{ room_id: '!missing:example.org', name: 'Arrived' }] as RoomSummary[];
   expect(roomList.labelFor('!missing:example.org')).toBe('Arrived');
 });
+
+test('unreadForMerge sums its joined children through unreadFor, then applies the merge mode', async () => {
+  const loud = {
+    room_id: '!loud:example.org',
+    state: 'joined',
+    unread: 3,
+    highlight: 1,
+    marked_unread: false,
+  } as RoomSummary;
+  const muted = {
+    room_id: '!muted:example.org',
+    state: 'joined',
+    unread: 5,
+    highlight: 0,
+    marked_unread: false,
+  } as RoomSummary;
+  const core = {
+    subscribeEvents: vi.fn(() => () => {}),
+    commands: {
+      subscribeRoomList: vi.fn(() => Promise.resolve({ subscription: 1, rooms: [loud, muted] })),
+      roomNotificationModes: vi.fn((roomIds: readonly string[]) =>
+        Promise.resolve(
+          roomIds.map((room_id) => ({
+            room_id,
+            room: room_id === muted.room_id ? ('mute' as const) : null,
+            default: 'all' as const,
+          }))
+        )
+      ),
+      unsubscribe: vi.fn(() => Promise.resolve()),
+    },
+  } as unknown as CoreClient;
+  const roomList = new RoomList(core);
+  await roomList.start();
+  await vi.waitFor(() => {
+    expect(roomList.settled).toBe(true);
+  });
+  const children = [
+    { roomId: loud.room_id, icon: null },
+    { roomId: muted.room_id, icon: null },
+    { roomId: '!missing:example.org', icon: null },
+  ];
+
+  expect(roomList.unreadForMerge({ children, notifications: 'all' })).toEqual({
+    unread: 3,
+    highlight: 1,
+    marked: false,
+    notifying: 3,
+  });
+  expect(roomList.unreadForMerge({ children, notifications: 'mentions' }).notifying).toBe(1);
+  expect(roomList.unreadForMerge({ children, notifications: 'mute' })).toEqual({
+    unread: 0,
+    highlight: 0,
+    marked: false,
+    notifying: 0,
+  });
+  roomList.stop();
+});
