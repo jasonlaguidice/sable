@@ -38,6 +38,9 @@ export default defineConfig({
     // Keep the frontend endpoint aligned with src-tauri/tauri.conf.json.
     port: 3000,
     strictPort: true,
+    // Lets a local reverse proxy (Traefik, Caddy, ...) fronting dev with its
+    // own hostname past Vite's DNS-rebinding guard. Unset by default.
+    allowedHosts: process.env.SABLE_DEV_ALLOWED_HOSTS?.split(',').map((host) => host.trim()),
     watch: {
       ignored: (path) => {
         const file = isAbsolute(path) ? relative(process.cwd(), path) : path;
