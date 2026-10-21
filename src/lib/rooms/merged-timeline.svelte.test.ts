@@ -1,0 +1,415 @@
+import { expect, test, vi } from 'vitest';
+
+import type { CoreEvent, TimelineFocusView, TimelineItemView } from '#src/generated/protocol';
+import type { CoreClient } from '#lib/core/client.svelte.js';
+
+import {
+  activeMergedTimeline,
+  ActiveMergedTimeline,
+  MergedTimeline,
+} from './merged-timeline.svelte';
+
+function item(id: string, timestamp: number, eventId = `$${id}`): TimelineItemView {
+  return {
+    id,
+    event_id: eventId,
+    transaction_id: null,
+    send_state: null,
+    sender: '@alice:example.org',
+    sender_name: 'Alice',
+    sender_avatar: null,
+    timestamp,
+    content: { kind: 'message', body: id, html: id, emote: false, notice: false, edited: false },
+    in_reply_to: null,
+    thread_root: null,
+    thread_summary: null,
+    reactions: [],
+    is_own: false,
+    read_by: [],
+    per_message_profile: null,
+    bundled_link_previews: [],
+    mention: 'none',
+  };
+}
+
+function virtualItem(id: string, kind: 'read_marker' | 'timeline_start'): TimelineItemView {
+  return {
+    id,
+    event_id: null,
+    transaction_id: null,
+    send_state: null,
+    sender: null,
+    sender_name: null,
+    sender_avatar: null,
+    timestamp: 0,
+    content: { kind },
+    in_reply_to: null,
+    thread_root: null,
+    thread_summary: null,
+    reactions: [],
+    is_own: false,
+    read_by: [],
+    per_message_profile: null,
+    bundled_link_previews: [],
+    mention: 'none',
+  };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((next, fail) => {
+    resolve = next;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
+// A per-room-configurable fake `CoreClient`. Each room can be given an
+// initial snapshot and a queue of backward-pagination pages; a room in
+// `failRooms` rejects `subscribeTimeline`. Mirrors the emit-then-resolve
+// ordering `timeline.svelte.test.ts`'s own `FakeCore` uses (a
+// `timeline_pagination` status event, then the `timeline_diff`, before the
+// `paginate` command's own promise resolves) so a live-mode settle
+// completes synchronously within the same `await`, matching real
+// `RoomTimeline` behavior without needing fake timers.
+class FakeCore {
+  private readonly listeners = new Set<(event: CoreEvent) => void>();
+  private nextSubscription = 1;
+  readonly failRooms = new Set<string>();
+  readonly itemsByRoom = new Map<string, TimelineItemView[]>();
+  readonly historyByRoom = new Map<string, TimelineItemView[][]>();
+  readonly subscriptionRoomIds = new Map<number, string>();
+  readonly subscribeCalls: Array<{
+    roomId: string;
+    focus: TimelineFocusView;
+    hiddenEvents: boolean;
+  }> = [];
+  readonly paginateCalls: Array<{ subscription: number; roomId: string }> = [];
+  readonly unsubscribed: number[] = [];
+
+  subscribeTimeline(roomId: string, focus: TimelineFocusView, hiddenEvents = false) {
+    this.subscribeCalls.push({ roomId, focus, hiddenEvents });
+    if (this.failRooms.has(roomId)) {
+      return Promise.reject(new Error(`subscribe failed for ${roomId}`));
+    }
+    const subscription = this.nextSubscription;
+    this.nextSubscription += 1;
+    this.subscriptionRoomIds.set(subscription, roomId);
+    return Promise.resolve({ subscription, items: this.itemsByRoom.get(roomId) ?? [] });
+  }
+
+  paginate(
+    subscription: number,
+    direction: 'backward' | 'forward'
+  ): Promise<{ direction: 'backward' | 'forward'; reached_end: boolean }> {
+    const roomId = this.subscriptionRoomIds.get(subscription);
+    if (roomId === undefined) throw new Error(`unknown subscription ${String(subscription)}`);
+    this.paginateCalls.push({ subscription, roomId });
+
+    const pages = this.historyByRoom.get(roomId) ?? [];
+    const page = pages.shift();
+    if (!page || page.length === 0) {
+      return Promise.resolve({ direction, reached_end: true });
+    }
+
+    this.emit({ type: 'timeline_pagination', subscription, loading: false, reached_start: true });
+    for (const value of page)
+      this.emit({ type: 'timeline_diff', subscription, diffs: [{ op: 'push_front', value }] });
+    return Promise.resolve({ direction, reached_end: pages.length === 0 });
+  }
+
+  unsubscribe(subscription: number) {
+    this.unsubscribed.push(subscription);
+    return Promise.resolve();
+  }
+
+  subscribeEvents(listener: (event: CoreEvent) => void) {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  emit(event: CoreEvent) {
+    for (const listener of this.listeners) listener(event);
+  }
+
+  get commands(): this {
+    return this;
+  }
+}
+
+function core(): CoreClient {
+  return new FakeCore() as unknown as CoreClient;
+}
+
+test('merges items from every child into one timestamp-ordered array', async () => {
+  const fake = new FakeCore();
+  fake.itemsByRoom.set('!a:example.org', [item('a-2', 20), item('a-3', 30)]);
+  fake.itemsByRoom.set('!b:example.org', [item('b-1', 10), item('b-4', 40)]);
+  const merged = new MergedTimeline(fake as unknown as CoreClient);
+
+  await merged.start(['!a:example.org', '!b:example.org']);
+
+  expect(merged.items.map((entry) => entry.id)).toEqual(['b-1', 'a-2', 'a-3', 'b-4']);
+  expect(merged.hasSnapshot).toBe(true);
+  expect(merged.loading).toBe(false);
+  expect(merged.mode).toEqual({ kind: 'live' });
+});
+
+test('a child room read_marker merges in next to its own neighbors, not at timestamp 0', async () => {
+  const fake = new FakeCore();
+  // The core gives read_marker/timeline_start a raw timestamp of 0. Left
+  // uncorrected, sorting the merge by that raw value would put b-marker
+  // before every other item here, including b-old. That lands the initial
+  // scroll target far above where B actually left off reading.
+  fake.itemsByRoom.set('!a:example.org', [item('a-1', 5000), item('a-2', 6000)]);
+  fake.itemsByRoom.set('!b:example.org', [
+    item('b-old', 1000),
+    virtualItem('b-marker', 'read_marker'),
+    item('b-new', 2000),
+  ]);
+  const merged = new MergedTimeline(fake as unknown as CoreClient);
+
+  await merged.start(['!a:example.org', '!b:example.org']);
+
+  expect(merged.items.map((entry) => entry.id)).toEqual([
+    'b-old',
+    'b-marker',
+    'b-new',
+    'a-1',
+    'a-2',
+  ]);
+});
+
+test('itemRoomIds attributes every item to its real child room, collision-safe', async () => {
+  const fake = new FakeCore();
+  // Both rooms independently produce an item with the same `id` (matching
+  // matrix-sdk-ui's per-timeline-instance unique_id counters in practice).
+  // itemRoomIds must still tell them apart since it's keyed by the item
+  // object itself, not the (possibly colliding) id string.
+  fake.itemsByRoom.set('!a:example.org', [item('dup', 10, '$a-event')]);
+  fake.itemsByRoom.set('!b:example.org', [item('dup', 20, '$b-event')]);
+  const merged = new MergedTimeline(fake as unknown as CoreClient);
+
+  await merged.start(['!a:example.org', '!b:example.org']);
+
+  const fromA = merged.items.find((entry) => entry.event_id === '$a-event');
+  const fromB = merged.items.find((entry) => entry.event_id === '$b-event');
+  if (!fromA || !fromB) throw new Error('expected both colliding items in the merge');
+
+  expect(merged.itemRoomIds.get(fromA)).toBe('!a:example.org');
+  expect(merged.itemRoomIds.get(fromB)).toBe('!b:example.org');
+});
+
+test('hasSnapshot only flips once every child has reported its own snapshot', async () => {
+  const fake = new FakeCore();
+  const pendingA = deferred<{ subscription: number; items: TimelineItemView[] }>();
+  const pendingB = deferred<{ subscription: number; items: TimelineItemView[] }>();
+  let call = 0;
+  fake.subscribeTimeline = (_roomId: string) => {
+    call += 1;
+    return call === 1 ? pendingA.promise : pendingB.promise;
+  };
+  const merged = new MergedTimeline(fake as unknown as CoreClient);
+
+  const start = merged.start(['!a:example.org', '!b:example.org']);
+  expect(merged.loading).toBe(true);
+  expect(merged.hasSnapshot).toBe(false);
+
+  pendingA.resolve({ subscription: 1, items: [item('a-1', 10)] });
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(merged.hasSnapshot).toBe(false);
+
+  pendingB.resolve({ subscription: 2, items: [item('b-1', 20)] });
+  await start;
+
+  expect(merged.hasSnapshot).toBe(true);
+  expect(merged.items).toHaveLength(2);
+});
+
+test('backward pagination targets the child with the oldest loaded item and stops once satisfied', async () => {
+  const fake = new FakeCore();
+  fake.itemsByRoom.set('!a:example.org', [item('a-recent', 1000)]);
+  fake.itemsByRoom.set('!b:example.org', [item('b-recent', 100)]);
+  // B currently holds the oldest boundary (100 < 1000) and has a page ready.
+  fake.historyByRoom.set('!b:example.org', [[item('b-old', 50)]]);
+  const merged = new MergedTimeline(fake as unknown as CoreClient);
+  await merged.start(['!a:example.org', '!b:example.org']);
+
+  const reachedEnd = await merged.paginateBackward(1);
+
+  expect(fake.paginateCalls.map((call) => call.roomId)).toEqual(['!b:example.org']);
+  expect(merged.items.map((entry) => entry.id)).toEqual(['b-old', 'b-recent', 'a-recent']);
+  // B is exhausted (its only page came back with no more pages queued) but A
+  // was never touched, so the merge as a whole is not at 'end' yet.
+  expect(reachedEnd).toBe(false);
+  expect(merged.backwardPagination).toBe('idle');
+});
+
+test('backward pagination re-targets to the next-oldest child across multiple rounds', async () => {
+  const fake = new FakeCore();
+  fake.itemsByRoom.set('!a:example.org', [item('a-recent', 1000)]);
+  fake.itemsByRoom.set('!b:example.org', [item('b-recent', 900)]);
+  // B starts as the older boundary; once its single page is exhausted the
+  // merge must re-target to A rather than stopping or re-asking B.
+  fake.historyByRoom.set('!b:example.org', [[item('b-old', 500)]]);
+  fake.historyByRoom.set('!a:example.org', [[item('a-old', 400)]]);
+  const merged = new MergedTimeline(fake as unknown as CoreClient);
+  await merged.start(['!a:example.org', '!b:example.org']);
+
+  // Ask for more than either child's single page holds, forcing a second round.
+  const reachedEnd = await merged.paginateBackward(5);
+
+  expect(fake.paginateCalls.map((call) => call.roomId)).toEqual([
+    '!b:example.org',
+    '!a:example.org',
+  ]);
+  expect(merged.items.map((entry) => entry.id)).toEqual(['a-old', 'b-old', 'b-recent', 'a-recent']);
+  expect(reachedEnd).toBe(true);
+  expect(merged.backwardPagination).toBe('end');
+});
+
+test('a failing child is excluded with a warning but does not break the merge', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    const fake = new FakeCore();
+    fake.itemsByRoom.set('!a:example.org', [item('a-1', 10)]);
+    fake.failRooms.add('!b:example.org');
+    const merged = new MergedTimeline(fake as unknown as CoreClient);
+
+    await merged.start(['!a:example.org', '!b:example.org']);
+
+    expect(merged.error).toBeNull();
+    expect(merged.hasSnapshot).toBe(true);
+    expect(merged.items.map((entry) => entry.id)).toEqual(['a-1']);
+    expect(warn).toHaveBeenCalled();
+  } finally {
+    warn.mockRestore();
+  }
+});
+
+test('every child failing surfaces an error instead of an empty success', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    const fake = new FakeCore();
+    fake.failRooms.add('!a:example.org');
+    fake.failRooms.add('!b:example.org');
+    const merged = new MergedTimeline(fake as unknown as CoreClient);
+
+    await merged.start(['!a:example.org', '!b:example.org']);
+
+    expect(merged.error).toBe('load_failed');
+    expect(merged.hasSnapshot).toBe(false);
+    expect(merged.items).toEqual([]);
+  } finally {
+    warn.mockRestore();
+  }
+});
+
+test('subscribes every child with hidden events only when asked to', async () => {
+  const fake = new FakeCore();
+  const merged = new MergedTimeline(fake as unknown as CoreClient);
+
+  await merged.start(['!a:example.org', '!b:example.org']);
+  expect(fake.subscribeCalls.map((call) => call.hiddenEvents)).toEqual([false, false]);
+
+  await merged.start(['!a:example.org', '!b:example.org'], true);
+  expect(fake.subscribeCalls.slice(2).map((call) => call.hiddenEvents)).toEqual([true, true]);
+});
+
+test('ActiveMergedTimeline passes hidden events through to its timeline', async () => {
+  const fake = new FakeCore();
+  const active = new ActiveMergedTimeline(fake as unknown as CoreClient);
+
+  await active.start(Symbol('owner'), ['!a:example.org'], true);
+
+  expect(fake.subscribeCalls.map((call) => call.hiddenEvents)).toEqual([true]);
+});
+
+test('stop cleanly unsubscribes every child and detaches from further events', async () => {
+  const fake = new FakeCore();
+  fake.itemsByRoom.set('!a:example.org', [item('a-1', 10)]);
+  fake.itemsByRoom.set('!b:example.org', [item('b-1', 20)]);
+  const merged = new MergedTimeline(fake as unknown as CoreClient);
+  await merged.start(['!a:example.org', '!b:example.org']);
+
+  await merged.stop();
+
+  expect(fake.unsubscribed.slice().sort((a, b) => a - b)).toEqual([1, 2]);
+  expect(merged.items).toEqual([]);
+  expect(merged.hasSnapshot).toBe(false);
+
+  // A diff on the now-stopped subscription must not resurrect merged state.
+  fake.emit({
+    type: 'timeline_diff',
+    subscription: 1,
+    diffs: [{ op: 'push_back', value: item('late', 999) }],
+  });
+  expect(merged.items).toEqual([]);
+});
+
+test('stopping while a child subscription is still in flight leaves nothing leaked', async () => {
+  const fake = new FakeCore();
+  const pendingB = deferred<{ subscription: number; items: TimelineItemView[] }>();
+  let call = 0;
+  fake.subscribeTimeline = (_roomId: string) => {
+    call += 1;
+    if (call === 1) return Promise.resolve({ subscription: 1, items: [item('a-1', 10)] });
+    return pendingB.promise;
+  };
+  const merged = new MergedTimeline(fake as unknown as CoreClient);
+
+  const start = merged.start(['!a:example.org', '!b:example.org']);
+  await Promise.resolve();
+  await Promise.resolve();
+
+  const stop = merged.stop();
+  pendingB.resolve({ subscription: 2, items: [item('b-1', 20)] });
+  await Promise.all([start, stop]);
+
+  expect(merged.items).toEqual([]);
+  expect(merged.hasSnapshot).toBe(false);
+  // B's late subscription must have been torn down even though it resolved
+  // after stop() had already run.
+  expect(fake.unsubscribed).toContain(2);
+});
+
+test('ActiveMergedTimeline only lets its current owner stop it', async () => {
+  const fake = new FakeCore();
+  fake.itemsByRoom.set('!a:example.org', [item('a-1', 10)]);
+  const active = new ActiveMergedTimeline(fake as unknown as CoreClient);
+  const owner = Symbol('owner');
+  const intruder = Symbol('intruder');
+
+  await active.start(owner, ['!a:example.org']);
+  await active.stop(intruder);
+  expect(active.timeline.hasSnapshot).toBe(true);
+
+  await active.stop(owner);
+  expect(active.timeline.hasSnapshot).toBe(false);
+});
+
+test('activeMergedTimeline caches per client and per merge id', () => {
+  const clientA = core();
+  const clientB = core();
+
+  expect(activeMergedTimeline(clientA, 'merge-1')).toBe(activeMergedTimeline(clientA, 'merge-1'));
+  expect(activeMergedTimeline(clientA, 'merge-1')).not.toBe(
+    activeMergedTimeline(clientA, 'merge-2')
+  );
+  expect(activeMergedTimeline(clientA, 'merge-1')).not.toBe(
+    activeMergedTimeline(clientB, 'merge-1')
+  );
+});
+
+test('paginateForward is a live-mode no-op, matching RoomTimeline', async () => {
+  const fake = new FakeCore();
+  fake.itemsByRoom.set('!a:example.org', [item('a-1', 10)]);
+  const merged = new MergedTimeline(fake as unknown as CoreClient);
+  await merged.start(['!a:example.org']);
+
+  await expect(merged.paginateForward(25)).resolves.toBe(true);
+  expect(fake.paginateCalls).toEqual([]);
+  expect(merged.forwardPagination).toBe('idle');
+});

@@ -1,0 +1,201 @@
+import { expect, test } from 'vitest';
+
+import type { RoomSummary, TimelineItemView } from '#src/generated/protocol';
+import type { Merge } from './merged-rooms.svelte.js';
+
+import { MergeTargetController } from './merge-target.svelte.js';
+
+function room(overrides: Partial<RoomSummary>): RoomSummary {
+  return {
+    room_id: '!r:example.org',
+    canonical_alias: null,
+    name: null,
+    topic: null,
+    avatar_url: null,
+    is_direct: true,
+    direct_targets: [],
+    join_rule: 'invite',
+    tags: [],
+    state: 'joined',
+    encrypted: null,
+    is_space: false,
+    is_tombstoned: false,
+    room_type: null,
+    is_voice: false,
+    call_participants: [],
+    supports_knock: true,
+    supports_restricted: true,
+    supports_knock_restricted: true,
+    space_children: [],
+    unread: 0,
+    highlight: 0,
+    marked_unread: false,
+    latest_event: null,
+    ...overrides,
+  };
+}
+
+function merge(
+  overrides: Partial<Pick<Merge, 'autoFollow' | 'lastManualTarget' | 'children'>> = {}
+): Pick<Merge, 'autoFollow' | 'lastManualTarget' | 'children'> {
+  return {
+    autoFollow: true,
+    lastManualTarget: '!a:example.org',
+    children: [
+      { roomId: '!a:example.org', icon: null },
+      { roomId: '!b:example.org', icon: null },
+    ],
+    ...overrides,
+  };
+}
+
+function item(overrides: Partial<TimelineItemView> = {}): TimelineItemView {
+  return {
+    id: 'item',
+    event_id: '$item',
+    transaction_id: null,
+    send_state: null,
+    sender: '@alice:example.org',
+    sender_name: 'Alice',
+    sender_avatar: null,
+    timestamp: 0,
+    content: {
+      kind: 'message',
+      body: 'hi',
+      html: 'hi',
+      emote: false,
+      notice: false,
+      edited: false,
+    },
+    in_reply_to: null,
+    thread_root: null,
+    thread_summary: null,
+    reactions: [],
+    is_own: false,
+    read_by: [],
+    per_message_profile: null,
+    bundled_link_previews: [],
+    mention: 'none',
+    ...overrides,
+  };
+}
+
+test('open() with auto-follow on resolves the most-recent-activity child', () => {
+  const controller = new MergeTargetController();
+  const rooms = [
+    room({
+      room_id: '!a:example.org',
+      latest_event: { sender: null, body: '', timestamp: 10, sending: false, event_id: '$a' },
+    }),
+    room({
+      room_id: '!b:example.org',
+      latest_event: { sender: null, body: '', timestamp: 999, sending: false, event_id: '$b' },
+    }),
+  ];
+  controller.open(merge(), rooms);
+  expect(controller.target).toBe('!b:example.org');
+});
+
+test('open() with auto-follow on but no child activity falls back to lastManualTarget', () => {
+  const controller = new MergeTargetController();
+  controller.open(merge({ lastManualTarget: '!a:example.org' }), []);
+  expect(controller.target).toBe('!a:example.org');
+});
+
+test('open() with auto-follow off is frozen at lastManualTarget regardless of activity', () => {
+  const controller = new MergeTargetController();
+  const rooms = [
+    room({
+      room_id: '!b:example.org',
+      latest_event: { sender: null, body: '', timestamp: 999, sending: false, event_id: '$b' },
+    }),
+  ];
+  controller.open(merge({ autoFollow: false, lastManualTarget: '!a:example.org' }), rooms);
+  expect(controller.target).toBe('!a:example.org');
+});
+
+test('pick() becomes the active target immediately', () => {
+  const controller = new MergeTargetController();
+  controller.open(merge(), []);
+  controller.pick('!b:example.org');
+  expect(controller.target).toBe('!b:example.org');
+});
+
+test('the initial snapshot after open() never itself triggers a move (not a live arrival)', () => {
+  const controller = new MergeTargetController();
+  controller.open(merge({ lastManualTarget: '!a:example.org' }), []);
+  expect(controller.target).toBe('!a:example.org');
+
+  const inbound = item({ event_id: '$1', timestamp: 500, is_own: false });
+  controller.observeItems(true, true, [inbound], new Map([[inbound, '!b:example.org']]));
+
+  // First call after open() only primes the baseline. It must not jump.
+  expect(controller.target).toBe('!a:example.org');
+});
+
+test('a genuinely new inbound message after priming moves the target while auto-follow is on', () => {
+  const controller = new MergeTargetController();
+  controller.open(merge({ lastManualTarget: '!a:example.org' }), []);
+
+  const first = item({ event_id: '$1', timestamp: 100, is_own: false });
+  controller.observeItems(true, true, [first], new Map([[first, '!a:example.org']]));
+  expect(controller.target).toBe('!a:example.org'); // priming call, no move yet
+
+  const second = item({ event_id: '$2', timestamp: 200, is_own: false });
+  controller.observeItems(
+    true,
+    true,
+    [first, second],
+    new Map([
+      [first, '!a:example.org'],
+      [second, '!b:example.org'],
+    ])
+  );
+  expect(controller.target).toBe('!b:example.org');
+});
+
+test('a new inbound message never moves the target while auto-follow is off', () => {
+  const controller = new MergeTargetController();
+  controller.open(merge({ autoFollow: false, lastManualTarget: '!a:example.org' }), []);
+
+  controller.observeItems(false, true, [], new Map());
+  const inbound = item({ event_id: '$1', timestamp: 100, is_own: false });
+  controller.observeItems(false, true, [inbound], new Map([[inbound, '!b:example.org']]));
+
+  expect(controller.target).toBe('!a:example.org');
+});
+
+test('your own send never moves the target between triggers', () => {
+  const controller = new MergeTargetController();
+  controller.open(merge({ lastManualTarget: '!a:example.org' }), []);
+  controller.observeItems(true, true, [], new Map()); // prime with nothing loaded yet
+
+  const mine = item({ event_id: '$1', timestamp: 100, is_own: true });
+  controller.observeItems(true, true, [mine], new Map([[mine, '!b:example.org']]));
+
+  expect(controller.target).toBe('!a:example.org');
+});
+
+test('re-opening resets the inbound baseline so old items are not replayed as arrivals', () => {
+  const controller = new MergeTargetController();
+  controller.open(merge({ lastManualTarget: '!a:example.org' }), []);
+  const older = item({ event_id: '$1', timestamp: 100, is_own: false });
+  controller.observeItems(true, true, [older], new Map([[older, '!a:example.org']])); // primed
+
+  // Re-open (e.g. leaving and coming back) with the same already-seen item
+  // still present in the timeline snapshot. It must not be replayed.
+  controller.open(merge({ lastManualTarget: '!a:example.org' }), []);
+  controller.observeItems(true, true, [older], new Map([[older, '!a:example.org']]));
+  expect(controller.target).toBe('!a:example.org');
+});
+
+test('a manual pick sticks across an unrelated observeItems call with nothing new', () => {
+  const controller = new MergeTargetController();
+  controller.open(merge({ lastManualTarget: '!a:example.org' }), []);
+  const seen = item({ event_id: '$1', timestamp: 100, is_own: false });
+  controller.observeItems(true, true, [seen], new Map([[seen, '!a:example.org']])); // prime
+
+  controller.pick('!b:example.org');
+  controller.observeItems(true, true, [seen], new Map([[seen, '!a:example.org']])); // no new items
+  expect(controller.target).toBe('!b:example.org');
+});
