@@ -3,9 +3,9 @@
 import { mount, tick, unmount } from 'svelte';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
-import type { RoomSummary } from '#src/generated/protocol';
+import type { RoomListItemView } from '#src/generated/protocol';
 
-const roomsFixture = vi.hoisted(() => ({ rooms: [] as RoomSummary[] }));
+const roomsFixture = vi.hoisted(() => ({ rooms: [] as RoomListItemView[] }));
 
 // A shallow goto stores its state on the page, as SvelteKit does, so a
 // DialogFrame's back guard sees its own history entry and stays open.
@@ -27,15 +27,8 @@ vi.mock('$app/paths', () => ({
 }));
 vi.mock('#lib/i18n.js', () => ({
   i18n: {
-    subscribe(
-      run: (value: { t: (key: string, options?: Record<string, unknown>) => string }) => void
-    ) {
-      run({
-        t: (key, options) =>
-          options && 'count' in options ? `${key}:${String(options.count)}` : key,
-      });
-      return () => {};
-    },
+    t: (key: string, options?: Record<string, unknown>) =>
+      options && 'count' in options ? `${key}:${String(options.count)}` : key,
   },
 }));
 vi.mock('#lib/rooms/room-list.svelte.js', async (importOriginal) => ({
@@ -45,11 +38,12 @@ vi.mock('#lib/rooms/room-list.svelte.js', async (importOriginal) => ({
 
 import { goto } from '$app/navigation';
 import { mergedRooms } from '#lib/rooms/merged-rooms.svelte.js';
+import { withCounts } from '#lib/rooms/summary-fixtures.js';
 
 import MergeInfoDialog from './MergeInfoDialog.svelte';
 
-function room(overrides: Partial<RoomSummary>): RoomSummary {
-  return {
+function room(overrides: Partial<RoomListItemView>): RoomListItemView {
+  return withCounts({
     room_id: '!room:example.org',
     canonical_alias: null,
     name: null,
@@ -61,21 +55,21 @@ function room(overrides: Partial<RoomSummary>): RoomSummary {
     tags: [],
     state: 'joined',
     encrypted: null,
-    is_space: false,
     is_tombstoned: false,
-    room_type: null,
-    is_voice: false,
+    room_kind: 'text',
     call_participants: [],
+    screen_sharers: [],
     supports_knock: true,
     supports_restricted: true,
     supports_knock_restricted: true,
     space_children: [],
     unread: 0,
+    notifying: 0,
     highlight: 0,
     marked_unread: false,
     latest_event: null,
     ...overrides,
-  };
+  } as RoomListItemView);
 }
 
 beforeEach(() => {

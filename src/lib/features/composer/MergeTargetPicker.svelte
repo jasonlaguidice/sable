@@ -1,13 +1,13 @@
 <script lang="ts">
+  import { MediaQuery } from 'svelte/reactivity';
   import { Popover } from 'bits-ui';
   import ArrowsMergeIcon from 'phosphor-svelte/lib/ArrowsMergeIcon';
 
-  import type { RoomSummary } from '#src/generated/protocol';
+  import type { RoomListItemView } from '#src/generated/protocol';
   import { i18n } from '#lib/i18n.js';
   import { resolveMergeChildIcon } from '#lib/rooms/merge-child-icon.js';
   import type { MergeChild } from '#lib/rooms/merged-rooms.svelte.js';
   import { BREAKPOINTS } from '#lib/ui/breakpoints.js';
-  import { createMediaQuery } from '#lib/ui/media-query.svelte.js';
   import { overlayLayer } from '#lib/ui/overlay-layer.js';
   import Avatar from '#lib/ui/primitives/Avatar.svelte';
   import BottomSheet from '#lib/ui/primitives/BottomSheet.svelte';
@@ -22,7 +22,7 @@
   // "which identity is this message associated with" picker.
   interface Props {
     children: readonly MergeChild[];
-    rooms: readonly RoomSummary[];
+    rooms: readonly RoomListItemView[];
     activeRoomId: string;
     autoFollow: boolean;
     onPick: (roomId: string) => void;
@@ -40,8 +40,8 @@
     onBeforeOpen,
   }: Props = $props();
 
-  const appLayout = createMediaQuery(BREAKPOINTS.appLayout);
-  let desktop = $derived(appLayout.matches);
+  const appLayout = new MediaQuery(BREAKPOINTS.appLayout);
+  let desktop = $derived(appLayout.current);
   let open = $state(false);
 
   let activeChild = $derived(children.find((child) => child.roomId === activeRoomId) ?? null);
@@ -53,8 +53,8 @@
   let activeIcon = $derived(activeChild ? resolveMergeChildIcon(activeChild, rooms) : null);
   let label = $derived(
     activeName
-      ? $i18n.t('mergeTarget.sendingFrom', { name: activeName })
-      : $i18n.t('mergeTarget.label')
+      ? i18n.t('mergeTarget.sendingFrom', { name: activeName })
+      : i18n.t('mergeTarget.label')
   );
 
   function pick(roomId: string): void {
@@ -131,8 +131,8 @@
   </IconButton>
   <BottomSheet
     bind:open
-    label={$i18n.t('mergeTarget.heading')}
-    closeLabel={$i18n.t('mergeTarget.cancel')}
+    label={i18n.t('mergeTarget.heading')}
+    closeLabel={i18n.t('mergeTarget.cancel')}
   >
     <MergeTargetMenu
       {children}

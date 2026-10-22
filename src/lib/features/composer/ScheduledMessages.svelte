@@ -29,12 +29,17 @@
 
   interface Props {
     roomId: string;
+    /** Every child room of a merged conversation. When set, scheduled sends
+     *  are fetched account-wide and filtered to these rooms, and the
+     *  client-side queue is read across all of them, rather than tracking
+     *  only the currently targeted child. */
+    roomIds?: readonly string[];
     revision?: number;
     editing?: string | null;
     onEdit?: (id: string, body: string, formatted: string | null, target: ScheduledTarget) => void;
   }
 
-  let { roomId, revision = 0, editing = null, onEdit }: Props = $props();
+  let { roomId, roomIds, revision = 0, editing = null, onEdit }: Props = $props();
 
   const core = useCoreClient();
   let fetched = $state.raw<ScheduledMessageView[]>([]);
@@ -46,19 +51,26 @@
     fetched.filter((message) => message.delay_id !== editing && !pending.includes(message.delay_id))
   );
   let local = $derived(
-    queueFor(roomId, core.session?.account_id ?? '').filter((message) => message.id !== editing)
+    (roomIds
+      ? roomIds.flatMap((id) => queueFor(id, core.session?.account_id ?? ''))
+      : queueFor(roomId, core.session?.account_id ?? '')
+    ).filter((message) => message.id !== editing)
   );
   let total = $derived(remote.length + local.length);
 
   $effect(() => {
+    const merged = roomIds;
     const room = roomId;
     void revision;
     let alive = true;
 
     void core.rpc.messages
-      .scheduled({ room_id: room })
+      .scheduled({ room_id: merged ? null : room })
       .then((messages) => {
-        if (alive) fetched = messages ?? [];
+        if (!alive) return;
+        fetched = merged
+          ? (messages ?? []).filter((message) => merged.includes(message.room_id))
+          : (messages ?? []);
       })
       .catch((error: unknown) => {
         console.debug('[sable composer] scheduled messages unavailable', error);

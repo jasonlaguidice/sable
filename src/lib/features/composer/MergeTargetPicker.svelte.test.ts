@@ -3,10 +3,13 @@
 import { mount, tick, unmount } from 'svelte';
 import { afterEach, expect, test, vi } from 'vitest';
 
-import type { RoomSummary } from '#src/generated/protocol';
+import type { RoomListItemView } from '#src/generated/protocol';
 import type { MergeChild } from '#lib/rooms/merged-rooms.svelte.js';
+import { withCounts } from '#lib/rooms/summary-fixtures.js';
 
 import MergeTargetPicker from './MergeTargetPicker.svelte';
+
+vi.mock('#lib/i18n.js', () => import('#lib/test-support/i18n.js'));
 
 afterEach(() => {
   document.body.replaceChildren();
@@ -25,8 +28,8 @@ function stubDesktop(): void {
   );
 }
 
-function room(overrides: Partial<RoomSummary>): RoomSummary {
-  return {
+function room(overrides: Partial<RoomListItemView>): RoomListItemView {
+  return withCounts({
     room_id: '!r:example.org',
     canonical_alias: null,
     name: null,
@@ -52,7 +55,7 @@ function room(overrides: Partial<RoomSummary>): RoomSummary {
     marked_unread: false,
     latest_event: null,
     ...overrides,
-  };
+  } as unknown as RoomListItemView);
 }
 
 // icon is normally an mxc:// URI. A plain https:// URL here dodges
@@ -63,7 +66,7 @@ const children: MergeChild[] = [
   { roomId: '!discord:example.org', icon: 'https://example.org/dc-icon.png' },
 ];
 
-const rooms: RoomSummary[] = [
+const rooms: RoomListItemView[] = [
   room({ room_id: '!telegram:example.org', name: 'Telegram Bridge' }),
   room({ room_id: '!discord:example.org', name: 'Discord Bridge' }),
 ];

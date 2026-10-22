@@ -17,6 +17,19 @@ export type TimelineMode =
   | { kind: 'unread'; eventId: string }
   | { kind: 'focused'; eventId: string }
   | { kind: 'thread'; rootEventId: string };
+
+// Read-only slice of RoomTimeline that TimelineList.svelte reads.
+export interface TimelineSnapshot {
+  readonly items: readonly TimelineItemView[];
+  readonly loading: boolean;
+  readonly hasSnapshot: boolean;
+  readonly backwardPagination: BackwardPaginationState;
+  readonly forwardPagination: ForwardPaginationState;
+  readonly error: string | null;
+  readonly mode: TimelineMode;
+  readonly aggregations?: readonly TimelineItemView[];
+}
+
 type SubscriptionState = 'pending' | 'active' | 'stopped';
 
 const sharedTimelines = new WeakMap<CoreClient, ActiveRoomTimeline>();

@@ -36,11 +36,19 @@ function serverMessage(delayId: string, body: string) {
   return { delay_id: delayId, body, formatted: null, delivery_ts: Date.now() + 60_000 };
 }
 
+function scheduledIn(roomId: string, delayId: string, body: string) {
+  return { ...serverMessage(delayId, body), room_id: roomId };
+}
+
 const user = userEvent.setup();
+
+async function expand(): Promise<void> {
+  await user.click(await screen.findByRole('button', { name: /scheduled$/ }));
+}
 
 async function setup(): Promise<void> {
   render(ScheduledMessages, { roomId: ROOM });
-  await user.click(await screen.findByRole('button', { name: /scheduled$/ }));
+  await expand();
 }
 
 function bodies(): string[] {
@@ -153,4 +161,45 @@ test('deleting a queued message can be undone', async () => {
   toasts.items.at(-1)?.action?.run();
   flushSync();
   expect(scheduledQueue()).toEqual([queued]);
+});
+
+test('roomIds aggregates the scheduled sends of every listed room, filtering out others', async () => {
+  scheduledMessages.mockResolvedValue([
+    scheduledIn(ROOM, 'd1', 'in the targeted child'),
+    scheduledIn('!b:example.org', 'd2', 'in another child'),
+    scheduledIn('!unrelated:example.org', 'd3', 'in an unrelated room'),
+  ]);
+  render(ScheduledMessages, { roomId: ROOM, roomIds: [ROOM, '!b:example.org'] });
+  await expand();
+
+  // A merged conversation fetches account-wide, then narrows to its children.
+  expect(scheduledMessages).toHaveBeenCalledWith({ room_id: null });
+  expect(bodies()).toEqual(['in the targeted child', 'in another child']);
+});
+
+test('roomIds also merges the client-side queue of every listed room', async () => {
+  scheduledMessages.mockResolvedValue([]);
+  adoptQueue([
+    { id: 'q1', roomId: ROOM, body: 'queued here', formatted: null, dueTs: 0, owner: 'd' },
+    {
+      id: 'q2',
+      roomId: '!b:example.org',
+      body: 'queued in the other child',
+      formatted: null,
+      dueTs: 0,
+      owner: 'd',
+    },
+    {
+      id: 'q3',
+      roomId: '!unrelated:example.org',
+      body: 'queued outside the merge',
+      formatted: null,
+      dueTs: 0,
+      owner: 'd',
+    },
+  ]);
+  render(ScheduledMessages, { roomId: ROOM, roomIds: [ROOM, '!b:example.org'] });
+  await expand();
+
+  expect(bodies()).toEqual(['queued here', 'queued in the other child']);
 });

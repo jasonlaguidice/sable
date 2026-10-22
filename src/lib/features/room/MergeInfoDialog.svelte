@@ -88,7 +88,7 @@
   }
 </script>
 
-<DialogFrame {open} {onOpenChange} variant="verification" label={$i18n.t('mergeInfo.title')}>
+<DialogFrame {open} {onOpenChange} variant="verification" label={i18n.t('mergeInfo.title')}>
   {#if merge}
     <div class="merge-info">
       <div class="merge-heading">
@@ -100,9 +100,9 @@
         <span class="merge-name">{merge.name}</span>
       </div>
 
-      <SettingsSection headingId="merge-info-general" title={$i18n.t('mergeInfo.generalTitle')}>
+      <SettingsSection headingId="merge-info-general" title={i18n.t('mergeInfo.generalTitle')}>
         <div class="settings-form">
-          <FormField fieldId="merge-info-name" label={$i18n.t('mergeInfo.nameLabel')}>
+          <FormField fieldId="merge-info-name" label={i18n.t('mergeInfo.nameLabel')}>
             <TextInput
               id="merge-info-name"
               bind:value={name}
@@ -114,7 +114,7 @@
               }}
             />
           </FormField>
-          <FormField fieldId="merge-info-primary" label={$i18n.t('mergeInfo.primaryLabel')}>
+          <FormField fieldId="merge-info-primary" label={i18n.t('mergeInfo.primaryLabel')}>
             <Select
               id="merge-info-primary"
               items={primaryOptions}
@@ -126,13 +126,13 @@
           </FormField>
           <FormField
             fieldId="merge-info-notifications"
-            label={$i18n.t('mergeInfo.notificationsLabel')}
+            label={i18n.t('mergeInfo.notificationsLabel')}
           >
             <Select
               id="merge-info-notifications"
               items={notificationOptions.map((option) => ({
                 value: option.value,
-                label: $i18n.t(option.label),
+                label: i18n.t(option.label),
               }))}
               value={merge.notifications}
               onValueChange={(next: string) => {
@@ -145,8 +145,8 @@
 
       <SettingsSection
         headingId="merge-info-children"
-        title={$i18n.t('mergeInfo.childrenTitle', { count: merge.children.length })}
-        description={$i18n.t('mergeInfo.childrenDescription')}
+        title={i18n.t('mergeInfo.childrenTitle', { count: merge.children.length })}
+        description={i18n.t('mergeInfo.childrenDescription')}
       >
         <ul class="settings-rows">
           {#each merge.children as child (child.roomId)}
@@ -154,7 +154,7 @@
             <SettingsRow
               title={roomName(child.roomId)}
               description={child.roomId === merge.primary
-                ? $i18n.t('mergeInfo.primaryBadge')
+                ? i18n.t('mergeInfo.primaryBadge')
                 : undefined}
             >
               {#snippet before()}
@@ -171,7 +171,7 @@
               <IconButton
                 variant="ghost"
                 size="small"
-                label={$i18n.t('mergeInfo.removeChild', { name: roomName(child.roomId) })}
+                label={i18n.t('mergeInfo.removeChild', { name: roomName(child.roomId) })}
                 onclick={() => {
                   mergedRooms.removeChild(mergeId, child.roomId);
                   if (!(mergeId in mergedRooms.merges)) dissolvedHere = true;
@@ -189,15 +189,15 @@
               addChildOpen = true;
             }}
           >
-            {$i18n.t('mergeInfo.addChild')}
+            {i18n.t('mergeInfo.addChild')}
           </Button>
         </div>
       </SettingsSection>
 
       <SettingsSection
         headingId="merge-info-dissolve"
-        title={$i18n.t('mergeInfo.dissolveTitle')}
-        description={$i18n.t('mergeInfo.dissolveHint')}
+        title={i18n.t('mergeInfo.dissolveTitle')}
+        description={i18n.t('mergeInfo.dissolveHint')}
       >
         <div class="settings-form">
           <Button
@@ -206,13 +206,13 @@
               dissolveOpen = true;
             }}
           >
-            {$i18n.t('mergeInfo.dissolve')}
+            {i18n.t('mergeInfo.dissolve')}
           </Button>
         </div>
       </SettingsSection>
 
       <div class="close-bar">
-        <Button variant="ghost" onclick={close}>{$i18n.t('mergeInfo.close')}</Button>
+        <Button variant="ghost" onclick={close}>{i18n.t('mergeInfo.close')}</Button>
       </div>
     </div>
   {/if}

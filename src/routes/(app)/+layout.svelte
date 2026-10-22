@@ -70,6 +70,7 @@
   import { accountSync } from '#lib/settings/account-sync.svelte.js';
   import {
     draftsDocumentFor,
+    mergedRoomsDocument,
     recentEmojiDocument,
     scheduledDocumentFor,
     settingsDocument,
@@ -328,11 +329,15 @@
     draftsDocumentFor(core.session?.account_id ?? ''),
     recentEmojiDocument,
     scheduledDocumentFor(core.session?.account_id ?? ''),
+    mergedRoomsDocument,
   ]);
 
   $effect(() => {
     void core.accountRevision;
-    if (core.status !== 'ready' || !preferences.settingsSync) return;
+    // Merges, scheduled messages and drafts sync even when the settings-sync
+    // preference is unset, so the gate moved into each document's own
+    // `enabled` check (see sync-documents.ts) instead of gating them all.
+    if (core.status !== 'ready') return;
 
     return accountSync.start(core, syncDocuments);
   });

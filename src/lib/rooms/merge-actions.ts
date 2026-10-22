@@ -1,33 +1,34 @@
-import type { RoomSummary } from '#src/generated/protocol';
+import type { RoomListItemView, Rpc } from '#src/generated/protocol';
 import { goto } from '$app/navigation';
 import { page } from '$app/state';
-import type { CoreCommands } from '#lib/core/commands.svelte.js';
 import { markRoomsRead, markRoomUnread } from '#lib/features/sidebar/nav-rooms.js';
 
 import type { MergeUnreadSource } from './merge-unread.js';
 import { mergedRooms, type Merge } from './merged-rooms.svelte.js';
 import { roomSectionPath } from './permalink.js';
-import type { UnreadCount } from './spaces.js';
-import { hasUnread } from './unread.js';
+import { hasUnread, type UnreadCount } from './unread.js';
 
 // Every child that currently resolves to a joined room, in the merge's
 // child order.
-export function mergeChildRooms(merge: Merge, rooms: readonly RoomSummary[]): RoomSummary[] {
+export function mergeChildRooms(
+  merge: Merge,
+  rooms: readonly RoomListItemView[]
+): RoomListItemView[] {
   const roomsById = new Map(
     rooms.filter((room) => room.state === 'joined').map((room) => [room.room_id, room])
   );
   return merge.children
     .map((child) => roomsById.get(child.roomId))
-    .filter((room): room is RoomSummary => room !== undefined);
+    .filter((room): room is RoomListItemView => room !== undefined);
 }
 
 // The joined child with the newest latest_event, the same timestamp the
 // merge's sidebar row sorts by. Ties go to the earlier child.
 export function mostRecentMergeChild(
   merge: Merge,
-  rooms: readonly RoomSummary[]
-): RoomSummary | null {
-  let best: RoomSummary | null = null;
+  rooms: readonly RoomListItemView[]
+): RoomListItemView | null {
+  let best: RoomListItemView | null = null;
   let bestTimestamp = -1;
   for (const room of mergeChildRooms(merge, rooms)) {
     const timestamp = room.latest_event?.timestamp ?? 0;
@@ -50,20 +51,20 @@ export function mergeHasUnread(
 
 export function markMergeRead(
   merge: Merge,
-  rooms: readonly RoomSummary[],
-  commands: Pick<CoreCommands, 'markRead'>,
+  rooms: readonly RoomListItemView[],
+  timeline: Pick<Rpc['timeline'], 'markRead'>,
   privateReceipt = false
 ): void {
-  markRoomsRead(mergeChildRooms(merge, rooms), commands, privateReceipt);
+  markRoomsRead(mergeChildRooms(merge, rooms), timeline, privateReceipt);
 }
 
 export function markMergeUnread(
   merge: Merge,
-  rooms: readonly RoomSummary[],
-  commands: Pick<CoreCommands, 'markUnread'>
+  rooms: readonly RoomListItemView[],
+  timeline: Pick<Rpc['timeline'], 'markUnread'>
 ): void {
   const target = mostRecentMergeChild(merge, rooms);
-  if (target) markRoomUnread(target.room_id, commands);
+  if (target) markRoomUnread(target.room_id, timeline);
 }
 
 // Dissolves the merge and, when it is the conversation currently open,
@@ -71,12 +72,13 @@ export function markMergeUnread(
 // real room.
 export async function dissolveMergeAndNavigate(
   mergeId: string,
-  rooms: readonly RoomSummary[]
+  rooms: readonly RoomListItemView[]
 ): Promise<void> {
   const merge = mergedRooms.merges[mergeId] as Merge | undefined;
   if (merge === undefined) return;
 
   const viewing = page.params.roomId === mergeId;
   mergedRooms.dissolveMerge(mergeId);
+  // eslint-disable-next-line svelte/no-navigation-without-resolve -- roomSectionPath() resolves the route itself
   if (viewing) await goto(roomSectionPath(rooms, merge.primary));
 }

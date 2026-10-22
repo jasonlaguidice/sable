@@ -45,11 +45,11 @@
   {open}
   {onOpenChange}
   variant="verification"
-  label={$i18n.t('mergeInfo.dissolveConfirm')}
+  label={i18n.t('mergeInfo.dissolveConfirm')}
 >
   <div class="dissolve">
-    <h2>{$i18n.t('mergeInfo.dissolveConfirmTitle', { name })}</h2>
-    <p class="explain">{$i18n.t('mergeInfo.dissolveConfirmBody')}</p>
+    <h2>{i18n.t('mergeInfo.dissolveConfirmTitle', { name })}</h2>
+    <p class="explain">{i18n.t('mergeInfo.dissolveConfirmBody')}</p>
     <DialogActions>
       <Button
         variant="ghost"
@@ -57,10 +57,10 @@
           onOpenChange(false);
         }}
       >
-        {$i18n.t('mergeInfo.dissolveCancel')}
+        {i18n.t('mergeInfo.dissolveCancel')}
       </Button>
       <Button variant="danger" loading={dissolving} onclick={confirm}>
-        {$i18n.t('mergeInfo.dissolveConfirm')}
+        {i18n.t('mergeInfo.dissolveConfirm')}
       </Button>
     </DialogActions>
   </div>

@@ -225,6 +225,8 @@ html {
   --media-scrim-solid: rgb(0 0 0 / 100%);
   --media-scrim-hover: rgb(255 255 255 / 20%);
   --media-on-scrim: #fff;
+  --merge-ring-start: #d4af37;
+  --merge-ring-end: #fff;
   --qr-dark: #000;
   --qr-light: #fff;
   --tc-link: initial;
@@ -328,6 +330,8 @@ html {
     --focus-ring: rgb(189 182 236 / 50%);
     --shadow-color: rgb(0 0 0 / 40%);
     --overlay: rgb(15 14 18 / 85%);
+    --merge-ring-start: #f0c869;
+    --merge-ring-end: #fff;
 
     color-scheme: dark;
   }
@@ -403,6 +407,8 @@ html {
   --focus-ring: rgb(189 182 236 / 50%);
   --shadow-color: rgb(0 0 0 / 40%);
   --overlay: rgb(15 14 18 / 85%);
+  --merge-ring-start: #f0c869;
+  --merge-ring-end: #fff;
 }
 
 /* Global CSS */

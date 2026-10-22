@@ -7,7 +7,7 @@ const history = vi.hoisted(() => ({ settle: () => {}, settled: Promise.resolve()
 vi.mock('$app/state', () => ({ page: pageStub }));
 vi.mock('$app/navigation', () => ({ goto: gotoSpy }));
 vi.mock('#lib/platform/overlay-back.svelte.js', () => ({
-  overlayHistorySettled: () => history.settled,
+  afterOverlayPops: () => history.settled,
 }));
 
 import { leaveDissolvedMerge } from './merge-dissolved-route.js';

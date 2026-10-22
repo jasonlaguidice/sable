@@ -2,14 +2,18 @@ import { expect, test } from 'vitest';
 
 import type { RoomListItemView } from '#src/generated/protocol';
 
+import { mergeUnread } from '#lib/rooms/merge-unread.js';
+import type { MergedRoom } from '#lib/rooms/merged-rooms.svelte.js';
+import { withCounts } from '#lib/rooms/summary-fixtures.js';
+import { roomUnread } from '#lib/rooms/unread.js';
+
 import {
   filterRoomsByQuery,
   parentSpaceNames,
   parseJumpQuery,
   roomDisplayName,
-  unreadRoomsByPriority,
+  unreadConversationsByPriority,
 } from './room-jump';
-import { withCounts } from '#lib/rooms/summary-fixtures.js';
 
 function room(overrides: Partial<RoomListItemView> & { room_id: string }): RoomListItemView {
   return withCounts({
@@ -82,40 +86,86 @@ test('filterRoomsByQuery respects the limit', () => {
   expect(filterRoomsByQuery(rooms, '', 2)).toHaveLength(2);
 });
 
-test('unreadRoomsByPriority drops read rooms and the excluded room', () => {
+test('unreadConversationsByPriority drops read rooms and the excluded room', () => {
   const rooms = [
     room({ room_id: '!a:example.org', unread: 0 }),
     room({ room_id: '!b:example.org', unread: 3 }),
     room({ room_id: '!c:example.org', unread: 1 }),
   ];
 
-  expect(unreadRoomsByPriority(rooms, '!c:example.org').map((r) => r.room_id)).toEqual([
-    '!b:example.org',
-  ]);
+  expect(unreadConversationsByPriority(rooms, '!c:example.org')).toEqual(['!b:example.org']);
 });
 
-test('unreadRoomsByPriority ranks highlights above plain unread counts', () => {
+test('unreadConversationsByPriority ranks highlights above plain unread counts', () => {
   const rooms = [
     room({ room_id: '!a:example.org', unread: 10, highlight: 0 }),
     room({ room_id: '!b:example.org', unread: 1, highlight: 1 }),
   ];
 
-  expect(unreadRoomsByPriority(rooms, null).map((r) => r.room_id)).toEqual([
-    '!b:example.org',
-    '!a:example.org',
-  ]);
+  expect(unreadConversationsByPriority(rooms, null)).toEqual(['!b:example.org', '!a:example.org']);
 });
 
-test('unreadRoomsByPriority breaks a highlight tie on unread count', () => {
+test('unreadConversationsByPriority breaks a highlight tie on unread count', () => {
   const rooms = [
     room({ room_id: '!a:example.org', unread: 2, highlight: 1 }),
     room({ room_id: '!b:example.org', unread: 5, highlight: 1 }),
   ];
 
-  expect(unreadRoomsByPriority(rooms, null).map((r) => r.room_id)).toEqual([
-    '!b:example.org',
-    '!a:example.org',
-  ]);
+  expect(unreadConversationsByPriority(rooms, null)).toEqual(['!b:example.org', '!a:example.org']);
+});
+
+function merge(id: string, children: string[], notifications: MergedRoom['notifications'] = 'all') {
+  return {
+    id,
+    name: id,
+    primary: children[0],
+    children: children.map((roomId) => ({ roomId, icon: null })),
+    autoFollow: true,
+    lastManualTarget: children[0],
+    notifications,
+  } satisfies MergedRoom;
+}
+
+function mergeUnreadIn(rooms: RoomListItemView[]) {
+  return (source: MergedRoom) =>
+    mergeUnread(source, (roomId) => rooms.find((item) => item.room_id === roomId), roomUnread);
+}
+
+test('a merge is one unread stop and its children never appear on their own', () => {
+  const rooms = [
+    room({ room_id: '!a:example.org', unread: 2 }),
+    room({ room_id: '!b:example.org', unread: 1 }),
+    room({ room_id: '!c:example.org', unread: 1 }),
+  ];
+  const merges = [merge('merge1', ['!a:example.org', '!b:example.org'])];
+
+  expect(
+    unreadConversationsByPriority(rooms, null, roomUnread, merges, mergeUnreadIn(rooms))
+  ).toEqual(['merge1', '!c:example.org']);
+});
+
+test('the open merge is never the next unread target', () => {
+  const rooms = [
+    room({ room_id: '!a:example.org', unread: 2 }),
+    room({ room_id: '!b:example.org', unread: 1 }),
+  ];
+  const merges = [merge('merge1', ['!a:example.org', '!b:example.org'])];
+
+  expect(
+    unreadConversationsByPriority(rooms, 'merge1', roomUnread, merges, mergeUnreadIn(rooms))
+  ).toEqual([]);
+});
+
+test('a muted merge is skipped as an unread stop', () => {
+  const rooms = [
+    room({ room_id: '!a:example.org', unread: 2 }),
+    room({ room_id: '!b:example.org', unread: 1 }),
+  ];
+  const merges = [merge('merge1', ['!a:example.org', '!b:example.org'], 'mute')];
+
+  expect(
+    unreadConversationsByPriority(rooms, null, roomUnread, merges, mergeUnreadIn(rooms))
+  ).toEqual([]);
 });
 
 test('parseJumpQuery reads the type prefix off the query', () => {

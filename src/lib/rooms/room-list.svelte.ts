@@ -13,6 +13,7 @@ import type { CoreClient } from '#lib/core/client.svelte.js';
 import { profileOverrides } from '#lib/profile/profile-overrides.svelte.js';
 import { preferences } from '#lib/settings/preferences.svelte.js';
 
+import { mergeUnread, type MergeUnreadSource } from './merge-unread.js';
 import { quietTargets } from './quiet-rooms.svelte.js';
 import { readRoomListSnapshot, writeRoomListSnapshot } from './room-list-snapshot.js';
 import { quietRoomIds } from './spaces.js';
@@ -23,6 +24,7 @@ import {
   roomNotifications,
   type RoomUnread,
   roomUnread,
+  type UnreadCount,
 } from './unread.js';
 
 type RoomListDiffs = Extract<CoreEvent, { type: 'room_list_diff' }>['diffs'];
@@ -187,6 +189,11 @@ export class RoomList {
   }
 
   readonly unreadFor: RoomUnread = roomUnread;
+
+  // A merge's unread state, summed over its child rooms and narrowed by the
+  // merge's own notification mode.
+  readonly unreadForMerge = (merge: MergeUnreadSource): UnreadCount =>
+    mergeUnread(merge, (roomId) => this.byId(roomId), this.unreadFor);
 
   readonly badgeUnreadFor: RoomUnread = (room) => {
     const counts = roomUnread(room);

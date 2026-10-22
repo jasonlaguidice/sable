@@ -1,13 +1,14 @@
 import { expect, test } from 'vitest';
 
-import type { NotificationModeView, RoomSummary } from '#src/generated/protocol';
+import type { NotificationModeView, RoomListItemView } from '#src/generated/protocol';
 
 import { applyMergeMode, joinedMergeChildren, mergeUnread } from './merge-unread.js';
 import type { Merge } from './merged-rooms.svelte.js';
-import { roomUnread } from './unread.js';
+import { withCounts } from './summary-fixtures.js';
+import { roomUnread, type RoomUnread } from './unread.js';
 
-function room(overrides: Partial<RoomSummary>): RoomSummary {
-  return {
+function room(overrides: Partial<RoomListItemView>): RoomListItemView {
+  return withCounts({
     room_id: '!r:example.org',
     canonical_alias: null,
     name: null,
@@ -19,11 +20,10 @@ function room(overrides: Partial<RoomSummary>): RoomSummary {
     tags: [],
     state: 'joined',
     encrypted: null,
-    is_space: false,
+    room_kind: 'text',
     is_tombstoned: false,
-    room_type: null,
-    is_voice: false,
     call_participants: [],
+    screen_sharers: [],
     supports_knock: true,
     supports_restricted: true,
     supports_knock_restricted: true,
@@ -33,7 +33,8 @@ function room(overrides: Partial<RoomSummary>): RoomSummary {
     marked_unread: false,
     latest_event: null,
     ...overrides,
-  };
+    notifying: overrides.notifying ?? overrides.unread ?? 0,
+  } as RoomListItemView);
 }
 
 function merge(
@@ -48,12 +49,18 @@ function merge(
   };
 }
 
-function lookup(rooms: readonly RoomSummary[]) {
+function lookup(rooms: readonly RoomListItemView[]) {
   return (roomId: string) => rooms.find((candidate) => candidate.room_id === roomId);
 }
 
 function modes(byRoom: Record<string, NotificationModeView>) {
-  return (entry: RoomSummary) => roomUnread(entry, byRoom[entry.room_id] ?? 'all');
+  return (entry: RoomListItemView) =>
+    roomUnread(
+      withCounts({
+        ...entry,
+        notification: { room: byRoom[entry.room_id] ?? null, default: 'all' },
+      })
+    );
 }
 
 const rooms = [
@@ -115,9 +122,20 @@ test('missing and non-joined children contribute nothing', () => {
   });
 });
 
-test('applyMergeMode matches roomUnread for a single room under each mode', () => {
+test('applyMergeMode narrows a single room under each mode', () => {
   const single = room({ unread: 4, highlight: 2, marked_unread: true });
-  for (const mode of ['all', 'mentions', 'mute'] as const) {
-    expect(applyMergeMode(roomUnread(single), mode)).toEqual(roomUnread(single, mode));
-  }
+  const base = roomUnread(single);
+
+  expect(applyMergeMode(base, 'all')).toEqual({ ...base, marked: true });
+  expect(applyMergeMode(base, 'mentions')).toEqual({
+    ...base,
+    marked: true,
+    notifying: base.highlight,
+  });
+  expect(applyMergeMode(base, 'mute')).toEqual({
+    unread: 0,
+    highlight: 0,
+    marked: true,
+    notifying: 0,
+  });
 });

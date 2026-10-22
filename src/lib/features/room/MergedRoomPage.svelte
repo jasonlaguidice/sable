@@ -35,24 +35,24 @@
   import DialogFrame from '#lib/ui/primitives/DialogFrame.svelte';
   import IconButton from '#lib/ui/primitives/IconButton.svelte';
 
-  import { useBookmarks } from './bookmarks.svelte.js';
-  import { Conversation } from './conversation.svelte.js';
-  import { splitVia } from './join-address';
-  import type { MatrixLink } from './matrix-link';
-  import MediaViewer, { type MediaItem } from './MediaViewer.svelte';
-  import { timelineMediaItems } from './media-items.js';
-  import MembersDrawer from './MembersDrawer.svelte';
-  import MentionProfile from './MentionProfile.svelte';
+  import { useBookmarks } from '#lib/rooms/bookmarks.svelte.js';
+  import { Conversation } from './conversation/conversation.svelte.js';
+  import { splitVia } from '#lib/rooms/join-address.js';
+  import type { MatrixLink } from '#lib/rooms/matrix-link.js';
+  import MediaViewer, { type MediaItem } from './media/MediaViewer.svelte';
+  import { timelineMediaItems } from './media/media-items.js';
+  import MembersDrawer from './members/MembersDrawer.svelte';
+  import MentionProfile from './members/MentionProfile.svelte';
   import MergeHeaderMenu from './MergeHeaderMenu.svelte';
   import MergeInfoDialog from './MergeInfoDialog.svelte';
   import MergeTargetPicker from '#lib/features/composer/MergeTargetPicker.svelte';
-  import { PinnedEvents, providePinnedEvents } from './pinned-events.svelte.js';
-  import { provideRoomMemberNames } from './room-member-names.js';
+  import { PinnedEvents, providePinnedEvents } from './timeline/pinned-events.svelte.js';
+  import { provideRoomMemberNames } from './members/room-member-names.js';
   import ScheduledMessages from '#lib/features/composer/ScheduledMessages.svelte';
-  import ConversationComposer from './ConversationComposer.svelte';
-  import RoomReadReceipts from './RoomReadReceipts.svelte';
-  import TimelineList from './TimelineList.svelte';
-  import { typingLabel as formatTypingLabel } from './TypingIndicator.svelte';
+  import ConversationComposer from './conversation/ConversationComposer.svelte';
+  import RoomReadReceipts from './timeline/RoomReadReceipts.svelte';
+  import TimelineList from './timeline/TimelineList.svelte';
+  import { typingLabel as formatTypingLabel } from './timeline/TypingIndicator.svelte';
 
   interface Props {
     mergeId: string;
@@ -191,11 +191,11 @@
     try {
       const room = roomList.rooms.find((candidate) => candidate.room_id === roomId);
       const alias = room?.canonical_alias ?? null;
-      const via = alias ? [] : await core.commands.roomViaServers(roomId);
+      const via = alias ? [] : await core.rpc.rooms.viaServers({ room_id: roomId });
       await navigator.clipboard.writeText(matrixToUrl(alias ?? roomId, via, eventId));
     } catch (error) {
       console.debug('[sable merged room] copy link failed', error);
-      toasts.error($i18n.t('errors.copyFailed'));
+      toasts.error(i18n.t('errors.copyFailed'));
     }
   }
 
@@ -232,7 +232,7 @@
     membersLoading = true;
     void untrack(() =>
       memberLoader.load(key === '' ? [] : key.split(','), (roomId) =>
-        core.commands.roomMembers(roomId)
+        core.rpc.members.list({ room_id: roomId, memberships: [] })
       )
     ).finally(() => {
       if (run === membersRun) membersLoading = false;
@@ -244,7 +244,9 @@
 
   async function loadMembership(membership: MembershipView): Promise<MemberView[]> {
     const lists = await Promise.all(
-      childRoomIds.map((roomId) => core.commands.roomMembers(roomId, [membership]))
+      childRoomIds.map((roomId) =>
+        core.rpc.members.list({ room_id: roomId, memberships: [membership] })
+      )
     );
     return combineMergeMembers(lists);
   }
@@ -304,11 +306,11 @@
   let unread = $derived(merge ? mergeHasUnread(merge, roomList.unreadForMerge) : false);
 
   function markConversationRead(): void {
-    if (merge) markMergeRead(merge, roomList.rooms, core.commands, readReceiptIsPrivate());
+    if (merge) markMergeRead(merge, roomList.rooms, core.rpc.timeline, readReceiptIsPrivate());
   }
 
   function markConversationUnread(): void {
-    if (merge) markMergeUnread(merge, roomList.rooms, core.commands);
+    if (merge) markMergeUnread(merge, roomList.rooms, core.rpc.timeline);
   }
 
   $effect(() => {
@@ -441,7 +443,7 @@
             (roomId) => roomList.typingUserIds(roomId),
             memberLoader.membersFor
           ),
-          $i18n.t
+          i18n.t
         )
   );
 
@@ -509,8 +511,8 @@
     permissions = null;
     if (!target) return;
     let current = true;
-    void core.commands
-      .roomPermissions(target)
+    void core.rpc.members
+      .permissions({ room_id: target })
       .then((next) => {
         if (current) permissions = next;
       })
@@ -541,7 +543,14 @@
     await Promise.allSettled(
       targets.map(async ([childRoomId, childEventId]) => {
         try {
-          await core.commands.markRead(childRoomId, childEventId, readReceiptIsPrivate());
+          await core.rpc.timeline.markRead({
+            room_id: childRoomId,
+            event_id: childEventId,
+            private_receipt: readReceiptIsPrivate(),
+            thread_root: null,
+            subscription: null,
+            fully_read: false,
+          });
           lastSentPerChild.set(childRoomId, childEventId);
         } catch (error) {
           console.warn('[sable merged room] mark read failed', childRoomId, error);
@@ -570,13 +579,13 @@
   <title>{pageTitle}</title>
 </svelte:head>
 
-<main class="merged-room" aria-label={$i18n.t('timeline.label')} data-inset-owner="top bottom">
+<main class="merged-room" aria-label={i18n.t('timeline.label')} data-inset-owner="top bottom">
   <header class="merged-room-header">
     <IconButton
       class="back-button"
       variant="ghost"
       size="small"
-      label={$i18n.t('timeline.back')}
+      label={i18n.t('timeline.back')}
       onclick={goBack}
     >
       <BackIcon />
@@ -596,7 +605,7 @@
         class="search-button"
         variant="ghost"
         size="small"
-        label={$i18n.t('search.open')}
+        label={i18n.t('search.open')}
         onclick={openSearch}
       >
         <MagnifyingGlassIcon />
@@ -605,7 +614,7 @@
         class="merge-info-button"
         variant="ghost"
         size="small"
-        label={$i18n.t('mergeInfo.open')}
+        label={i18n.t('mergeInfo.open')}
         onclick={() => {
           infoOpen = true;
         }}

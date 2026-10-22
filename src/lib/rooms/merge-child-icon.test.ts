@@ -1,11 +1,13 @@
 import { expect, test } from 'vitest';
 
-import type { RoomSummary } from '#src/generated/protocol';
+import type { RoomListItemView } from '#src/generated/protocol';
 
 import { resolveMergeChildIcon } from './merge-child-icon.js';
 
-function room(overrides: Partial<RoomSummary>): RoomSummary {
-  return {
+import { withCounts } from './summary-fixtures.js';
+
+function room(overrides: Partial<RoomListItemView>): RoomListItemView {
+  return withCounts({
     room_id: '!r:example.org',
     canonical_alias: null,
     name: null,
@@ -17,25 +19,25 @@ function room(overrides: Partial<RoomSummary>): RoomSummary {
     tags: [],
     state: 'joined',
     encrypted: null,
-    is_space: false,
     is_tombstoned: false,
-    room_type: null,
-    is_voice: false,
+    room_kind: 'text',
     call_participants: [],
+    screen_sharers: [],
     supports_knock: true,
     supports_restricted: true,
     supports_knock_restricted: true,
     space_children: [],
     unread: 0,
+    notifying: 0,
     highlight: 0,
     marked_unread: false,
     latest_event: null,
     ...overrides,
-  };
+  });
 }
 
-function space(overrides: Partial<RoomSummary>): RoomSummary {
-  return room({ is_space: true, ...overrides });
+function space(overrides: Partial<RoomListItemView>): RoomListItemView {
+  return room({ room_kind: 'space', ...overrides });
 }
 
 test('a manual override wins outright, even with no room list to fall back on', () => {

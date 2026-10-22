@@ -3,30 +3,23 @@
 import { mount, tick, unmount } from 'svelte';
 import { expect, test, vi } from 'vitest';
 
-import type { RoomSummary } from '#src/generated/protocol';
+import type { RoomListItemView } from '#src/generated/protocol';
 
-const roomsFixture = vi.hoisted(() => ({ rooms: [] as RoomSummary[] }));
+const roomsFixture = vi.hoisted(() => ({ rooms: [] as RoomListItemView[] }));
 
 vi.mock('$app/navigation', () => ({ goto: () => Promise.resolve() }));
 vi.mock('$app/state', () => ({ page: { url: { pathname: '/' }, params: {}, state: {} } }));
 vi.mock('#lib/i18n.js', () => ({
   i18n: {
-    subscribe(
-      run: (value: { t: (key: string, options?: Record<string, unknown>) => string }) => void
-    ) {
-      run({
-        t: (key, options) =>
-          options && 'count' in options ? `${key}:${String(options.count)}` : key,
-      });
-      return () => {};
-    },
+    t: (key: string, options?: Record<string, unknown>) =>
+      options && 'count' in options ? `${key}:${String(options.count)}` : key,
   },
 }));
 vi.mock('#lib/rooms/room-list.svelte.js', () => ({ useRoomList: () => roomsFixture }));
 
 import MergeCreateDialog from './MergeCreateDialog.svelte';
 
-function makeRoom(overrides: Partial<RoomSummary>): RoomSummary {
+function makeRoom(overrides: Partial<RoomListItemView>): RoomListItemView {
   return {
     room_id: '!room:example.org',
     canonical_alias: null,
@@ -64,7 +57,7 @@ function checklistNames(): string[] {
 
 async function mountDialog(props: {
   open?: boolean;
-  fromRoom?: RoomSummary;
+  fromRoom?: RoomListItemView;
   onCreate?: (childRoomIds: string[]) => void | Promise<void>;
 }) {
   const onCreate = props.onCreate ?? vi.fn();

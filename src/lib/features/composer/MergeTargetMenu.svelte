@@ -51,12 +51,12 @@
 
   <label class="merge-target-auto-follow">
     <span class="merge-target-auto-follow-text">
-      <span>{$i18n.t('mergeTarget.autoFollow')}</span>
-      <span class="merge-target-auto-follow-hint">{$i18n.t('mergeTarget.autoFollowHint')}</span>
+      <span>{i18n.t('mergeTarget.autoFollow')}</span>
+      <span class="merge-target-auto-follow-hint">{i18n.t('mergeTarget.autoFollowHint')}</span>
     </span>
     <Switch
       checked={autoFollow}
-      label={$i18n.t('mergeTarget.autoFollow')}
+      label={i18n.t('mergeTarget.autoFollow')}
       onCheckedChange={onToggleAutoFollow}
     />
   </label>

@@ -8,9 +8,10 @@ import {
   ActiveMergedTimeline,
   MergedTimeline,
 } from './merged-timeline.svelte';
+import { withRowFields } from '#lib/features/room/timeline/row-fixtures.js';
 
 function item(id: string, timestamp: number, eventId = `$${id}`): TimelineItemView {
-  return {
+  return withRowFields({
     id,
     event_id: eventId,
     transaction_id: null,
@@ -19,21 +20,33 @@ function item(id: string, timestamp: number, eventId = `$${id}`): TimelineItemVi
     sender_name: 'Alice',
     sender_avatar: null,
     timestamp,
-    content: { kind: 'message', body: id, html: id, emote: false, notice: false, edited: false },
+    content: {
+      kind: 'message',
+      body: id,
+      html: id,
+      emote: false,
+      notice: false,
+      edited: false,
+      jumbo: null,
+    },
     in_reply_to: null,
     thread_root: null,
     thread_summary: null,
     reactions: [],
     is_own: false,
     read_by: [],
+    read_timestamps: {},
     per_message_profile: null,
     bundled_link_previews: [],
+    link_previews_removed: null,
     mention: 'none',
-  };
+    forwarded: null,
+    forum_title: null,
+  });
 }
 
 function virtualItem(id: string, kind: 'read_marker' | 'timeline_start'): TimelineItemView {
-  return {
+  return withRowFields({
     id,
     event_id: null,
     transaction_id: null,
@@ -49,10 +62,14 @@ function virtualItem(id: string, kind: 'read_marker' | 'timeline_start'): Timeli
     reactions: [],
     is_own: false,
     read_by: [],
+    read_timestamps: {},
     per_message_profile: null,
     bundled_link_previews: [],
+    link_previews_removed: null,
     mention: 'none',
-  };
+    forwarded: null,
+    forum_title: null,
+  });
 }
 
 function deferred<T>() {
@@ -70,7 +87,7 @@ function deferred<T>() {
 // `failRooms` rejects `subscribeTimeline`. Mirrors the emit-then-resolve
 // ordering `timeline.svelte.test.ts`'s own `FakeCore` uses (a
 // `timeline_pagination` status event, then the `timeline_diff`, before the
-// `paginate` command's own promise resolves) so a live-mode settle
+// `paginate` rpc call's own promise resolves) so a live-mode settle
 // completes synchronously within the same `await`, matching real
 // `RoomTimeline` behavior without needing fake timers.
 class FakeCore {
@@ -88,7 +105,24 @@ class FakeCore {
   readonly paginateCalls: Array<{ subscription: number; roomId: string }> = [];
   readonly unsubscribed: number[] = [];
 
-  subscribeTimeline(roomId: string, focus: TimelineFocusView, hiddenEvents = false) {
+  readMarker(_roomId: string): Promise<string | null> {
+    return Promise.resolve('$read');
+  }
+
+  subscribeEvents(listener: (event: CoreEvent) => void) {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  subscribeTimeline(
+    roomId: string,
+    focus: TimelineFocusView,
+    hiddenEvents = false
+  ): Promise<{
+    subscription: number;
+    items: TimelineItemView[];
+    aggregations: TimelineItemView[];
+  }> {
     this.subscribeCalls.push({ roomId, focus, hiddenEvents });
     if (this.failRooms.has(roomId)) {
       return Promise.reject(new Error(`subscribe failed for ${roomId}`));
@@ -96,7 +130,11 @@ class FakeCore {
     const subscription = this.nextSubscription;
     this.nextSubscription += 1;
     this.subscriptionRoomIds.set(subscription, roomId);
-    return Promise.resolve({ subscription, items: this.itemsByRoom.get(roomId) ?? [] });
+    return Promise.resolve({
+      subscription,
+      items: this.itemsByRoom.get(roomId) ?? [],
+      aggregations: [],
+    });
   }
 
   paginate(
@@ -124,17 +162,24 @@ class FakeCore {
     return Promise.resolve();
   }
 
-  subscribeEvents(listener: (event: CoreEvent) => void) {
-    this.listeners.add(listener);
-    return () => this.listeners.delete(listener);
-  }
-
   emit(event: CoreEvent) {
     for (const listener of this.listeners) listener(event);
   }
 
-  get commands(): this {
-    return this;
+  get rpc() {
+    return {
+      timeline: {
+        subscribe: (params: {
+          room_id: string;
+          focus: TimelineFocusView;
+          hidden_events: boolean;
+        }) => this.subscribeTimeline(params.room_id, params.focus, params.hidden_events),
+        paginate: (params: { subscription: number; direction: 'backward' | 'forward' }) =>
+          this.paginate(params.subscription, params.direction),
+        unsubscribe: (params: { subscription: number }) => this.unsubscribe(params.subscription),
+        readMarker: (params: { room_id: string }) => this.readMarker(params.room_id),
+      },
+    };
   }
 }
 
@@ -203,10 +248,18 @@ test('itemRoomIds attributes every item to its real child room, collision-safe',
 
 test('hasSnapshot only flips once every child has reported its own snapshot', async () => {
   const fake = new FakeCore();
-  const pendingA = deferred<{ subscription: number; items: TimelineItemView[] }>();
-  const pendingB = deferred<{ subscription: number; items: TimelineItemView[] }>();
+  const pendingA = deferred<{
+    subscription: number;
+    items: TimelineItemView[];
+    aggregations: TimelineItemView[];
+  }>();
+  const pendingB = deferred<{
+    subscription: number;
+    items: TimelineItemView[];
+    aggregations: TimelineItemView[];
+  }>();
   let call = 0;
-  fake.subscribeTimeline = (_roomId: string) => {
+  fake.subscribeTimeline = (_roomId, _focus, _hiddenEvents) => {
     call += 1;
     return call === 1 ? pendingA.promise : pendingB.promise;
   };
@@ -216,12 +269,12 @@ test('hasSnapshot only flips once every child has reported its own snapshot', as
   expect(merged.loading).toBe(true);
   expect(merged.hasSnapshot).toBe(false);
 
-  pendingA.resolve({ subscription: 1, items: [item('a-1', 10)] });
+  pendingA.resolve({ subscription: 1, items: [item('a-1', 10)], aggregations: [] });
   await Promise.resolve();
   await Promise.resolve();
   expect(merged.hasSnapshot).toBe(false);
 
-  pendingB.resolve({ subscription: 2, items: [item('b-1', 20)] });
+  pendingB.resolve({ subscription: 2, items: [item('b-1', 20)], aggregations: [] });
   await start;
 
   expect(merged.hasSnapshot).toBe(true);
@@ -351,11 +404,17 @@ test('stop cleanly unsubscribes every child and detaches from further events', a
 
 test('stopping while a child subscription is still in flight leaves nothing leaked', async () => {
   const fake = new FakeCore();
-  const pendingB = deferred<{ subscription: number; items: TimelineItemView[] }>();
+  const pendingB = deferred<{
+    subscription: number;
+    items: TimelineItemView[];
+    aggregations: TimelineItemView[];
+  }>();
   let call = 0;
-  fake.subscribeTimeline = (_roomId: string) => {
+  fake.subscribeTimeline = (_roomId, _focus, _hiddenEvents) => {
     call += 1;
-    if (call === 1) return Promise.resolve({ subscription: 1, items: [item('a-1', 10)] });
+    if (call === 1) {
+      return Promise.resolve({ subscription: 1, items: [item('a-1', 10)], aggregations: [] });
+    }
     return pendingB.promise;
   };
   const merged = new MergedTimeline(fake as unknown as CoreClient);
@@ -365,7 +424,7 @@ test('stopping while a child subscription is still in flight leaves nothing leak
   await Promise.resolve();
 
   const stop = merged.stop();
-  pendingB.resolve({ subscription: 2, items: [item('b-1', 20)] });
+  pendingB.resolve({ subscription: 2, items: [item('b-1', 20)], aggregations: [] });
   await Promise.all([start, stop]);
 
   expect(merged.items).toEqual([]);

@@ -1,12 +1,14 @@
 import { expect, test } from 'vitest';
 
-import type { RoomSummary, TimelineItemView } from '#src/generated/protocol';
+import type { RoomListItemView, TimelineItemView } from '#src/generated/protocol';
 import type { Merge } from './merged-rooms.svelte.js';
 
 import { MergeTargetController } from './merge-target.svelte.js';
+import { withCounts } from './summary-fixtures.js';
+import { withRowFields } from '#lib/features/room/timeline/row-fixtures.js';
 
-function room(overrides: Partial<RoomSummary>): RoomSummary {
-  return {
+function room(overrides: Partial<RoomListItemView> = {}): RoomListItemView {
+  return withCounts({
     room_id: '!r:example.org',
     canonical_alias: null,
     name: null,
@@ -18,21 +20,21 @@ function room(overrides: Partial<RoomSummary>): RoomSummary {
     tags: [],
     state: 'joined',
     encrypted: null,
-    is_space: false,
     is_tombstoned: false,
-    room_type: null,
-    is_voice: false,
+    room_kind: 'text',
     call_participants: [],
+    screen_sharers: [],
     supports_knock: true,
     supports_restricted: true,
     supports_knock_restricted: true,
     space_children: [],
     unread: 0,
+    notifying: 0,
     highlight: 0,
     marked_unread: false,
     latest_event: null,
     ...overrides,
-  };
+  } as RoomListItemView);
 }
 
 function merge(
@@ -50,7 +52,7 @@ function merge(
 }
 
 function item(overrides: Partial<TimelineItemView> = {}): TimelineItemView {
-  return {
+  return withRowFields({
     id: 'item',
     event_id: '$item',
     transaction_id: null,
@@ -66,6 +68,7 @@ function item(overrides: Partial<TimelineItemView> = {}): TimelineItemView {
       emote: false,
       notice: false,
       edited: false,
+      jumbo: null,
     },
     in_reply_to: null,
     thread_root: null,
@@ -73,11 +76,15 @@ function item(overrides: Partial<TimelineItemView> = {}): TimelineItemView {
     reactions: [],
     is_own: false,
     read_by: [],
+    read_timestamps: {},
     per_message_profile: null,
     bundled_link_previews: [],
+    link_previews_removed: null,
     mention: 'none',
+    forwarded: null,
+    forum_title: null,
     ...overrides,
-  };
+  });
 }
 
 test('open() with auto-follow on resolves the most-recent-activity child', () => {

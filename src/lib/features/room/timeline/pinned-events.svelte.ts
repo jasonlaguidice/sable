@@ -15,7 +15,15 @@ export function pinErrorMessage(cause: unknown): string {
 
 export class PinnedEvents {
   readonly #ids = new SvelteSet<string>();
-  #roomId: string | null = null;
+  // Per-room pinned ids, unioned into #ids below. Tracked per-room (not a
+  // flat set) so loadMany/toggle can drop one room's ids without
+  // discarding another's. Safe to union since event ids are globally unique.
+  //
+  // loadMany/toggle read and write this synchronously before their first
+  // await, inside whatever $effect called them. A SvelteMap here caused an
+  // infinite self-retriggering loop.
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- see above
+  readonly #byRoom = new Map<string, readonly string[]>();
   #generation = 0;
 
   constructor(private readonly commands: PinnedEventCommands) {}
@@ -24,26 +32,52 @@ export class PinnedEvents {
     return eventId !== null && eventId !== undefined && this.#ids.has(eventId);
   }
 
+  // Single-room case, a thin wrapper over loadMany.
   async load(roomId: string): Promise<void> {
-    const generation = ++this.#generation;
-    if (this.#roomId !== roomId) {
-      this.#roomId = roomId;
-      this.#ids.clear();
-    }
-
-    try {
-      const ids = await this.commands.pinnedEvents({ room_id: roomId });
-      if (generation !== this.#generation) return;
-      this.#replace(ids);
-    } catch (error) {
-      console.warn('[sable timeline] pinned events unavailable', error);
-    }
+    await this.loadMany([roomId]);
   }
 
+  // Fetches and unions every given room's pinned ids into one flat set.
+  // Dropping a room clears its contribution immediately, before the new
+  // fetch resolves, rather than leaving stale pins visible.
+  async loadMany(roomIds: readonly string[]): Promise<void> {
+    const generation = ++this.#generation;
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- a throwaway local used only to dedupe `roomIds`
+    const unique = [...new Set(roomIds)];
+    const unchanged =
+      unique.length === this.#byRoom.size && unique.every((roomId) => this.#byRoom.has(roomId));
+
+    if (!unchanged) {
+      for (const roomId of [...this.#byRoom.keys()]) {
+        if (!unique.includes(roomId)) this.#byRoom.delete(roomId);
+      }
+      this.#recompute();
+    }
+
+    const results = await Promise.allSettled(
+      unique.map(async (roomId): Promise<readonly [string, readonly string[]]> => [
+        roomId,
+        await this.commands.pinnedEvents({ room_id: roomId }),
+      ])
+    );
+    if (generation !== this.#generation) return;
+
+    for (const result of results) {
+      if (result.status === 'fulfilled') {
+        this.#byRoom.set(result.value[0], result.value[1]);
+      } else {
+        console.warn('[sable timeline] pinned events unavailable', result.reason);
+      }
+    }
+    this.#recompute();
+  }
+
+  // Synchronous population from a payload the caller already fetched (e.g.
+  // room-open), skipping a redundant `pinnedEvents` round-trip.
   set(roomId: string, ids: readonly string[]): void {
     this.#generation += 1;
-    this.#roomId = roomId;
-    this.#replace(ids);
+    this.#byRoom.set(roomId, ids);
+    this.#recompute();
   }
 
   async toggle(roomId: string, eventId: string): Promise<void> {
@@ -53,13 +87,16 @@ export class PinnedEvents {
       event_id: eventId,
       pinned: !this.has(eventId),
     });
-    if (generation !== this.#generation || this.#roomId !== roomId) return;
-    this.#replace(ids);
+    if (generation !== this.#generation || !this.#byRoom.has(roomId)) return;
+    this.#byRoom.set(roomId, ids);
+    this.#recompute();
   }
 
-  #replace(ids: readonly string[]): void {
+  #recompute(): void {
     this.#ids.clear();
-    for (const id of ids) this.#ids.add(id);
+    for (const ids of this.#byRoom.values()) {
+      for (const id of ids) this.#ids.add(id);
+    }
   }
 }
 

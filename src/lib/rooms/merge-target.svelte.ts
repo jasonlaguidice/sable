@@ -1,4 +1,4 @@
-import type { RoomSummary, TimelineItemView } from '#src/generated/protocol';
+import type { RoomListItemView, TimelineItemView } from '#src/generated/protocol';
 
 import {
   computeAutoFollowTarget,
@@ -25,11 +25,11 @@ export class MergeTargetController {
   #primed = false;
 
   // Trigger 1: call whenever the merged room is opened, or when autoFollow
-  // turns on mid-session. Resolves synchronously off a RoomSummary[]
+  // turns on mid-session. Resolves synchronously off a RoomListItemView[]
   // snapshot, without waiting for the timeline's own history to load.
   open(
     merge: Pick<Merge, 'autoFollow' | 'lastManualTarget' | 'children'>,
-    rooms: readonly RoomSummary[]
+    rooms: readonly RoomListItemView[]
   ): void {
     this.#baseline = EMPTY_INBOUND_BASELINE;
     this.#primed = false;

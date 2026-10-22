@@ -3,9 +3,10 @@ import { expect, test } from 'vitest';
 import type { TimelineItemView } from '#src/generated/protocol';
 
 import { childCumulativeReadBy, childReadReceipts } from './merge-read-receipts.js';
+import { withRowFields } from '#lib/features/room/timeline/row-fixtures.js';
 
 function item(overrides: Partial<TimelineItemView> = {}): TimelineItemView {
-  return {
+  return withRowFields({
     id: 'item',
     event_id: '$item',
     transaction_id: null,
@@ -21,6 +22,7 @@ function item(overrides: Partial<TimelineItemView> = {}): TimelineItemView {
       emote: false,
       notice: false,
       edited: false,
+      jumbo: null,
     },
     in_reply_to: null,
     thread_root: null,
@@ -28,11 +30,15 @@ function item(overrides: Partial<TimelineItemView> = {}): TimelineItemView {
     reactions: [],
     is_own: false,
     read_by: [],
+    read_timestamps: {},
     per_message_profile: null,
     bundled_link_previews: [],
+    link_previews_removed: null,
     mention: 'none',
+    forwarded: null,
+    forum_title: null,
     ...overrides,
-  };
+  });
 }
 
 test('returns null when the boundary event is not present at all', () => {

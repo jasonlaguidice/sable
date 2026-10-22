@@ -569,3 +569,57 @@ test('finds a live direct room with a user', () => {
   expect(hasDirectRoom([room(false, ['@alice:x'])], '@alice:x')).toBe(false);
   expect(hasDirectRoom([room(true, ['@alice:x'], true)], '@alice:x')).toBe(false);
 });
+
+test('unreadForMerge sums its joined children through unreadFor, then applies the merge mode', async () => {
+  const loud = withCounts({
+    room_id: '!loud:example.org',
+    state: 'joined',
+    unread: 3,
+    notifying: 3,
+    highlight: 1,
+    marked_unread: false,
+  } as unknown as RoomListItemView);
+  const muted = withCounts({
+    room_id: '!muted:example.org',
+    state: 'joined',
+    unread: 5,
+    notifying: 5,
+    highlight: 0,
+    marked_unread: false,
+    notification: { room: 'mute', default: 'all' },
+  } as unknown as RoomListItemView);
+  const core = {
+    subscribeEvents: vi.fn(() => () => {}),
+    rpc: {
+      timeline: {
+        subscribeRoomList: vi.fn(() => Promise.resolve({ subscription: 1, rooms: [loud, muted] })),
+        unsubscribe: vi.fn(() => Promise.resolve()),
+      },
+    },
+  } as unknown as CoreClient;
+  const roomList = new RoomList(core);
+  await roomList.start();
+  await vi.waitFor(() => {
+    expect(roomList.settled).toBe(true);
+  });
+  const children = [
+    { roomId: loud.room_id, icon: null },
+    { roomId: muted.room_id, icon: null },
+    { roomId: '!missing:example.org', icon: null },
+  ];
+
+  expect(roomList.unreadForMerge({ children, notifications: 'all' })).toEqual({
+    unread: 3,
+    highlight: 1,
+    marked: false,
+    notifying: 3,
+  });
+  expect(roomList.unreadForMerge({ children, notifications: 'mentions' }).notifying).toBe(1);
+  expect(roomList.unreadForMerge({ children, notifications: 'mute' })).toEqual({
+    unread: 0,
+    highlight: 0,
+    marked: false,
+    notifying: 0,
+  });
+  roomList.stop();
+});

@@ -1,12 +1,12 @@
-import type { NotificationModeView, RoomSummary } from '#src/generated/protocol';
+import type { NotificationModeView, RoomListItemView } from '#src/generated/protocol';
 
 import type { Merge } from './merged-rooms.svelte.js';
-import { addUnread, type UnreadCount } from './spaces.js';
-import type { RoomUnread } from './unread.js';
+import { addUnread } from './spaces.js';
+import type { RoomUnread, UnreadCount } from './unread.js';
 
 export type MergeUnreadSource = Pick<Merge, 'children' | 'notifications'>;
 
-export type RoomLookup = (roomId: string) => RoomSummary | undefined;
+export type RoomLookup = (roomId: string) => RoomListItemView | undefined;
 
 // Narrows an already mode-resolved count by a merge's own notification mode,
 // matching how `roomUnread` treats a single room's mode.
@@ -21,10 +21,10 @@ export function applyMergeMode(count: UnreadCount, mode: NotificationModeView): 
 export function joinedMergeChildren(
   merge: Pick<Merge, 'children'>,
   byId: RoomLookup
-): RoomSummary[] {
+): RoomListItemView[] {
   return merge.children
     .map((child) => byId(child.roomId))
-    .filter((room): room is RoomSummary => room?.state === 'joined');
+    .filter((room): room is RoomListItemView => room?.state === 'joined');
 }
 
 // A merge's unread state: each joined child's `unreadFor` count (which already

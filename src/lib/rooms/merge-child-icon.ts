@@ -1,4 +1,4 @@
-import type { RoomSummary } from '#src/generated/protocol';
+import type { RoomListItemView, SpaceChildEdge } from '#src/generated/protocol';
 import { isActiveSpace } from '#lib/features/sidebar/nav-rooms.js';
 
 import type { MergeChild } from './merged-rooms.svelte.js';
@@ -12,19 +12,24 @@ import type { MergeChild } from './merged-rooms.svelte.js';
 // send-target picker can reuse it as-is.
 export function resolveMergeChildIcon(
   child: Pick<MergeChild, 'roomId' | 'icon'>,
-  rooms: readonly RoomSummary[]
+  rooms: readonly RoomListItemView[]
 ): string | null {
   if (child.icon) return child.icon;
   return findParentSpaceAvatar(child.roomId, rooms);
 }
 
-// RoomSummary only exposes has_space_parent, not the parent's id, so this
+// RoomListItemView only lists its own children, not the parent's id, so this
 // has to search every space's own space_children. First match wins if more
 // than one space claims the same room.
-function findParentSpaceAvatar(roomId: string, rooms: readonly RoomSummary[]): string | null {
+function findParentSpaceAvatar(
+  roomId: string,
+  rooms: readonly RoomListItemView[]
+): string | null {
   for (const room of rooms) {
     if (!isActiveSpace(room)) continue;
-    if (room.space_children.some((child) => child.room_id === roomId)) return room.avatar_url;
+    if (room.space_children.some((child: SpaceChildEdge) => child.room_id === roomId)) {
+      return room.avatar_url;
+    }
   }
   return null;
 }

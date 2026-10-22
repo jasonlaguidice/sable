@@ -17,6 +17,7 @@ import {
   ungroupedFavourites,
 } from '#lib/rooms/favourite-grouping.svelte.js';
 import { adoptQueue, parseQueue, scheduledQueue } from '#lib/composer/scheduled-queue.svelte.js';
+import { mergedRooms, parseMerges } from '#lib/rooms/merged-rooms.svelte.js';
 import { adoptQuietRooms, parseQuietRooms, quietRooms } from '#lib/rooms/quiet-rooms.svelte.js';
 import { parseShortcodes, readRecent, writeRecent } from '#lib/emoji/recent-packs.svelte.js';
 import {
@@ -41,6 +42,7 @@ export const WORKSPACE_ACCOUNT_DATA_TYPE = 'moe.sable.next.workspace';
 export const DRAFTS_ACCOUNT_DATA_TYPE = 'moe.sable.next.drafts';
 export const RECENT_EMOJI_ACCOUNT_DATA_TYPE = 'm.recent_emoji';
 export const SCHEDULED_ACCOUNT_DATA_TYPE = 'moe.sable.next.scheduled';
+export const MERGED_ROOMS_ACCOUNT_DATA_TYPE = 'org.shadowdrake.merged_rooms';
 
 const DOCUMENT_VERSION = 1;
 const DRAFT_DEBOUNCE_MS = 5000;
@@ -50,6 +52,8 @@ let excludedThemeIds: readonly string[] = [];
 export const settingsDocument: SyncedDocument = {
   eventType: SETTINGS_ACCOUNT_DATA_TYPE,
   legacy: v1SettingsFallback,
+  // Gated on the optional "Sync settings across devices" preference.
+  enabled: () => preferences.settingsSync,
 
   snapshot() {
     const prepared = prepareSettings(preferences, customThemes, isExplicitPreference);
@@ -78,6 +82,8 @@ export function workspaceDocument(sidebar: SpaceSidebar): SyncedDocument {
   return {
     eventType: WORKSPACE_ACCOUNT_DATA_TYPE,
     legacy: v1WorkspaceFallback,
+    // Gated on the optional "Sync settings across devices" preference.
+    enabled: () => preferences.settingsSync,
 
     snapshot: () => ({
       content: {
@@ -146,6 +152,10 @@ export function draftsDocumentFor(accountId: string): SyncedDocument {
 export function scheduledDocumentFor(accountId: string): SyncedDocument {
   return {
     eventType: SCHEDULED_ACCOUNT_DATA_TYPE,
+    // Specifically not implementing the gate here for settings sync under the
+    // premise that scheduled messages should sync across clients by default. In
+    // place but commented out. Delete along with this comment if agreed
+    // enabled: () => preferences.settingsSync,
 
     snapshot: () => ({ content: { v: DOCUMENT_VERSION, scheduled: scheduledQueue(accountId) } }),
 
@@ -159,8 +169,29 @@ export function scheduledDocumentFor(accountId: string): SyncedDocument {
   };
 }
 
+export const mergedRoomsDocument: SyncedDocument = {
+  eventType: MERGED_ROOMS_ACCOUNT_DATA_TYPE,
+  // Specifically not implementing the gate here for settings sync under the
+  // same premise as scheduledDocument above: a merge has no persistence
+  // outside account data, so it should sync by default. In place but
+  // commented out. Delete along with this comment if agreed
+  // enabled: () => preferences.settingsSync,
+
+  snapshot: () => ({ content: { v: DOCUMENT_VERSION, merges: mergedRooms.merges } }),
+
+  adopt(content) {
+    const body = versioned(content);
+    if (body === null) return Object.keys(mergedRooms.merges).length === 0;
+
+    mergedRooms.replace(parseMerges(body.merges));
+    return true;
+  },
+};
+
 export const recentEmojiDocument: SyncedDocument = {
   eventType: RECENT_EMOJI_ACCOUNT_DATA_TYPE,
+  // Gated on the optional "Sync settings across devices" preference.
+  enabled: () => preferences.settingsSync,
 
   snapshot: () => ({ content: { recent_emoji: recentReactionEntries() } }),
 

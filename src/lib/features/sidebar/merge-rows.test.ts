@@ -1,15 +1,16 @@
 import { expect, test } from 'vitest';
 
-import type { RoomSummary } from '#src/generated/protocol';
+import type { RoomListItemView } from '#src/generated/protocol';
 import type { Merge, MergedRoom } from '#lib/rooms/merged-rooms.svelte.js';
 
 import { mergeUnread } from '#lib/rooms/merge-unread.js';
+import { withCounts } from '#lib/rooms/summary-fixtures.js';
 import { roomUnread } from '#lib/rooms/unread.js';
 
 import { buildMergeRow, buildMergeRows, mergedChildRoomIds, mergeRailRoom } from './merge-rows.js';
 
-function room(overrides: Partial<RoomSummary>): RoomSummary {
-  return {
+function room(overrides: Partial<RoomListItemView>): RoomListItemView {
+  return withCounts({
     room_id: '!r:example.org',
     canonical_alias: null,
     name: null,
@@ -21,11 +22,10 @@ function room(overrides: Partial<RoomSummary>): RoomSummary {
     tags: [],
     state: 'joined',
     encrypted: null,
-    is_space: false,
+    room_kind: 'text',
     is_tombstoned: false,
-    room_type: null,
-    is_voice: false,
     call_participants: [],
+    screen_sharers: [],
     supports_knock: true,
     supports_restricted: true,
     supports_knock_restricted: true,
@@ -35,7 +35,8 @@ function room(overrides: Partial<RoomSummary>): RoomSummary {
     marked_unread: false,
     latest_event: null,
     ...overrides,
-  };
+    notifying: overrides.notifying ?? overrides.unread ?? 0,
+  } as RoomListItemView);
 }
 
 function merge(id: string, overrides: Partial<Merge> = {}): MergedRoom {
@@ -54,7 +55,7 @@ function merge(id: string, overrides: Partial<Merge> = {}): MergedRoom {
   };
 }
 
-function latestAt(timestamp: number): RoomSummary['latest_event'] {
+function latestAt(timestamp: number): RoomListItemView['latest_event'] {
   return { sender: null, body: 'hi', timestamp, sending: false, event_id: null };
 }
 
@@ -82,11 +83,11 @@ test('mergedChildRoomIds is empty for no merges', () => {
   expect(mergedChildRoomIds([])).toEqual(new Set());
 });
 
-function lookup(rooms: readonly RoomSummary[]) {
+function lookup(rooms: readonly RoomListItemView[]) {
   return (roomId: string) => rooms.find((candidate) => candidate.room_id === roomId);
 }
 
-function build(target: MergedRoom, rooms: readonly RoomSummary[]) {
+function build(target: MergedRoom, rooms: readonly RoomListItemView[]) {
   const byId = lookup(rooms);
   return buildMergeRow(target, byId, (source) =>
     mergeUnread(source, byId, (entry) => roomUnread(entry))

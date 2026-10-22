@@ -23,14 +23,14 @@
   let open = $state(false);
 </script>
 
-<ActionMenu bind:open label={$i18n.t('room.menuMoreOptions')} class="room-options-menu">
+<ActionMenu bind:open label={i18n.t('room.menuMoreOptions')} class="room-options-menu">
   {#snippet trigger({ props })}
     <IconButton
       {...props}
       class="room-menu-button selection-open"
       variant="ghost"
       size="small"
-      label={$i18n.t('room.menuMoreOptions')}
+      label={i18n.t('room.menuMoreOptions')}
     >
       <DotsThreeVerticalIcon weight={open ? 'fill' : 'regular'} />
     </IconButton>
@@ -40,12 +40,12 @@
     {#if unread}
       <ActionMenuItem onSelect={onMarkRead}>
         <ChecksIcon />
-        {$i18n.t('room.menuMarkRead')}
+        {i18n.t('room.menuMarkRead')}
       </ActionMenuItem>
     {:else}
       <ActionMenuItem onSelect={onMarkUnread}>
         <CircleDashedIcon />
-        {$i18n.t('room.menuMarkUnread')}
+        {i18n.t('room.menuMarkUnread')}
       </ActionMenuItem>
     {/if}
 
@@ -53,7 +53,7 @@
 
     <ActionMenuItem onSelect={onMembers}>
       <UserCircleIcon />
-      {$i18n.t('timeline.members')}
+      {i18n.t('timeline.members')}
     </ActionMenuItem>
   </IconContext>
 </ActionMenu>

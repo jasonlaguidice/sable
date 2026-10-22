@@ -1,15 +1,18 @@
 import { expect, test, vi } from 'vitest';
 
-import type { RoomSummary } from '#src/generated/protocol';
+import type { RoomListItemView, RpcParams, Rpc } from '#src/generated/protocol';
 
 vi.mock('$app/navigation', () => ({ goto: vi.fn(() => Promise.resolve()) }));
 vi.mock('$app/state', () => ({ page: { params: {}, url: { pathname: '/' }, state: {} } }));
 
 import { conversationPath, markConversationRead, openConversationId } from './merge-navigation.js';
 import type { Merge } from './merged-rooms.svelte.js';
+import { withCounts } from './summary-fixtures.js';
 
-function room(overrides: Partial<RoomSummary> & { room_id: string }): RoomSummary {
-  return {
+function room(
+  overrides: Partial<RoomListItemView> & { room_id: string }
+): RoomListItemView {
+  return withCounts({
     canonical_alias: null,
     name: null,
     topic: null,
@@ -20,21 +23,21 @@ function room(overrides: Partial<RoomSummary> & { room_id: string }): RoomSummar
     tags: [],
     state: 'joined',
     encrypted: null,
-    is_space: false,
     is_tombstoned: false,
-    room_type: null,
-    is_voice: false,
+    room_kind: 'text',
     call_participants: [],
+    screen_sharers: [],
     supports_knock: true,
     supports_restricted: true,
     supports_knock_restricted: true,
     space_children: [],
     unread: 0,
+    notifying: 0,
     highlight: 0,
     marked_unread: false,
-    latest_event: { timestamp: 1 } as RoomSummary['latest_event'],
+    latest_event: { timestamp: 1 } as RoomListItemView['latest_event'],
     ...overrides,
-  };
+  } as RoomListItemView);
 }
 
 const merges: Record<string, Merge> = {
@@ -69,20 +72,24 @@ test('a merge opens at its own direct route and a room at its section route', ()
 });
 
 test('marking an open merge read marks every child read', () => {
-  const markRead = vi.fn((_roomId: string) => Promise.resolve());
+  const markRead = vi.fn<
+    (params: RpcParams<Rpc['timeline']['markRead']>) => Promise<null>
+  >(() => Promise.resolve(null));
 
   markConversationRead('merge1', rooms, merges, { markRead });
 
-  expect(markRead.mock.calls.map(([roomId]) => roomId)).toEqual([
+  expect(markRead.mock.calls.map(([params]) => params?.room_id)).toEqual([
     '!a:example.org',
     '!b:example.org',
   ]);
 });
 
 test('marking an open room read marks only that room', () => {
-  const markRead = vi.fn((_roomId: string) => Promise.resolve());
+  const markRead = vi.fn<
+    (params: RpcParams<Rpc['timeline']['markRead']>) => Promise<null>
+  >(() => Promise.resolve(null));
 
   markConversationRead('!c:example.org', rooms, merges, { markRead });
 
-  expect(markRead.mock.calls.map(([roomId]) => roomId)).toEqual(['!c:example.org']);
+  expect(markRead.mock.calls.map(([params]) => params?.room_id)).toEqual(['!c:example.org']);
 });

@@ -1,6 +1,12 @@
 import type { RoomListItemView } from '#src/generated/protocol';
 
-import { type RoomUnread, roomUnread } from '#lib/rooms/unread.js';
+import {
+  NO_UNREAD,
+  type RoomUnread,
+  roomUnread,
+  type UnreadCount,
+} from '#lib/rooms/unread.js';
+import type { MergedRoom } from '#lib/rooms/merged-rooms.svelte.js';
 
 import { fuzzyFilter } from './fuzzy.js';
 
@@ -69,14 +75,27 @@ export function parentSpaceNames(rooms: readonly RoomListItemView[]): Map<string
   return parents;
 }
 
-export function unreadRoomsByPriority(
+export type MergeUnreadFor = (merge: MergedRoom) => UnreadCount;
+
+// Conversation ids with unread messages, most urgent first. A merge is one
+// entry addressed by its merge id and its children never appear on their own.
+export function unreadConversationsByPriority(
   rooms: readonly RoomListItemView[],
-  excludeRoomId: string | null,
-  unreadFor: RoomUnread = roomUnread
-): RoomListItemView[] {
-  return rooms
-    .map((room) => ({ room, counts: unreadFor(room) }))
-    .filter(({ room, counts }) => counts.unread > 0 && room.room_id !== excludeRoomId)
+  excludeId: string | null,
+  unreadFor: RoomUnread = roomUnread,
+  merges: readonly MergedRoom[] = [],
+  unreadForMerge: MergeUnreadFor = () => NO_UNREAD
+): string[] {
+  const mergedChildren = new Set(merges.flatMap((merge) => merge.children.map((c) => c.roomId)));
+  const candidates = [
+    ...rooms
+      .filter((room) => !mergedChildren.has(room.room_id))
+      .map((room) => ({ id: room.room_id, counts: unreadFor(room) })),
+    ...merges.map((merge) => ({ id: merge.id, counts: unreadForMerge(merge) })),
+  ];
+
+  return candidates
+    .filter(({ id, counts }) => counts.unread > 0 && id !== excludeId)
     .sort((a, b) => b.counts.highlight - a.counts.highlight || b.counts.unread - a.counts.unread)
-    .map(({ room }) => room);
+    .map(({ id }) => id);
 }

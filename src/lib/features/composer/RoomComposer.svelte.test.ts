@@ -177,6 +177,7 @@ interface ComposerProps {
   onEditLast?: (before?: string) => void;
   onEditNext?: (after: string) => void;
   threadRoot?: string | null;
+  draftScope?: string;
   readOnly?: boolean;
   encrypted?: boolean | null;
   roomName?: string;
@@ -1231,6 +1232,37 @@ test('a draft from another device appears in the open composer', async () => {
   await flushed();
 
   expect(editorText()).toBe('from the desktop');
+});
+
+test('draftScope keeps one shared draft across a changing roomId (a merged room picker)', async () => {
+  const first = setup({ roomId: '!telegram:example.org', draftScope: 'merge-1' });
+  await flushed();
+  await pick(new File(['one'], 'shared.png', { type: 'image/png' }));
+
+  first.unmount();
+  document.body.replaceChildren();
+  // The active send target changed (e.g. auto-follow moved), but the draft's
+  // scope did not. One shared draft regardless of which child room is
+  // currently targeted.
+  const second = setup({ roomId: '!discord:example.org', draftScope: 'merge-1' });
+  await flushed();
+
+  expect(stagedNames()).toEqual(['shared.png']);
+  second.unmount();
+});
+
+test('without draftScope, a changing roomId still gets its own separate draft', async () => {
+  const first = setup({ roomId: '!telegram:example.org' });
+  await flushed();
+  await pick(new File(['one'], 'telegram-only.png', { type: 'image/png' }));
+
+  first.unmount();
+  document.body.replaceChildren();
+  const second = setup({ roomId: '!discord:example.org' });
+  await flushed();
+
+  expect(stagedNames()).toEqual([]);
+  second.unmount();
 });
 
 test('a thread keeps its draft out of the room it hangs off', async () => {

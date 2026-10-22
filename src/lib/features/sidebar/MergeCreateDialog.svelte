@@ -1,7 +1,7 @@
 <script lang="ts">
   import CheckIcon from 'phosphor-svelte/lib/CheckIcon';
 
-  import type { RoomSummary } from '#src/generated/protocol';
+  import type { RoomListItemView } from '#src/generated/protocol';
   import { i18n } from '#lib/i18n.js';
   import { useRoomList } from '#lib/rooms/room-list.svelte.js';
   import Avatar from '#lib/ui/primitives/Avatar.svelte';
@@ -15,7 +15,7 @@
   // editable later via the room-info panel with no extra input step.
   interface Props {
     open?: boolean;
-    fromRoom: RoomSummary;
+    fromRoom: RoomListItemView;
     onCreate: (childRoomIds: string[]) => void | Promise<void>;
   }
 
@@ -65,18 +65,18 @@
 <DialogFrame
   bind:open
   variant="verification"
-  label={$i18n.t('room.mergeCreateTitle', { name: fromRoom.name ?? fromRoom.room_id })}
+  label={i18n.t('room.mergeCreateTitle', { name: fromRoom.name ?? fromRoom.room_id })}
 >
   <div class="merge-create">
-    <h2>{$i18n.t('room.mergeCreateTitle', { name: fromRoom.name ?? fromRoom.room_id })}</h2>
+    <h2>{i18n.t('room.mergeCreateTitle', { name: fromRoom.name ?? fromRoom.room_id })}</h2>
     <TextInput
       id={fieldId}
       bind:value={search}
-      placeholder={$i18n.t('room.mergeCreateSearch')}
-      aria-label={$i18n.t('room.mergeCreateSearch')}
+      placeholder={i18n.t('room.mergeCreateSearch')}
+      aria-label={i18n.t('room.mergeCreateSearch')}
     />
     {#if targets.length === 0}
-      <p class="empty">{$i18n.t('room.mergeCreateEmpty')}</p>
+      <p class="empty">{i18n.t('room.mergeCreateEmpty')}</p>
     {:else}
       <ul class="targets">
         {#each targets as room (room.room_id)}
@@ -103,9 +103,9 @@
     {/if}
 
     <div class="actions">
-      <Button variant="ghost" onclick={close}>{$i18n.t('room.leaveCancel')}</Button>
+      <Button variant="ghost" onclick={close}>{i18n.t('room.leaveCancel')}</Button>
       <Button disabled={selected.length === 0} onclick={apply}>
-        {$i18n.t('room.mergeCreateApply', { count: selected.length })}
+        {i18n.t('room.mergeCreateApply', { count: selected.length })}
       </Button>
     </div>
   </div>

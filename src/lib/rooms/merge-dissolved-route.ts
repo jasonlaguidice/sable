@@ -1,9 +1,9 @@
 import { goto } from '$app/navigation';
 import { page } from '$app/state';
 
-import type { RoomSummary } from '#src/generated/protocol';
+import type { RoomListItemView } from '#src/generated/protocol';
 
-import { overlayHistorySettled } from '#lib/platform/overlay-back.svelte.js';
+import { afterOverlayPops } from '#lib/platform/overlay-back.svelte.js';
 
 import { roomSectionPath } from './permalink.js';
 
@@ -13,10 +13,11 @@ import { roomSectionPath } from './permalink.js';
 export async function leaveDissolvedMerge(
   mergeId: string,
   successor: string,
-  rooms: () => readonly RoomSummary[]
+  rooms: () => readonly RoomListItemView[]
 ): Promise<void> {
-  await overlayHistorySettled();
+  await afterOverlayPops();
   if (page.params.roomId !== mergeId) return;
 
+  // eslint-disable-next-line svelte/no-navigation-without-resolve -- roomSectionPath() resolves the route itself
   await goto(roomSectionPath(rooms(), successor), { replace: true });
 }

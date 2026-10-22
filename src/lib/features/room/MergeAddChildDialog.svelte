@@ -57,17 +57,17 @@
   }
 </script>
 
-<DialogFrame bind:open variant="verification" label={$i18n.t('mergeInfo.addChildTitle')}>
+<DialogFrame bind:open variant="verification" label={i18n.t('mergeInfo.addChildTitle')}>
   <div class="add-child">
-    <h2>{$i18n.t('mergeInfo.addChildTitle')}</h2>
+    <h2>{i18n.t('mergeInfo.addChildTitle')}</h2>
     <TextInput
       id={fieldId}
       bind:value={search}
-      placeholder={$i18n.t('mergeInfo.addChildSearch')}
-      aria-label={$i18n.t('mergeInfo.addChildSearch')}
+      placeholder={i18n.t('mergeInfo.addChildSearch')}
+      aria-label={i18n.t('mergeInfo.addChildSearch')}
     />
     {#if candidates.length === 0}
-      <p class="empty">{$i18n.t('mergeInfo.addChildEmpty')}</p>
+      <p class="empty">{i18n.t('mergeInfo.addChildEmpty')}</p>
     {:else}
       <ul class="targets">
         {#each candidates as room (room.room_id)}
@@ -97,11 +97,11 @@
       <span class="count" aria-live="polite">
         {selected.length === 0
           ? ''
-          : $i18n.t('mergeInfo.addChildSelected', { count: selected.length })}
+          : i18n.t('mergeInfo.addChildSelected', { count: selected.length })}
       </span>
-      <Button variant="ghost" onclick={cancel}>{$i18n.t('mergeInfo.addChildCancel')}</Button>
+      <Button variant="ghost" onclick={cancel}>{i18n.t('mergeInfo.addChildCancel')}</Button>
       <Button disabled={selected.length === 0} onclick={add}>
-        {$i18n.t('mergeInfo.addChildConfirm')}
+        {i18n.t('mergeInfo.addChildConfirm')}
       </Button>
     </div>
   </div>

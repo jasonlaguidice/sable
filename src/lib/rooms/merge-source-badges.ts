@@ -1,4 +1,4 @@
-import type { RoomSummary } from '#src/generated/protocol';
+import type { RoomListItemView } from '#src/generated/protocol';
 
 import { resolveMergeChildIcon } from './merge-child-icon.js';
 import type { Merge } from './merged-rooms.svelte.js';
@@ -16,7 +16,7 @@ export interface MessageSourceBadge {
 // One badge per child of the merge, keyed by the child's room id.
 export function buildMergeSourceBadges(
   merge: Pick<Merge, 'children'> | undefined,
-  rooms: readonly RoomSummary[]
+  rooms: readonly RoomListItemView[]
 ): Map<string, MessageSourceBadge> {
   const badges = new Map<string, MessageSourceBadge>();
   if (!merge) return badges;

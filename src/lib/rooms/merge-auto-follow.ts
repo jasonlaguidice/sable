@@ -1,5 +1,5 @@
 import type {
-  RoomSummary,
+  RoomListItemView,
   TimelineItemContentView,
   TimelineItemView,
 } from '#src/generated/protocol';
@@ -32,7 +32,7 @@ function isRealMessage(content: TimelineItemContentView): boolean {
 // back to lastManualTarget/primary.
 export function computeAutoFollowTarget(
   merge: Pick<Merge, 'children'>,
-  rooms: readonly RoomSummary[]
+  rooms: readonly RoomListItemView[]
 ): string | null {
   const roomsById = new Map(
     rooms.filter((room) => room.state === 'joined').map((room) => [room.room_id, room])

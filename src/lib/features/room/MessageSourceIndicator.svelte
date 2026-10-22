@@ -18,16 +18,16 @@
   <Avatar class="message-source-icon" src={badge.icon} name={badge.name} size="small">
     <ArrowsMergeIcon />
   </Avatar>
-  <span class="visually-hidden">{$i18n.t('timeline.messageSource', { name: badge.name })}</span>
+  <span class="visually-hidden">{i18n.t('timeline.messageSource', { name: badge.name })}</span>
   {#if badge.encrypted === true}
-    <span class="message-encrypted" title={$i18n.t('timeline.messageEncrypted')}>
+    <span class="message-encrypted" title={i18n.t('timeline.messageEncrypted')}>
       <LockIcon class="message-source-lock" aria-hidden="true" />
-      <span class="visually-hidden">{$i18n.t('timeline.messageEncrypted')}</span>
+      <span class="visually-hidden">{i18n.t('timeline.messageEncrypted')}</span>
     </span>
   {:else if badge.encrypted === false}
-    <span class="message-unencrypted" title={$i18n.t('timeline.messageNotEncrypted')}>
+    <span class="message-unencrypted" title={i18n.t('timeline.messageNotEncrypted')}>
       <LockOpenIcon class="message-source-lock" aria-hidden="true" />
-      <span class="visually-hidden">{$i18n.t('timeline.messageNotEncrypted')}</span>
+      <span class="visually-hidden">{i18n.t('timeline.messageNotEncrypted')}</span>
     </span>
   {/if}
 </span>

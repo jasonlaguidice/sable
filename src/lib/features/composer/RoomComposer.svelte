@@ -16,7 +16,7 @@
   import MicrophoneIcon from 'phosphor-svelte/lib/MicrophoneIcon';
   import TextAaIcon from 'phosphor-svelte/lib/TextAaIcon';
   import type { Node as ProseMirrorNode } from 'prosemirror-model';
-  import { onDestroy, tick, untrack } from 'svelte';
+  import { onDestroy, tick, untrack, type Snippet } from 'svelte';
 
   import type { OutgoingMentions } from '#lib/core/client.svelte.js';
   import type { SendAttachmentOptions } from '#lib/core/media.svelte.js';
@@ -192,6 +192,12 @@
     onEditNext?: (after: string) => void;
     onReplyStep?: (direction: ReplyDirection) => void;
     threadRoot?: string | null;
+    // Override for the draft storage key: a merged room has no real roomId of
+    // its own, and its send target can change, so its one shared draft is
+    // keyed by the merge instead.
+    draftScope?: string;
+    /** Docked beside the send button, e.g. a merged room's send-target picker. */
+    targetPicker?: Snippet;
   }
 
   let {
@@ -224,6 +230,8 @@
     onEditNext,
     onReplyStep,
     threadRoot = null,
+    draftScope,
+    targetPicker,
   }: Props = $props();
 
   const core = useCoreClient();
@@ -240,7 +248,10 @@
   const listboxId = `composer-suggestions-${uid}`;
   const optionId = (index: number): string => `${listboxId}-${String(index)}`;
 
-  const draftKey = (): string => (threadRoot === null ? roomId : `${roomId}/${threadRoot}`);
+  const draftKey = (): string => {
+    const scope = draftScope ?? roomId;
+    return threadRoot === null ? scope : `${scope}/${threadRoot}`;
+  };
 
   let prefilledFor: string | null = null;
   let nextStagedId = 0;
@@ -1512,6 +1523,9 @@
                     </IconButton>
                   {/snippet}
                 </Tooltip>
+              {/if}
+              {#if targetPicker}
+                {@render targetPicker()}
               {/if}
               <ComposerSendButton
                 {context}

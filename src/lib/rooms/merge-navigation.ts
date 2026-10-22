@@ -1,8 +1,7 @@
 import { resolve } from '$app/paths';
 
-import type { RoomSummary } from '#src/generated/protocol';
+import type { RoomListItemView, Rpc } from '#src/generated/protocol';
 
-import type { CoreCommands } from '#lib/core/commands.svelte.js';
 import { markRoomsRead } from '#lib/features/sidebar/nav-rooms.js';
 
 import { markMergeRead } from './merge-actions.js';
@@ -13,7 +12,7 @@ import { findRoomByPathId, roomPathParamFromId } from './room-list.svelte.js';
 // The conversation a route shows: the merge id for a merge route, otherwise
 // the id of the room the path resolves to.
 export function openConversationId(
-  rooms: readonly RoomSummary[],
+  rooms: readonly RoomListItemView[],
   merges: Record<string, Merge>,
   pathId: string | undefined
 ): string | null {
@@ -28,7 +27,7 @@ export function mergePath(mergeId: string): string {
 // Where a conversation id opens: a merge at its own route, a room in the
 // section its sidebar row lives in.
 export function conversationPath(
-  rooms: readonly RoomSummary[],
+  rooms: readonly RoomListItemView[],
   merges: Record<string, Merge>,
   conversationId: string
 ): string {
@@ -39,21 +38,21 @@ export function conversationPath(
 // Marks a room read, or every child of a merge.
 export function markConversationRead(
   conversationId: string | null,
-  rooms: readonly RoomSummary[],
+  rooms: readonly RoomListItemView[],
   merges: Record<string, Merge>,
-  commands: Pick<CoreCommands, 'markRead'>,
+  timeline: Pick<Rpc['timeline'], 'markRead'>,
   privateReceipt = false
 ): void {
   if (conversationId === null) return;
 
   const merge = merges[conversationId] as Merge | undefined;
   if (merge !== undefined) {
-    markMergeRead(merge, rooms, commands, privateReceipt);
+    markMergeRead(merge, rooms, timeline, privateReceipt);
     return;
   }
   markRoomsRead(
     rooms.filter((room) => room.room_id === conversationId),
-    commands,
+    timeline,
     privateReceipt
   );
 }

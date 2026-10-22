@@ -1,6 +1,6 @@
 import type { TimelineItemView } from '#src/generated/protocol';
 
-import { cumulativeReadBy } from '#lib/features/room/timeline-format.js';
+import { cumulativeReadBy } from '#lib/features/room/timeline/timeline-format.js';
 
 // Works out which event each child room's own read receipt should advance
 // to: the newest item at or before the boundary event, per child.
