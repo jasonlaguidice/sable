@@ -1,9 +1,9 @@
-import type { RoomTimeline } from '#lib/rooms/timeline.svelte.js';
+import type { TimelineSnapshot } from '#lib/rooms/timeline.svelte.js';
 import type { TimelineEntry, TimelineWindow } from '#lib/timeline/timeline-window.js';
 import type { TimelinePagination } from './timeline-pagination.svelte.js';
 
 interface FocusDependencies<T> {
-  timeline: () => RoomTimeline;
+  timeline: () => TimelineSnapshot;
   viewport: () => HTMLElement | null;
   entries: () => readonly TimelineEntry<T>[];
   target: () => string | null;

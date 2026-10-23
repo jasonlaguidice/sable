@@ -26,7 +26,7 @@
   import { childReadReceipts } from '#lib/rooms/merge-read-receipts.js';
   import { buildMergeSourceBadges } from '#lib/rooms/merge-source-badges.js';
   import { MergeTargetController } from '#lib/rooms/merge-target.svelte.js';
-  import { mergeTypingNames } from '#lib/rooms/merge-typing.js';
+  import { mergeTypingUsers } from '#lib/rooms/merge-typing.js';
   import { matrixToUrl, roomSectionPath } from '#lib/rooms/permalink.js';
   import { useRoomList } from '#lib/rooms/room-list.svelte.js';
   import { preferences, readReceiptIsPrivate } from '#lib/settings/preferences.svelte.js';
@@ -45,6 +45,7 @@
   import MentionProfile from './members/MentionProfile.svelte';
   import MergeHeaderMenu from './MergeHeaderMenu.svelte';
   import MergeInfoDialog from './MergeInfoDialog.svelte';
+  import type { ReplyVersion } from './messages/reply-preview.js';
   import MergeTargetPicker from '#lib/features/composer/MergeTargetPicker.svelte';
   import { PinnedEvents, providePinnedEvents } from './timeline/pinned-events.svelte.js';
   import { provideRoomMemberNames } from './members/room-member-names.js';
@@ -52,8 +53,7 @@
   import ConversationComposer from './conversation/ConversationComposer.svelte';
   import RoomReadReceipts from './timeline/RoomReadReceipts.svelte';
   import TimelineList from './timeline/TimelineList.svelte';
-  import { typingLabel as formatTypingLabel } from './timeline/TypingIndicator.svelte';
-
+  
   interface Props {
     mergeId: string;
   }
@@ -70,7 +70,7 @@
   // TimelineItem needs both of these as context, or every row crashes.
   // PinnedEvents.loadMany unions pinned ids across every child room (kept
   // in sync with the merge's child set by the effect below).
-  const pinnedEvents = new PinnedEvents(core.commands);
+  const pinnedEvents = new PinnedEvents(core.rpc.timeline);
   providePinnedEvents(pinnedEvents);
   const bookmarks = useBookmarks();
   onMount(() => {
@@ -140,7 +140,9 @@
       height: null,
       size: null,
       blurhash: null,
+      thumbnail: null,
       spoiler: null,
+      animated: null,
       eventId,
       sender: displayName,
     };
@@ -174,8 +176,8 @@
     const { via } = splitVia(anchor.href);
     const target = roomSectionPath(
       roomList.rooms,
-      link.roomId,
-      link.kind === 'event' ? link.eventId : null,
+      link.room_id,
+      link.kind === 'event' ? link.event_id : null,
       via
     );
     void goto(target);
@@ -202,9 +204,11 @@
   function markUnreadFrom(eventId: string): void {
     const target = childEventBefore(timeline.items, timeline.itemRoomIds, eventId);
     if (!target) return;
-    void core.commands.markUnread(target.roomId, target.eventId).catch((error: unknown) => {
-      console.warn('[sable merged room] mark as unread failed', error);
-    });
+    void core.rpc.timeline
+      .markUnread({ room_id: target.roomId, read_marker: target.eventId })
+      .catch((error: unknown) => {
+        console.warn('[sable merged room] mark as unread failed', error);
+      });
   }
 
   // Joined string only to stop restarting the timeline on every event
@@ -274,6 +278,17 @@
       members.find((member) => member.user_id === profileUserId) ??
       null
   );
+
+  // The profile card is read in the room the sender wrote in: the source room
+  // of their newest message in this merged timeline, if there is one.
+  function onSenderProfile(userId: string, anchor: HTMLElement): void {
+    openProfile(userId, anchor, senderRoomId(userId));
+  }
+
+  function senderRoomId(userId: string): string | undefined {
+    const sent = [...timeline.items].reverse().find((item) => item.sender === userId);
+    return sent ? timeline.itemRoomIds.get(sent) : undefined;
+  }
 
   function openProfile(userId: string, anchor: HTMLElement, childRoomId?: string): void {
     const requestId = ++profileRequestId;
@@ -434,16 +449,13 @@
     conversation.fetchMissingReplyDetails();
   });
 
-  let typingLabel = $derived(
+  let typingUsers = $derived(
     preferences.hideTypingIndicators
-      ? null
-      : formatTypingLabel(
-          mergeTypingNames(
-            childRoomIds,
-            (roomId) => roomList.typingUserIds(roomId),
-            memberLoader.membersFor
-          ),
-          i18n.t
+      ? []
+      : mergeTypingUsers(
+          childRoomIds,
+          (roomId) => roomList.typingUserIds(roomId),
+          memberLoader.membersFor
         )
   );
 
@@ -478,30 +490,35 @@
     openProfile(userId, anchor, latestReceipts?.roomId);
   }
 
+  // The room an event of this merged timeline lives in.
+  function roomOfEvent(eventId: string): string | undefined {
+    const item = timeline.items.find((entry) => entry.event_id === eventId);
+    return item ? timeline.itemRoomIds.get(item) : undefined;
+  }
+
   // Locks the picker to the message's own room before replying/editing,
   // so the eventual send doesn't land in the wrong outbound room.
-  function onReply(roomId: string, eventId: string): void {
-    pickTarget(roomId);
-    conversation.reply(eventId);
+  function onReply(eventId: string, version?: ReplyVersion): void {
+    const roomId = roomOfEvent(version?.of ?? eventId);
+    if (roomId) pickTarget(roomId);
+    conversation.reply(eventId, version);
   }
 
   function onEdit(
-    roomId: string,
     eventId: string,
     body: string,
     html: string | null,
     mediaCaption?: boolean
   ): void {
-    pickTarget(roomId);
+    const roomId = roomOfEvent(eventId);
+    if (roomId) pickTarget(roomId);
     conversation.edit(eventId, body, html, mediaCaption);
   }
 
   function onEditLast(): void {
     const last = conversation.lastOwnMessage();
     if (!last) return;
-    const roomId = timeline.itemRoomIds.get(last.item);
-    if (!roomId) return;
-    onEdit(roomId, last.itemId, last.body, last.html);
+    onEdit(last.itemId, last.body, last.html);
   }
 
   // Active send target
@@ -646,7 +663,7 @@
       onMatrixLink={handleMatrixLink}
       onCopyLink={copyEventLink}
       onMarkUnread={markUnreadFrom}
-      onSenderProfile={openProfile}
+      {onSenderProfile}
       onMentionUser={mentionUser}
       onRetrySend={conversation.retrySend}
       onCancelSend={conversation.cancelSend}
@@ -656,14 +673,13 @@
       {onEdit}
       onJumpToEvent={jumpToEvent}
       onOpenMedia={openMedia}
-      onPersonaAvatarClick={openProfileAvatar}
       onVotePoll={conversation.votePoll}
       onEndPoll={conversation.endPoll}
       readOnly={permissions ? !permissions.can_post : false}
       canRedactOthers={permissions?.can_redact_others ?? false}
       currentUserId={core.session?.user_id ?? null}
       scrollLocked={profileOpen || receiptsOpen}
-      {typingLabel}
+      {typingUsers}
       footTrailingVisible={showReceiptFooter && timelineAtBottom && latestReadBy.length > 0}
       bind:nearLatest={timelineAtBottom}
     >
@@ -694,7 +710,7 @@
           readOnly={permissions ? !permissions.can_post : false}
           encrypted={activeTargetRoom?.encrypted ?? null}
           onDeleteEdited={(eventId, reason) => {
-            conversation.redact(activeTargetRoomId, eventId, reason);
+            conversation.redact(eventId, reason);
           }}
           {onEditLast}
         >

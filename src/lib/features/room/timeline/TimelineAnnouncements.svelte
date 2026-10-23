@@ -1,14 +1,14 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import type { TimelineItemView } from '#src/generated/protocol';
-  import type { RoomTimeline } from '#lib/rooms/timeline.svelte.js';
+  import type { TimelineSnapshot } from '#lib/rooms/timeline.svelte.js';
   import { i18n } from '#lib/i18n.js';
   import { TimelineArrivals } from '#lib/timeline/timeline-arrivals.js';
 
   let {
     timeline,
     visibleItems,
-  }: { timeline: RoomTimeline; visibleItems: readonly TimelineItemView[] } = $props();
+  }: { timeline: TimelineSnapshot; visibleItems: readonly TimelineItemView[] } = $props();
   const arrivals = new TimelineArrivals();
   let count = $state(0);
   let sequence = $state(0);

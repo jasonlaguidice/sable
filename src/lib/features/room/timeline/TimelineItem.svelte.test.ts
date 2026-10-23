@@ -2004,3 +2004,176 @@ test('a long swipe on a message that is not being edited edits it', async () => 
 
   expect(onEdit).toHaveBeenCalledOnce();
 });
+
+// --- The source badge a merged conversation carries. sourceBadge.icon below
+// is a plain URL rather than the mxc:// URI it would carry in production
+// (resolveMergeChildIcon's output), for the same reason as the image tests
+// above: fetchMedia is not wired to real media in this file, and nothing here
+// asserts anything about the resolved image itself.
+
+test('a real single-room message shows no source badge at all', async () => {
+  render(TimelineItemHarness, {
+    props: { core, item: { item: item(false), collapsed: false } },
+  });
+  await tick();
+
+  expect(document.querySelector('.message-source')).toBeNull();
+});
+
+test('a merged-timeline message shows its source room icon', async () => {
+  const instance = render(TimelineItemHarness, {
+    props: {
+      core,
+      item: {
+        item: item(false),
+        collapsed: false,
+        sourceBadge: {
+          icon: 'https://example.org/signal.png',
+          name: 'Signal Bridge',
+          encrypted: null,
+        },
+      },
+    },
+  });
+  await tick();
+
+  const badge = document.querySelector('.message-source');
+  expect(badge).not.toBeNull();
+  expect(badge?.getAttribute('title')).toBe('Signal Bridge');
+  expect(badge?.textContent).toContain('Sent from Signal Bridge');
+  expect(document.querySelector('.message-encrypted')).toBeNull();
+  expect(document.querySelector('.message-unencrypted')).toBeNull();
+  // The modern header keeps the time, with the badge beside it.
+  expect(document.querySelector('header .message-details .message-source')).toBe(badge);
+  expect(document.querySelector('header .message-details time')).not.toBeNull();
+
+  instance.unmount();
+});
+
+test('flags an encrypted source room explicitly', async () => {
+  const instance = render(TimelineItemHarness, {
+    props: {
+      core,
+      item: {
+        item: item(false),
+        collapsed: false,
+        sourceBadge: { icon: 'https://example.org/dm.png', name: 'Jane', encrypted: true },
+      },
+    },
+  });
+  await tick();
+
+  expect(document.querySelector('.message-encrypted')).not.toBeNull();
+  expect(document.querySelector('.message-encrypted')?.textContent).toContain(
+    'End-to-end encrypted'
+  );
+  expect(document.querySelector('.message-unencrypted')).toBeNull();
+});
+
+test('flags a confirmed-unencrypted source room explicitly, not silently', async () => {
+  render(TimelineItemHarness, {
+    props: {
+      core,
+      item: {
+        item: item(false),
+        collapsed: false,
+        sourceBadge: {
+          icon: 'https://example.org/bridge.png',
+          name: 'WhatsApp Bridge',
+          encrypted: false,
+        },
+      },
+    },
+  });
+  await tick();
+
+  expect(document.querySelector('.message-unencrypted')).not.toBeNull();
+  expect(document.querySelector('.message-unencrypted')?.textContent).toContain('Not encrypted');
+  expect(document.querySelector('.message-encrypted')).toBeNull();
+});
+
+test('shows neither encryption flag while the source room state has not loaded', async () => {
+  render(TimelineItemHarness, {
+    props: {
+      core,
+      item: {
+        item: item(false),
+        collapsed: false,
+        sourceBadge: { icon: 'https://example.org/unknown.png', name: 'Unknown', encrypted: null },
+      },
+    },
+  });
+  await tick();
+
+  expect(document.querySelector('.message-encrypted')).toBeNull();
+  expect(document.querySelector('.message-unencrypted')).toBeNull();
+});
+
+test('the compact layout also carries the source badge', async () => {
+  const instance = render(TimelineItemHarness, {
+    props: {
+      core,
+      item: {
+        item: item(false),
+        collapsed: false,
+        layout: 'compact',
+        sourceBadge: {
+          icon: 'https://example.org/signal.png',
+          name: 'Signal Bridge',
+          encrypted: true,
+        },
+      },
+    },
+  });
+  await tick();
+
+  expect(document.querySelector('.compact-gutter .message-source')).not.toBeNull();
+  expect(document.querySelector('.compact-gutter .message-encrypted')).not.toBeNull();
+
+  instance.unmount();
+});
+
+test('shows the pin action for a normal (non-merged) room', async () => {
+  const instance = render(TimelineItemHarness, {
+    props: {
+      core,
+      item: { item: item(false), collapsed: false, roomId: '!room:example.org' },
+    },
+  });
+  await tick();
+
+  await openMenu(document.querySelector('.message'));
+  await tick();
+
+  const labels = menuLabels();
+  expect(labels.length).toBeGreaterThan(0);
+  expect(labels.some((label) => label.includes('Pin message'))).toBe(true);
+
+  instance.unmount();
+});
+
+test('shows the pin action for a merged-view item', async () => {
+  // The pin action stays available for a merged-view item, using this item's
+  // own per-item roomId, and the source badge does not crowd it out.
+  const instance = render(TimelineItemHarness, {
+    props: {
+      core,
+      item: {
+        item: item(false),
+        collapsed: false,
+        roomId: '!room:example.org',
+        sourceBadge: { icon: 'https://example.org/icon.png', name: 'Telegram', encrypted: false },
+      },
+    },
+  });
+  await tick();
+
+  await openMenu(document.querySelector('.message'));
+  await tick();
+
+  const labels = menuLabels();
+  expect(labels.length).toBeGreaterThan(0);
+  expect(labels.some((label) => label.includes('Pin message'))).toBe(true);
+
+  instance.unmount();
+});

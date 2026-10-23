@@ -15,6 +15,7 @@
     useRoomList,
   } from '#lib/rooms/room-list.svelte.js';
   import { SvelteSet } from 'svelte/reactivity';
+  import { prefersReducedMotion } from 'svelte/motion';
   import CaretDownIcon from 'phosphor-svelte/lib/CaretDownIcon';
   import ChatCircleIcon from 'phosphor-svelte/lib/ChatCircleIcon';
   import ChatsIcon from 'phosphor-svelte/lib/ChatsIcon';
@@ -29,7 +30,7 @@
   import { isDeclining } from '#lib/rooms/invites.svelte.js';
   import { dismissedInvites } from '#lib/rooms/dismissed-invites.svelte.js';
   import { usePresenceStore } from '#lib/rooms/presence.svelte.js';
-  import { hasUnread, NO_UNREAD } from '#lib/rooms/unread.js';
+  import { hasUnread, NO_UNREAD, type UnreadCount } from '#lib/rooms/unread.js';
   import { resolveUserStatus } from '#lib/rooms/user-status.js';
   import { whenVisible } from '#lib/ui/when-visible.js';
   import ActionMenuItem from '#lib/ui/primitives/ActionMenuItem.svelte';
@@ -70,14 +71,18 @@
   import GearIcon from 'phosphor-svelte/lib/GearIcon';
   import SignOutIcon from 'phosphor-svelte/lib/SignOutIcon';
   import { claimedRoomIds, markRoomsRead } from './nav-rooms.js';
+  import { buildMergeRows, mergedChildRoomIds } from './merge-rows.js';
   import {
     isFavourite,
+    mergeRow,
     roomComparator,
     roomRow,
     treeRows,
     withoutFavourites,
     type RoomNavRow,
   } from './nav-rows.js';
+  import { markMergeRead } from '#lib/rooms/merge-actions.js';
+  import { mergedRooms, type MergedRoom } from '#lib/rooms/merged-rooms.svelte.js';
   import { PeerProfiles } from './peer-profiles.svelte.js';
   import { publishVisibleRoomOrder } from './visible-rooms.svelte.js';
   import { navSectionKind, navSectionLabels, type NavSectionKind } from './nav-section.js';
@@ -113,6 +118,26 @@
     contextParentSpaceId = parentSpaceId;
     contextAnchor = cursorAnchor(event);
     contextOpen = true;
+  }
+
+  let contextMergeId = $state<string | null>(null);
+  let contextMergeAnchor = $state.raw<CursorAnchor | null>(null);
+  let contextMergeOpen = $state(false);
+
+  function openMergeContextMenu(event: MouseEvent, mergeId: string): void {
+    event.preventDefault();
+    event.stopPropagation();
+    contextMergeId = mergeId;
+    contextMergeAnchor = cursorAnchor(event);
+    contextMergeOpen = true;
+  }
+
+  // RoomOptionsMenu takes the full MergedRoom, but the sidebar row only
+  // carries the display-oriented MergeRow (merge-rows.ts), so this resolves
+  // the live one by id.
+  function fullMerge(id: string): MergedRoom | undefined {
+    const merge = mergedRooms.merges[id];
+    return merge ? { id, ...merge } : undefined;
   }
 
   function toggleOptionsMenu(
@@ -266,10 +291,25 @@
   let spaceRootItems = $derived(groupFavourites ? withoutFavourites(spaceTree) : spaceTree);
   let listedRooms = $derived.by<RoomNavRow[]>(() => {
     if (directSection) {
-      return roomList.rooms
-        .filter((room) => room.state === 'joined' && room.is_direct && !room.is_tombstoned)
-        .map(roomRow)
-        .sort(compareRooms);
+      // A merge's children are hidden only from this flat DM list; they stay
+      // visible in the space/folder views, so the filtering is scoped here.
+      const hiddenByMerge = mergedChildRoomIds(mergedRooms.list);
+      const realRows = roomList.rooms
+        .filter(
+          (room) =>
+            room.state === 'joined' &&
+            room.is_direct &&
+            !room.is_tombstoned &&
+            !hiddenByMerge.has(room.room_id)
+        )
+        .map(roomRow);
+      const synthesizedRows = buildMergeRows(
+        mergedRooms.list,
+        (roomId) => roomList.byId(roomId),
+        roomList.unreadForMerge
+      ).map(mergeRow);
+
+      return [...realRows, ...synthesizedRows].sort(compareRooms);
     }
 
     if (pathname.startsWith('/space')) {
@@ -352,10 +392,9 @@
     })
   );
   function stillShownRow(item: RoomNavRow): boolean {
-    const room = item.room;
-    if (room === undefined) return false;
+    if (item.merge === undefined && item.room === undefined) return false;
     if (pathname === roomHref(item)) return true;
-    return hasUnread(roomList.badgeUnreadFor(room));
+    return hasUnread(rowUnread(item));
   }
 
   function roomHref(row: RoomNavRow) {
@@ -399,19 +438,30 @@
     return item.kind === 'room';
   }
 
-  let sectionUnread = $derived(
-    sectionRooms.some((item) => {
-      const room = item.room;
-      return room !== undefined && hasUnread(roomList.badgeUnreadFor(room));
-    })
-  );
+  // Unread counts for a row: a merged row carries its own aggregated
+  // counts, so it never needs to be narrowed room by room here.
+  function rowUnread(row: RoomNavRow): UnreadCount {
+    if (row.merge) return row.merge.counts;
+    return row.room ? roomList.badgeUnreadFor(row.room) : NO_UNREAD;
+  }
+
+  let sectionUnread = $derived(sectionRooms.some((item) => hasUnread(rowUnread(item))));
 
   function markSectionRead(): void {
-    markRoomsRead(
-      sectionRooms.map((item) => item.room),
-      core.rpc.timeline,
-      readReceiptIsPrivate()
-    );
+    const timeline = core.rpc.timeline;
+    const privateReceipt = readReceiptIsPrivate();
+
+    for (const item of sectionRooms) {
+      // A merged row is one conversation, so marking it read marks every
+      // child room: the flat DM list hides those, leaving the merged row as
+      // their only entry point.
+      if (item.merge) {
+        const merge = mergedRooms.merges[item.merge.id];
+        if (merge) markMergeRead(merge, roomList.rooms, timeline, privateReceipt);
+      } else if (item.room) {
+        markRoomsRead([item.room], timeline, privateReceipt);
+      }
+    }
   }
 
   function openSettings(room: RoomListItemView): void {
@@ -519,16 +569,23 @@
 
   {#snippet navRoom(item: RoomNavRow, sectionClosed: boolean)}
     {@const room = item.room}
-    {@const name = room ? roomLabel(room) : item.roomId}
+    {@const merge = item.merge}
+    {@const name = merge ? merge.name : room ? roomLabel(room) : item.roomId}
     {@const avatarUrl = room ? roomAvatarUrl(room) : null}
     {@const href = roomHref(item)}
     {@const active = pathname === href}
-    {@const counts = room ? roomList.badgeUnreadFor(room) : NO_UNREAD}
+    {@const counts = rowUnread(item)}
     {@const mentions = counts.highlight}
     {@const unread = counts.unread}
     {@const marked = counts.marked ?? false}
     {@const live = room?.call_participants.length ?? 0}
-    {@const notifyMode = room ? roomList.notificationOverride(room.room_id) : null}
+    {@const notifyMode = merge
+      ? merge.notifications === 'all'
+        ? null
+        : merge.notifications
+      : room
+        ? roomList.notificationOverride(room.room_id)
+        : null}
     {@const typing =
       !preferences.hideTypingIndicators &&
       room !== undefined &&
@@ -536,11 +593,17 @@
       mentions === 0 &&
       unread === 0 &&
       !marked}
-    {@const peerId = room?.is_direct ? dmPeerId(room) : null}
+    {@const dmRoom = merge ? merge.primaryRoom : room}
+    {@const peerId = dmRoom?.is_direct ? dmPeerId(dmRoom) : null}
     {@const peerPresence = peerId ? presenceStore.peek(peerId) : null}
     {@const peerStatus = peerId ? resolveUserStatus(peerProfiles.get(peerId), peerPresence) : null}
-    {@const closed = sectionClosed && !(room !== undefined && (active || hasUnread(counts)))}
-    <div class={['room-row-wrap', { 'closed-row': closed }]}>
+    {@const closed =
+      sectionClosed &&
+      !(
+        (item.merge !== undefined || room !== undefined) &&
+        (active || hasUnread(counts))
+      )}
+    <div class={['room-row-wrap', { 'closed-row': closed, merged: !!merge }]}>
       {@render threadLines(item.threads)}
       {#snippet roomTrigger({ props }: { props: Record<string, unknown> })}
         <!-- eslint-disable svelte/no-navigation-without-resolve -- roomHref() resolves the route itself -->
@@ -548,12 +611,20 @@
           {...props}
           draggable="false"
           oncontextmenu={mouseContextMenu((event) => {
-            if (room) openContextMenu(event, room, item.parentSpaceId ?? null);
+            if (merge) {
+              openMergeContextMenu(event, merge.id);
+            } else if (room) {
+              openContextMenu(event, room, item.parentSpaceId ?? null);
+            }
           })}
           {@attach longPress({
-            enabled: () => room !== undefined,
+            enabled: () => merge !== undefined || room !== undefined,
             onPress: (event) => {
-              if (room) openContextMenu(event, room, item.parentSpaceId ?? null);
+              if (merge) {
+                openMergeContextMenu(event, merge.id);
+              } else if (room) {
+                openContextMenu(event, room, item.parentSpaceId ?? null);
+              }
             },
           })}
           class={[
@@ -578,7 +649,8 @@
             WARM_DWELL_MS
           )}
         >
-          {#if (room?.is_direct ?? false) || showsRoomAvatar(iconMode, collapsed, Boolean(avatarUrl))}
+          {#if merge || (room?.is_direct ?? false) ||
+            showsRoomAvatar(iconMode, collapsed, Boolean(avatarUrl))}
             {#snippet glyph()}
               <RoomIcon
                 roomKind={room?.room_kind ?? null}
@@ -588,7 +660,18 @@
               />
             {/snippet}
             <span class="room-avatar">
-              {#if avatarUrl}
+              {#if merge}
+                <!-- Avatar's own initials fallback suits a row that always
+                     represents a merge of DMs. -->
+                <Avatar
+                  class={['room-avatar-icon', { glyph: !merge.avatarUrl }]}
+                  id={merge.avatarUrl ? item.roomId : null}
+                  src={merge.avatarUrl}
+                  name={merge.name}
+                  size="small"
+                  uniform
+                />
+              {:else if avatarUrl}
                 <Avatar
                   class={['room-avatar-icon', { voice: room?.room_kind === 'voice' }]}
                   id={item.roomId}
@@ -634,8 +717,8 @@
           {#if !collapsed}
             <span class="room-text">
               <span class="room-name">{name}</span>
-              {#if room?.is_direct && room.topic && preferences.showDmTopics}
-                <span class="room-topic">{room.topic}</span>
+              {#if dmRoom?.is_direct && dmRoom.topic && preferences.showDmTopics}
+                <span class="room-topic">{dmRoom.topic}</span>
               {:else if peerStatus}
                 {@const peerStatusLabel = [peerStatus.emoji, peerStatus.text]
                   .filter(Boolean)
@@ -683,7 +766,7 @@
               {:else}
                 <UnreadBadge
                   {counts}
-                  dm={room?.is_direct ?? false}
+                  dm={merge !== undefined || (room?.is_direct ?? false)}
                   role="img"
                   aria-label={mentions > 0
                     ? i18n.t('nav.unreadMentions', { count: mentions })
@@ -703,7 +786,7 @@
             <UnreadBadge
               class="room-collapsed-badge"
               {counts}
-              dm={room?.is_direct ?? false}
+              dm={merge !== undefined || (room?.is_direct ?? false)}
               role="img"
               aria-label={mentions > 0
                 ? i18n.t('nav.unreadMentions', { count: mentions })
@@ -737,7 +820,67 @@
             {/if}
             {@render optionsButton(room, item.parentSpaceId ?? null)}
           </span>
+        {:else if merge}
+          {@const target = fullMerge(merge.id)}
+          {#if target}
+            <span class="room-options-slot">
+              <RoomOptionsMenu merge={target} />
+            </span>
+          {/if}
         {/if}
+      {/if}
+      {#if merge}
+        {@const gradientId = `merge-ring-gradient-${merge.id}`}
+        {@const maskId = `merge-ring-mask-${merge.id}`}
+        {@const spinning = !prefersReducedMotion.current && !preferences.reducedMotion}
+        <svg class="merge-ring" aria-hidden="true">
+          <defs>
+            <linearGradient
+              id={gradientId}
+              gradientUnits="userSpaceOnUse"
+              x1="0%"
+              y1="0%"
+              x2="100%"
+              y2="0%"
+            >
+              <stop offset="0%" style:stop-color="var(--merge-ring-start)" />
+              <stop offset="100%" style:stop-color="var(--merge-ring-end)" />
+            </linearGradient>
+            <mask
+              id={maskId}
+              maskUnits="userSpaceOnUse"
+              x="0"
+              y="0"
+              width="100%"
+              height="100%"
+            >
+              <!-- style: The 0.5px inset keeps the stroke inside
+                   .room-row-wrap's own box. -->
+              <rect
+                class="merge-ring-shape"
+                fill="none"
+                stroke="white"
+                style:x="0.5px"
+                style:y="0.5px"
+                style:width="calc(100% - 3px)"
+                style:height="calc(100% - 3px)"
+                style:rx="var(--radius)"
+                style:ry="var(--radius)"
+              />
+            </mask>
+          </defs>
+          <g mask={`url(#${maskId})`}>
+            <rect
+              class="merge-ring-color"
+              class:merge-ring-color-spin={spinning}
+              fill={`url(#${gradientId})`}
+              style:x="calc(50% - 150vmax)"
+              style:y="calc(50% - 150vmax)"
+              style:width="300vmax"
+              style:height="300vmax"
+            />
+          </g>
+        </svg>
       {/if}
     </div>
     {#if room?.room_kind === 'voice' && live > 0}
@@ -991,6 +1134,19 @@
   {/key}
 {/if}
 
+{#if contextMergeId}
+  {@const target = fullMerge(contextMergeId)}
+  {#if target}
+    <RoomOptionsMenu
+      merge={target}
+      anchor={contextMergeAnchor}
+      align="start"
+      side="right"
+      bind:open={contextMergeOpen}
+    />
+  {/if}
+{/if}
+
 <style>
   .room-nav {
     background: var(--bg-container);
@@ -1098,6 +1254,39 @@
     display: flex;
     flex: none;
     margin-right: var(--space-100);
+  }
+
+  /* Fills .room-row-wrap's own box, so its stroked rect can trace the same
+     border-radius: var(--radius) pill. Stroke paint straddles that path,
+     so overflow stays visible rather than clipping the outer half. */
+  .merge-ring {
+    height: 100%;
+    inset: 0;
+    overflow: visible;
+    pointer-events: none;
+    position: absolute;
+    width: 100%;
+  }
+
+  .merge-ring-shape {
+    stroke-width: var(--border-width-300);
+  }
+
+  .merge-ring-color {
+    transform-box: fill-box;
+    transform-origin: center;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .merge-ring-color-spin {
+      animation: merge-ring-spin 7s linear infinite;
+    }
+  }
+
+  @keyframes merge-ring-spin {
+    to {
+      transform: rotate(360deg);
+    }
   }
 
   .room-status {

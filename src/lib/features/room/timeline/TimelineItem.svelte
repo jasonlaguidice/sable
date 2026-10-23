@@ -1,3 +1,7 @@
+<script module lang="ts">
+  export type { MessageSourceBadge } from '#lib/rooms/merge-source-badges.js';
+</script>
+
 <script lang="ts">
   import { copyText } from '#lib/platform/clipboard.js';
   import { onDestroy, type Snippet } from 'svelte';
@@ -66,6 +70,8 @@
   import TimelineTransfer from './TimelineTransfer.svelte';
 
   import type { MessageCallbacks } from '../messages/message-action-controller.svelte.js';
+  import type { MessageSourceBadge } from '#lib/rooms/merge-source-badges.js';
+  import MessageSourceIndicator from '../MessageSourceIndicator.svelte';
 
   interface Props extends MessageCallbacks {
     item: TimelineItemView;
@@ -74,6 +80,8 @@
     replyPersona?: PerMessageProfileView | null;
     threadPersona?: PerMessageProfileView | null;
     roomId?: string;
+    // Set only inside a merged timeline. Unset for a real room.
+    sourceBadge?: MessageSourceBadge | null;
     highlighted?: boolean;
     onMatrixLink?: (link: MatrixLink, anchor: HTMLAnchorElement) => void;
     onSenderProfile?: (
@@ -118,6 +126,7 @@
     replyPersona = null,
     threadPersona = null,
     roomId = '',
+    sourceBadge = null,
     highlighted = false,
     onMatrixLink,
     onSenderProfile,
@@ -612,6 +621,9 @@
               {/snippet}
             </Tooltip>
           {/if}
+          {#if sourceBadge}
+            <MessageSourceIndicator badge={sourceBadge} />
+          {/if}
           <div class="compact-user">
             {#if avatarsInHeaders}
               {@render senderAvatarButton('tiny')}
@@ -664,6 +676,9 @@
                 aria-label={i18n.t('timeline.senderProfile', { name: item.sender })}
                 onclick={openSenderProfile}>{item.sender}</button
               >
+            {/if}
+            {#if sourceBadge}
+              <MessageSourceIndicator badge={sourceBadge} />
             {/if}
             {#if timeAction}
               <button

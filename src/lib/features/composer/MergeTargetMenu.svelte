@@ -2,7 +2,7 @@
   import CheckIcon from 'phosphor-svelte/lib/CheckIcon';
   import ArrowsMergeIcon from 'phosphor-svelte/lib/ArrowsMergeIcon';
 
-  import type { RoomSummary } from '#src/generated/protocol';
+  import type { RoomListItemView } from '#src/generated/protocol';
   import { i18n } from '#lib/i18n.js';
   import { resolveMergeChildIcon } from '#lib/rooms/merge-child-icon.js';
   import type { MergeChild } from '#lib/rooms/merged-rooms.svelte.js';
@@ -11,7 +11,7 @@
 
   interface Props {
     children: readonly MergeChild[];
-    rooms: readonly RoomSummary[];
+    rooms: readonly RoomListItemView[];
     activeRoomId: string;
     autoFollow: boolean;
     onPick: (roomId: string) => void;

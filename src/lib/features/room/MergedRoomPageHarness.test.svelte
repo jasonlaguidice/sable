@@ -4,7 +4,7 @@
   import TooltipProvider from '#lib/ui/primitives/TooltipProvider.svelte';
 
   import MergedRoomPage from './MergedRoomPage.svelte';
-  import MessageContextMenu from './MessageContextMenu.svelte';
+  import MessageContextMenu from './messages/MessageContextMenu.svelte';
 
   let { mergeId }: ComponentProps<typeof MergedRoomPage> = $props();
 </script>

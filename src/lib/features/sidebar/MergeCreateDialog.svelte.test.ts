@@ -18,9 +18,10 @@ vi.mock('#lib/i18n.js', () => ({
 vi.mock('#lib/rooms/room-list.svelte.js', () => ({ useRoomList: () => roomsFixture }));
 
 import MergeCreateDialog from './MergeCreateDialog.svelte';
+import { withCounts } from '#lib/rooms/summary-fixtures.js';
 
 function makeRoom(overrides: Partial<RoomListItemView>): RoomListItemView {
-  return {
+  return withCounts({
     room_id: '!room:example.org',
     canonical_alias: null,
     name: null,
@@ -32,21 +33,21 @@ function makeRoom(overrides: Partial<RoomListItemView>): RoomListItemView {
     tags: [],
     state: 'joined',
     encrypted: null,
-    is_space: false,
+    room_kind: 'text',
     is_tombstoned: false,
-    room_type: null,
-    is_voice: false,
+    screen_sharers: [],
     call_participants: [],
     supports_knock: true,
     supports_restricted: true,
     supports_knock_restricted: true,
     space_children: [],
     unread: 0,
+    notifying: 0,
     highlight: 0,
     marked_unread: false,
     latest_event: null,
     ...overrides,
-  };
+  } as RoomListItemView);
 }
 
 const fromRoom = makeRoom({ room_id: '!from:example.org', name: 'From Room', is_direct: true });

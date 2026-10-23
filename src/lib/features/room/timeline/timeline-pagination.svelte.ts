@@ -1,4 +1,4 @@
-import type { RoomTimeline } from '#lib/rooms/timeline.svelte.js';
+import type { TimelineSnapshot } from '#lib/rooms/timeline.svelte.js';
 import type { TimelineItemView } from '#src/generated/protocol';
 
 export const MAX_EMPTY_REFILLS = 5;
@@ -12,7 +12,7 @@ export class TimelinePagination {
   #loadedItemCount = 0;
 
   constructor(
-    private readonly timeline: () => RoomTimeline,
+    private readonly timeline: () => TimelineSnapshot,
     private readonly request: (count?: number) => Promise<boolean>
   ) {}
 

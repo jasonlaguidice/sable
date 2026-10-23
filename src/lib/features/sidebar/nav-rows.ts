@@ -4,7 +4,11 @@ import type { RoomSort } from '#lib/rooms/room-sort.js';
 
 import type { SpaceTreeNode, Thread } from './space-tree.js';
 
+import type { MergeRow } from './merge-rows.js';
+
 export type RoomNavRow = {
+  // The room behind the row, absent on a row synthesized for a merge, whose
+  // own id then travels in `roomId`/`key`.
   room?: RoomListItemView;
   roomId: string;
   parentSpaceId?: string;
@@ -12,6 +16,9 @@ export type RoomNavRow = {
   kind: 'room';
   key: string;
   threads?: Thread[];
+  // Set only on a synthesized merged-room row; name/avatar/unread/highlight
+  // all read it instead of `room`.
+  merge?: MergeRow;
 };
 
 const roomRows = new WeakMap<RoomListItemView, RoomNavRow>();
@@ -30,8 +37,21 @@ export function roomRow(room: RoomListItemView): RoomNavRow {
   return row;
 }
 
+// A merged row sorts by its merge's own timestamp (the newest child's), so
+// it keeps its place next to real rooms.
+export function rowTimestamp(row: RoomNavRow): number {
+  return row.merge?.timestamp ?? row.room?.latest_event?.timestamp ?? 0;
+}
+
+// A merge gets one row of its own: the synthetic id fills the roomId/key
+// slots a real room's id would, so the generic row machinery needs no
+// special-casing.
+export function mergeRow(merge: MergeRow): RoomNavRow {
+  return { roomId: merge.id, depth: 0, kind: 'room', key: merge.id, merge };
+}
+
 export function byRecency(left: RoomNavRow, right: RoomNavRow): number {
-  return (right.room?.latest_event?.timestamp ?? 0) - (left.room?.latest_event?.timestamp ?? 0);
+  return rowTimestamp(right) - rowTimestamp(left);
 }
 
 function byName(left: RoomNavRow, right: RoomNavRow): number {

@@ -44,12 +44,14 @@ import SidebarNav from './SidebarNavHarness.test.svelte';
 import { RoomList } from '#lib/rooms/room-list.svelte.js';
 import type { CoreClient } from '#lib/core/client.svelte.js';
 import { withCounts } from '#lib/rooms/summary-fixtures.js';
+import { mergedRooms } from '#lib/rooms/merged-rooms.svelte.js';
 
 beforeEach(() => {
   visit('/rooms');
 });
 
 afterEach(() => {
+  mergedRooms.replace({});
   localStorage.clear();
   sidebarFixture.items = [];
 });

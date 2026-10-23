@@ -50,7 +50,7 @@ import {
   stripProxyHtml,
 } from '#lib/personas/persona.js';
 import type { PersonaStore } from '#lib/personas/personas.svelte.js';
-import type { RoomTimeline } from '#lib/rooms/timeline.svelte.js';
+import type { RoomTimeline, TimelineSnapshot } from '#lib/rooms/timeline.svelte.js';
 import { stateEventText } from '#lib/features/room/timeline/state-event-text.js';
 import { isMessageRow } from '#lib/features/room/timeline/timeline-format.js';
 import { preferences } from '#lib/settings/preferences.svelte.js';
@@ -59,11 +59,25 @@ const NO_MENTIONS: OutgoingMentions = { userIds: [], room: false };
 
 export type ConversationSendResult = { kind: 'gifSearch'; query: string };
 
+export type OwnMessage = {
+  item: TimelineItemView;
+  itemId: string;
+  body: string;
+  html: string | null;
+};
+
 export type ConversationDeps = {
   core: CoreClient;
   personas: PersonaStore;
-  timeline: RoomTimeline;
+  // Only .items and .subscriptionId are ever read. Narrowed to these fields so
+  // MergedTimeline can construct a Conversation without pretending to be a
+  // RoomTimeline (a merged timeline has no single subscription id).
+  timeline: Pick<TimelineSnapshot, 'items' | 'aggregations'> &
+    Partial<Pick<RoomTimeline, 'subscriptionId'>>;
   roomId: () => string;
+  // The room an individual timeline item lives in, for a timeline that spans
+  // several rooms. Items it leaves unresolved belong to `roomId`.
+  itemRoomId?: (item: TimelineItemView) => string | undefined;
   spaceIds?: (roomId: string) => readonly string[];
   encrypted?: () => boolean | null;
   beforeSend?: () => Promise<void>;
@@ -85,8 +99,10 @@ export class Conversation {
 
   readonly #core: CoreClient;
   readonly #personas: PersonaStore;
-  readonly #timeline: RoomTimeline;
+  readonly #timeline: Pick<TimelineSnapshot, 'items' | 'aggregations'> &
+    Partial<Pick<RoomTimeline, 'subscriptionId'>>;
   readonly #roomId: () => string;
+  readonly #itemRoomId: (item: TimelineItemView) => string | undefined;
   readonly #spaceIds: (roomId: string) => readonly string[];
   readonly #encrypted: () => boolean | null;
   readonly #threadRoot: string | null;
@@ -94,11 +110,23 @@ export class Conversation {
   /* eslint-disable-next-line svelte/prefer-svelte-reactivity */
   readonly #requestedDetails = new Set<string>();
 
+  /**
+   * The room a timeline item lives in. A merged timeline fans out to one
+   * child room per entry, and an action on an already-sent message must
+   * land in the room that holds it, not the picker's current target.
+   * Items the timeline leaves unresolved (that is, a real single room)
+   * belong to roomId().
+   */
+  #roomOf(item: TimelineItemView | undefined): string {
+    return (item === undefined ? undefined : this.#itemRoomId(item)) || this.#roomId();
+  }
+
   constructor({
     core,
     personas,
     timeline,
     roomId,
+    itemRoomId,
     spaceIds = () => [],
     encrypted,
     beforeSend = () => Promise.resolve(),
@@ -108,6 +136,7 @@ export class Conversation {
     this.#personas = personas;
     this.#timeline = timeline;
     this.#roomId = roomId;
+    this.#itemRoomId = itemRoomId ?? (() => undefined);
     this.#spaceIds = spaceIds;
     this.#encrypted = encrypted ?? (() => null);
     this.#threadRoot = threadRoot;
@@ -493,10 +522,15 @@ export class Conversation {
     await this.#core.rpc.messages.setTyping({ room_id: targetRoomId, typing });
   };
 
+  // The four actions below act on one already-sent message or poll, which
+  // in a merged view lives in a specific child room. Each resolves that room
+  // through #itemRoomId (see #roomOf) rather than trusting this.#roomId(),
+  // which names the composer's current send target, not the item's home.
   readonly retrySend = (transactionId: string): void => {
+    const pending = this.#timeline.items.find((entry) => entry.transaction_id === transactionId);
     void this.#core.rpc.messages
       .retrySend({
-        room_id: this.#roomId(),
+        room_id: this.#roomOf(pending),
         transaction_id: transactionId,
         thread_root: this.#threadRoot,
       })
@@ -504,9 +538,10 @@ export class Conversation {
   };
 
   readonly cancelSend = (transactionId: string): void => {
+    const pending = this.#timeline.items.find((entry) => entry.transaction_id === transactionId);
     void this.#core.rpc.messages
       .cancelSend({
-        room_id: this.#roomId(),
+        room_id: this.#roomOf(pending),
         transaction_id: transactionId,
         thread_root: this.#threadRoot,
       })
@@ -547,27 +582,27 @@ export class Conversation {
     key: string,
     sourcePack: ImageSourcePackView | null
   ): Promise<void> {
-    const mine = this.#timeline.items
-      .find((item) => item.event_id === eventId)
-      ?.reactions.some(
-        (reaction) =>
-          reaction.key === key && reaction.senders.includes(this.#core.session?.user_id ?? '')
-      );
+    const reacted = this.#timeline.items.find((item) => item.event_id === eventId);
+    const mine = reacted?.reactions.some(
+      (reaction) =>
+        reaction.key === key && reaction.senders.includes(this.#core.session?.user_id ?? '')
+    );
     await this.#core.rpc.messages.react({
-      room_id: this.#roomId(),
+      room_id: this.#roomOf(reacted),
       event_id: eventId,
       key,
       source_pack: $state.snapshot(mine ? null : sourcePack),
       shortcode: null,
       thread_root: this.#threadRoot,
-      subscription: this.#timeline.subscriptionId,
+      subscription: this.#timeline.subscriptionId ?? null,
     });
   }
 
   readonly votePoll = (eventId: string, answers: string[]): void => {
+    const poll = this.#timeline.items.find((item) => item.event_id === eventId);
     void this.#core.rpc.messages
       .votePoll({
-        room_id: this.#roomId(),
+        room_id: this.#roomOf(poll),
         event_id: eventId,
         answers: [...answers],
         thread_root: this.#threadRoot,
@@ -576,15 +611,17 @@ export class Conversation {
   };
 
   readonly endPoll = (eventId: string): void => {
+    const poll = this.#timeline.items.find((item) => item.event_id === eventId);
     void this.#core.rpc.messages
-      .endPoll({ room_id: this.#roomId(), event_id: eventId, thread_root: this.#threadRoot })
+      .endPoll({ room_id: this.#roomOf(poll), event_id: eventId, thread_root: this.#threadRoot })
       .catch(failed('end poll'));
   };
 
   readonly redact = (eventId: string, reason: string | null): void => {
+    const target = this.#timeline.items.find((item) => item.event_id === eventId);
     void this.#core.rpc.messages
       .redact({
-        room_id: this.#roomId(),
+        room_id: this.#roomOf(target),
         event_id: eventId,
         reason,
         thread_root: this.#threadRoot,
@@ -596,7 +633,7 @@ export class Conversation {
     const target = version?.of ?? eventId;
     const item =
       this.#timeline.items.find((entry) => entry.event_id === target) ??
-      this.#timeline.aggregations.find((entry) => entry.event_id === target);
+      (this.#timeline.aggregations ?? []).find((entry) => entry.event_id === target);
     if (!item) return;
 
     this.context = {
@@ -689,6 +726,24 @@ export class Conversation {
     }
     throw new SlashError('composer.sedNoMatch');
   }
+
+  // The newest message the current user sent, or null. A merged conversation
+  // uses it for 'edit last message', since it has no single room to ask.
+  readonly lastOwnMessage = (): OwnMessage | null => {
+    const userId = this.#core.session?.user_id;
+    if (!userId) return null;
+
+    const items = this.#timeline.items;
+    for (let index = items.length - 1; index >= 0; index -= 1) {
+      const item = items[index];
+      const itemId = item.event_id ?? item.transaction_id;
+      if (!itemId || item.sender !== userId) continue;
+      if (item.content.kind !== 'message') continue;
+
+      return { item, itemId, body: item.content.body, html: item.content.html };
+    }
+    return null;
+  };
 
   readonly editLast = (before?: string): void => {
     const userId = this.#core.session?.user_id;

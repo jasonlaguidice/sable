@@ -5,6 +5,7 @@ import { createContext } from 'svelte';
 import type { CoreClient } from '#lib/core/client.svelte.js';
 import { recordDebugLog } from '#lib/observability/debug-log.svelte.js';
 import { watchNativePushMessages } from '#lib/platform/native-notifications.js';
+import { mergedRooms, mergeIdForChildRoom, type Merge } from '#lib/rooms/merged-rooms.svelte.js';
 import { hasUnread, roomNotifications, type RoomUnread } from '#lib/rooms/unread.js';
 import { preferences } from '#lib/settings/preferences.svelte.js';
 import { loadMediaUrl } from '#lib/ui/media-url.js';

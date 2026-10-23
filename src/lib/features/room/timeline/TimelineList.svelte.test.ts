@@ -2,7 +2,7 @@
 
 import { render, screen, within } from '@testing-library/svelte';
 import { userEvent } from '@testing-library/user-event';
-import { createRawSnippet } from 'svelte';
+import { createRawSnippet, tick } from 'svelte';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { flushed } from '#lib/ui/flushed.js';
 
@@ -2934,3 +2934,99 @@ test('a room with no settings over it is read', async () => {
 test('a room covered by the settings dialog is not read', async () => {
   expect(await readsWhileSettings(true)).not.toHaveBeenCalled();
 });
+
+async function openMenu(element: Element | null | undefined): Promise<void> {
+  if (!element) throw new Error('nothing to open a menu on');
+  await userEvent.pointer({ keys: '[MouseRight]', target: element });
+}
+
+function dialog(): HTMLElement | null {
+  return document.querySelector<HTMLElement>('[role="dialog"]');
+}
+
+function menuLabels(): string[] {
+  return screen.getAllByRole('menuitem').map((row) => (row.textContent ?? '').trim());
+}
+
+async function openSource(message: Element | null | undefined): Promise<void> {
+  if (!message) throw new Error('message row not rendered');
+  message.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  await tick();
+  await userEvent.click(screen.getByRole('menuitem', { name: 'View source' }));
+  await tick();
+}
+
+test('without itemRoomIds, every item resolves to the plain roomId prop unchanged', async () => {
+  const roomTimeline = timeline();
+  const eventSource = vi.fn(() =>
+    Promise.resolve({ source: '{"x":1}', encrypted: false, original: null })
+  );
+  Object.assign(core.rpc.timeline, { eventSource });
+  roomTimeline.items = [item('only')];
+  render(TimelineListHarness, {
+    props: {
+      list: {
+        timeline: roomTimeline,
+        roomId: '!real:example.org',
+        onRequestHistory: () => Promise.resolve(true),
+        onRequestFuture: async () => {},
+        onRead: async () => {},
+      },
+    },
+  });
+  viewport();
+  await runAnimationFrames();
+
+  await openSource(document.querySelector('.message'));
+
+  expect(eventSource).toHaveBeenCalledWith({
+    room_id: '!real:example.org',
+    event_id: '$only',
+    include_original: true,
+  });
+});
+
+test('resolves each item roomId from itemRoomIds in a merged timeline', async () => {
+  const roomTimeline = timeline();
+  const itemA = item('a');
+  const itemB = item('b');
+  roomTimeline.items = [itemA, itemB];
+  const itemRoomIds = new WeakMap<TimelineItemView, string>([
+    [itemA, '!roomA:example.org'],
+    [itemB, '!roomB:example.org'],
+  ]);
+  const eventSource = vi.fn(() => Promise.resolve({ source: '{"x":1}', encrypted: false, original: null }));
+  Object.assign(core.rpc.timeline, { eventSource });
+  render(TimelineListHarness, {
+    props: {
+      list: {
+        timeline: roomTimeline,
+        itemRoomIds,
+        onRequestHistory: () => Promise.resolve(true),
+        onRequestFuture: async () => {},
+        onRead: async () => {},
+      },
+    },
+  });
+  viewport();
+  await runAnimationFrames();
+
+  const rows = document.querySelectorAll('.message');
+  expect(rows).toHaveLength(2);
+
+  await openSource(rows[0]);
+  expect(eventSource).toHaveBeenLastCalledWith({
+    room_id: '!roomA:example.org',
+    event_id: '$a',
+    include_original: true,
+  });
+
+  await openSource(rows[1]);
+  expect(eventSource).toHaveBeenLastCalledWith({
+    room_id: '!roomB:example.org',
+    event_id: '$b',
+    include_original: true,
+  });
+});
+
+

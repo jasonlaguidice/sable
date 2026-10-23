@@ -63,6 +63,11 @@ export class MergedTimeline implements TimelineSnapshot {
   forwardPagination = $state<ForwardPaginationState>('idle');
   error = $state<string | null>(null);
   readonly mode: TimelineMode = MERGED_MODE;
+  // A merged timeline is always live: it has no unread-resume mode or read marker.
+  readonly resumingLive = false;
+  readonly readMarkerEventId: string | null = null;
+  readonly canResumeLive = false;
+  readonly reachesLatest = true;
 
   private children: readonly ChildEntry[] = [];
   private stopCoreEvents: (() => void) | null = null;

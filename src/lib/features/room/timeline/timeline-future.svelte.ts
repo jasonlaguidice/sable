@@ -1,4 +1,4 @@
-import type { RoomTimeline } from '#lib/rooms/timeline.svelte.js';
+import type { TimelineSnapshot } from '#lib/rooms/timeline.svelte.js';
 import type { TimelineItemView } from '#src/generated/protocol';
 
 export class TimelineFuture {
@@ -8,7 +8,7 @@ export class TimelineFuture {
   #requestedItems: readonly TimelineItemView[] | null = null;
 
   constructor(
-    private readonly timeline: () => RoomTimeline,
+    private readonly timeline: () => TimelineSnapshot,
     private readonly load: () => Promise<void>
   ) {}
 

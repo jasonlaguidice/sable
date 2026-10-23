@@ -15,7 +15,8 @@
   } from '#src/generated/protocol';
   import { i18n } from '#lib/i18n.js';
   import { windowActivity } from '#lib/platform/window-activity.js';
-  import type { RoomTimeline } from '#lib/rooms/timeline.svelte.js';
+  import { childCumulativeReadBy } from '#lib/rooms/merge-read-receipts.js';
+  import type { TimelineSnapshot } from '#lib/rooms/timeline.svelte.js';
   import { preferences } from '#lib/settings/preferences.svelte.js';
   import { MOTION_MS, motionMs, shouldReduceMotion } from '#lib/ui/motion.js';
   import {
@@ -39,7 +40,7 @@
   import { MessageDialogs, provideMessageDialogs } from '../messages/message-dialogs.svelte.js';
   import { OpenMessageMenu, provideMessageMenu } from '../messages/message-menu-open.svelte.js';
   import { LoadRetry } from './load-retry';
-  import TimelineItem from './TimelineItem.svelte';
+  import TimelineItem, { type MessageSourceBadge } from './TimelineItem.svelte';
   import TimelineMemberGroup from './TimelineMemberGroup.svelte';
   import TimelineReadReceipt from './TimelineReadReceipt.svelte';
   import TimelineAnnouncements from './TimelineAnnouncements.svelte';
@@ -79,7 +80,7 @@
   import type { MessageCallbacks } from '../messages/message-action-controller.svelte.js';
 
   interface Props extends MessageCallbacks {
-    timeline: RoomTimeline;
+    timeline: TimelineSnapshot;
     focusEventId?: string | null;
     landingEventId?: string | null;
     replyEventId?: string | null;
@@ -108,7 +109,18 @@
     onCancelSend?: (transactionId: string) => void;
     currentUserId?: string | null;
     roomId?: string;
+    // Per-item override for roomId, keyed by item identity (not item.id).
+    // Only ever set by a merged timeline. A real single-room timeline
+    // leaves every item resolving to the plain roomId prop.
+    itemRoomIds?: WeakMap<TimelineItemView, string>;
+    // Per-child-room display data for the source badge, keyed by the room
+    // id `itemRoomIds` resolves to. Meaningless without `itemRoomIds`.
+    sourceBadges?: ReadonlyMap<string, MessageSourceBadge>;
     members?: readonly MemberView[];
+    // Per-room values for `members` and `encrypted`, keyed by the room id
+    // each item resolves to. Only a merged timeline passes these.
+    membersFor?: (roomId: string) => readonly MemberView[];
+    encryptedFor?: (roomId: string) => boolean | null;
     onJumpToEvent?: (eventId: string) => void;
     onJumpToLive?: () => void;
     onOpenMedia?: (eventId: string) => void;
@@ -163,7 +175,11 @@
     onEdit,
     onDelete,
     roomId,
+    itemRoomIds,
+    sourceBadges,
     members = [],
+    membersFor,
+    encryptedFor,
     onJumpToEvent,
     onJumpToLive,
     onOpenMedia,
@@ -226,11 +242,22 @@
   let followingRead = $state(false);
   let eventItems = $derived(visibleTimelineItems(timeline.items, preferences, { readOnly }));
   let allItems = $derived(
-    mergeAggregations(eventItems, visibleAggregations(timeline.aggregations, preferences), {
+    mergeAggregations(eventItems, visibleAggregations(timeline.aggregations ?? [], preferences), {
       start: timeline.backwardPagination === 'end',
       end: timeline.mode.kind === 'live' || timeline.forwardPagination === 'end',
     })
   );
+  // `itemRoomIds` is only ever populated for a merged timeline, so this
+  // falls straight through to the plain `roomId` prop for a real room.
+  function resolveItemRoomId(item: TimelineItemView): string | undefined {
+    return itemRoomIds?.get(item) ?? roomId;
+  }
+  function resolveItemMembers(itemRoomId: string | undefined): readonly MemberView[] {
+    return membersFor && itemRoomId !== undefined ? membersFor(itemRoomId) : members;
+  }
+  function resolveItemEncrypted(itemRoomId: string | undefined): boolean | null {
+    return encryptedFor && itemRoomId !== undefined ? encryptedFor(itemRoomId) : encrypted;
+  }
   let visibleItems = $derived(
     unread.firstEventId !== null
       ? withReadMarkerBefore(allItems, unread.firstEventId)
@@ -243,11 +270,21 @@
     const units = groupMemberEvents(visibleItems);
     const unitItems = units.map((unit) => unit.item);
     return units.map(({ item, index: source, group }, index) => {
+      // A merged timeline interleaves messages from several real rooms, so a
+      // consecutive same-sender run must not silently span two source rooms,
+      // hiding the second message's header/badge/actions under the first.
+      // No-op for a real single-room timeline (itemRoomIds unset).
+      const crossesRoomBoundary =
+        itemRoomIds !== undefined &&
+        index > 0 &&
+        resolveItemRoomId(item) !== resolveItemRoomId(unitItems[index - 1]);
       const collapsed =
         !(
           threadRootId &&
           (item.event_id === threadRootId || unitItems[index - 1]?.event_id === threadRootId)
-        ) && isCollapsed(unitItems, index, preferences.replyPreviewStyle);
+        ) &&
+        !crossesRoomBoundary &&
+        isCollapsed(unitItems, index, preferences.replyPreviewStyle);
       return {
         key: identity.key(visibleItems, source),
         value: {
@@ -261,7 +298,7 @@
       };
     });
   });
-  let events = $derived(new TimelineEventIndex(timeline.items, timeline.aggregations));
+  let events = $derived(new TimelineEventIndex(timeline.items, timeline.aggregations ?? []));
   function holdsEvent({ item, group }: RowValue, eventId: string | null): boolean {
     if (eventId === null) return false;
     return (
@@ -298,7 +335,17 @@
       roomId && eventId ? (fetchedItems.get(roomId, eventId)?.per_message_profile ?? null) : null
     )
   );
-  let readersByItem = $derived(cumulativeReadBy(timeline.items));
+  // A merged timeline interleaves messages from several real rooms, and a
+  // receipt in one child room says nothing about the others, so readers are
+  // counted inside each item's own source room only. `itemRoomIds` is only
+  // ever set by a merged timeline, leaving the single-room path untouched.
+  let readersByItem = $derived(itemRoomIds ? null : cumulativeReadBy(timeline.items));
+  let childReadersByItem = $derived(
+    itemRoomIds ? childCumulativeReadBy(timeline.items, itemRoomIds) : null
+  );
+  function itemReaders(item: TimelineItemView): readonly string[] {
+    return childReadersByItem?.get(item) ?? readersByItem?.get(item.id) ?? item.read_by;
+  }
   let receiptTimestampsByItem = $derived(cumulativeReadTimestamps(timeline.items));
   let menuOpen = $state(false);
   const pagination = new TimelinePagination(
@@ -990,6 +1037,10 @@
 
 {#snippet timelineItem(item: TimelineItemView, collapsed = false, unreadCount = 0)}
   {@const edited = editEventId !== null && item.event_id === editEventId}
+  {@const effectiveRoomId = resolveItemRoomId(item)}
+  {@const sourceBadge = itemRoomIds
+    ? (sourceBadges?.get(effectiveRoomId ?? '') ?? null)
+    : null}
   <TimelineItem
     {item}
     {collapsed}
@@ -1019,8 +1070,8 @@
     {canRedactOwn}
     {canRedactOthers}
     {canPin}
-    {encrypted}
-    {members}
+    encrypted={resolveItemEncrypted(effectiveRoomId)}
+    members={resolveItemMembers(effectiveRoomId)}
     layout={preferences.layout}
     alignOwn={preferences.alignOwnMessages}
     avatarsInHeaders={preferences.avatarsInMessageHeaders}
@@ -1030,7 +1081,8 @@
     {onEndPoll}
     {events}
     onMenuOpenChange={setMenuOpen}
-    {roomId}
+    roomId={effectiveRoomId}
+    {sourceBadge}
   />
 {/snippet}
 
@@ -1051,7 +1103,7 @@
   {roomId}
   {members}
   {currentUserId}
-  readers={(item) => readersByItem.get(item.id) ?? item.read_by}
+  readers={itemReaders}
   receiptTimestamps={(item) => receiptTimestampsByItem.get(item.id) ?? item.read_timestamps}
   {canRedactOwn}
   {canRedactOthers}

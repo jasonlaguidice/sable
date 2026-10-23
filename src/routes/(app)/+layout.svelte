@@ -9,8 +9,18 @@
   import { followSettingsLink } from '#lib/features/settings/settings-navigation.js';
   import { BREAKPOINTS } from '#lib/ui/breakpoints.js';
   import { useCoreClient } from '#lib/core/context.js';
-  import { findRoomByPathId, provideRoomList, RoomList } from '#lib/rooms/room-list.svelte.js';
+  import { provideRoomList, RoomList } from '#lib/rooms/room-list.svelte.js';
+  import {
+    mergeIdForChildRoom,
+    mergedRooms,
+    type Merge,
+  } from '#lib/rooms/merged-rooms.svelte.js';
   import { roomSectionPath } from '#lib/rooms/permalink.js';
+  import {
+    conversationPath,
+    markConversationRead,
+    openConversationId,
+  } from '#lib/rooms/merge-navigation.js';
   import { rememberLastRoom } from '#lib/rooms/last-room.js';
   import { provideSpaceSidebar, SpaceSidebar } from '#lib/spaces/sidebar-layout.svelte.js';
   import { PersonaStore, providePersonaStore } from '#lib/personas/personas.svelte.js';
@@ -126,10 +136,10 @@
   import ShortcutsHelpDialog from '#lib/ui/shortcuts/ShortcutsHelpDialog.svelte';
   import { registerGlobalShortcuts } from '#lib/ui/shortcuts/global-shortcuts.js';
   import { paletteState, shortcutsHelpState } from '#lib/ui/shortcuts/palette-state.svelte.js';
-  import { unreadRoomsByPriority } from '#lib/ui/shortcuts/room-jump.js';
+  import { unreadConversationsByPriority } from '#lib/ui/shortcuts/room-jump.js';
   import { markRoomsRead } from '#lib/features/sidebar/nav-rooms.js';
   import { hasUnread } from '#lib/rooms/unread.js';
-  import { roomAtOffset } from '#lib/features/sidebar/visible-rooms.svelte.js';
+  import { visibleRoomOrder } from '#lib/features/sidebar/visible-rooms.svelte.js';
   import { playSound, type NotificationSound } from '#lib/features/notifications/sound.js';
 
   interface Props {
@@ -215,7 +225,9 @@
   };
   const shareInbox = new ShareInbox();
 
-  let openRoomId = $derived(findRoomByPathId(roomList.rooms, page.params.roomId)?.room_id ?? null);
+  let openConversation = $derived(
+    openConversationId(roomList.rooms, mergedRooms.merges, page.params.roomId)
+  );
   let incoming = $derived(incomingCalls.calls.at(0) ?? null);
   let loadingAnimal = $derived(preferences.loadingAnimal || null);
 
@@ -866,7 +878,10 @@
   $effect(() => {
     const accountId = core.session?.account_id;
     if (core.status !== 'ready' || !accountId || !roomList.settled) return;
-    const room = roomList.byId(openRoomId);
+    // A merged conversation is remembered through no id: a merge's children
+    // are opened by the merge itself, so the plain-room memory is skipped
+    // while a merge is open (see openConversationId below).
+    const room = roomList.byId(openConversation);
     if (room?.state === 'joined' && room.room_kind !== 'space' && !room.is_tombstoned) {
       rememberLastRoom(accountId, room.room_id);
     }
@@ -900,7 +915,15 @@
 
   $effect(() => {
     if (core.status !== 'ready') return;
-    notifications.readRoom(active ? openRoomId : null);
+    if (!active || openConversation === null) {
+      notifications.readRoom(null);
+      return;
+    }
+    const merge = mergedRooms.merges[openConversation] as Merge | undefined;
+    if (merge === undefined) notifications.readRoom(openConversation);
+    // Viewing a merge reads every child: each child is settled exactly as if
+    // it were the open room (see notifications.svelte.ts's readRoom).
+    else for (const child of merge.children) notifications.readRoom(child.roomId);
   });
 
   $effect(() => {
@@ -957,9 +980,36 @@
 
   let unreadCycleIndex = 0;
 
-  function jumpToRoom(roomId: string): void {
-    // eslint-disable-next-line svelte/no-navigation-without-resolve -- roomSectionPath() resolves the route itself
-    void goto(roomSectionPath(roomList.rooms, roomId));
+  function jumpTo(conversationId: string): void {
+    // eslint-disable-next-line svelte/no-navigation-without-resolve -- conversationPath() resolves the route itself
+    void goto(conversationPath(roomList.rooms, mergedRooms.merges, conversationId));
+  }
+
+  // Steps through the sidebar's jump list (visible-rooms.svelte.ts). That
+  // list is still a list of rooms, so children of a merge are folded into
+  // the merge that shows them: a merge cycles as one conversation.
+  function conversationAtOffset(conversationId: string | null, offset: number): string | null {
+    const order = [...new Set(visibleRoomOrder().map(conversationOf))];
+    if (order.length === 0) return null;
+
+    const index = conversationId === null ? -1 : order.indexOf(conversationId);
+    if (index === -1) return offset > 0 ? (order[0] ?? null) : (order.at(-1) ?? null);
+
+    return order[(index + offset + order.length) % order.length] ?? null;
+  }
+
+  function conversationOf(roomId: string): string {
+    return mergeIdForChildRoom(mergedRooms.merges, roomId) ?? roomId;
+  }
+
+  function unreadConversations(excludeId: string | null): string[] {
+    return unreadConversationsByPriority(
+      roomList.rooms,
+      excludeId,
+      roomList.unreadFor,
+      mergedRooms.list,
+      roomList.unreadForMerge
+    );
   }
 
   $effect(() => {
@@ -1015,40 +1065,44 @@
         void quitApp();
       },
       'navigation.previousRoom': () => {
-        const target = roomAtOffset(openRoomId, -1);
-        if (target) jumpToRoom(target);
+        const target = conversationAtOffset(openConversation, -1);
+        if (target) jumpTo(target);
       },
       'navigation.nextRoom': () => {
-        const target = roomAtOffset(openRoomId, 1);
-        if (target) jumpToRoom(target);
+        const target = conversationAtOffset(openConversation, 1);
+        if (target) jumpTo(target);
       },
       'room.markRead': () => {
-        const room = roomList.byId(openRoomId);
-        markRoomsRead([room], core.rpc.timeline, readReceiptIsPrivate());
+        markConversationRead(
+          openConversation,
+          roomList.rooms,
+          mergedRooms.merges,
+          core.rpc.timeline,
+          readReceiptIsPrivate()
+        );
       },
       'room.markAllRead': () => {
         markRoomsRead(roomList.rooms, core.rpc.timeline, readReceiptIsPrivate());
       },
       'navigation.nextUnread': () => {
-        const unread = unreadRoomsByPriority(roomList.rooms, openRoomId, roomList.unreadFor);
-        const target = unread[0];
+        const target = unreadConversations(openConversation)[0];
         if (!target) return;
         unreadCycleIndex = 0;
-        jumpToRoom(target.room_id);
+        jumpTo(target);
       },
       'navigation.cycleNextUnread': () => {
-        const unread = unreadRoomsByPriority(roomList.rooms, null, roomList.unreadFor);
+        const unread = unreadConversations(null);
         if (unread.length === 0) return;
         unreadCycleIndex = (unreadCycleIndex + 1) % unread.length;
         const target = unread[unreadCycleIndex];
-        if (target) jumpToRoom(target.room_id);
+        if (target) jumpTo(target);
       },
       'navigation.cyclePreviousUnread': () => {
-        const unread = unreadRoomsByPriority(roomList.rooms, null, roomList.unreadFor);
+        const unread = unreadConversations(null);
         if (unread.length === 0) return;
         unreadCycleIndex = (unreadCycleIndex - 1 + unread.length) % unread.length;
         const target = unread[unreadCycleIndex];
-        if (target) jumpToRoom(target.room_id);
+        if (target) jumpTo(target);
       },
     });
   });

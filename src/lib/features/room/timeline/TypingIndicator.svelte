@@ -3,6 +3,25 @@
     userId: string;
     name: string | null;
   }
+
+  export type Translate = (key: string, options?: Record<string, unknown>) => string;
+
+  // Names the users in `names` (one entry per typing user, null where the
+  // name is unknown), spelling out at most three of them. Every name travels
+  // as a `\0`-delimited index into `names`, so whoever renders the label back
+  // can still turn each name into that user's own profile link.
+  export function typingLabel(names: readonly (string | null)[], t: Translate): string | null {
+    if (names.length === 0) return null;
+    const shown = names.slice(0, 3);
+    if (shown.some((name) => name === null)) return t('timeline.unknownTyping');
+    const name1 = '\u00000\u0000';
+    const name2 = '\u00001\u0000';
+    const name3 = '\u00002\u0000';
+    if (shown.length === 1) return t('timeline.oneTyping', { name: name1 });
+    if (shown.length === 2) return t('timeline.twoTyping', { name1, name2 });
+    if (names.length === 3) return t('timeline.threeTyping', { name1, name2, name3 });
+    return t('timeline.manyTyping', { name1, name2, count: names.length - 2 });
+  }
 </script>
 
 <script lang="ts">
@@ -15,18 +34,7 @@
   }
 
   let { users, onProfile }: Props = $props();
-  let label = $derived.by(() => {
-    if (users.length === 0) return null;
-    if (users.slice(0, 3).some((user) => user.name === null))
-      return i18n.t('timeline.unknownTyping');
-    const name1 = '\u00000\u0000';
-    const name2 = '\u00001\u0000';
-    const name3 = '\u00002\u0000';
-    if (users.length === 1) return i18n.t('timeline.oneTyping', { name: name1 });
-    if (users.length === 2) return i18n.t('timeline.twoTyping', { name1, name2 });
-    if (users.length === 3) return i18n.t('timeline.threeTyping', { name1, name2, name3 });
-    return i18n.t('timeline.manyTyping', { name1, name2, count: users.length - 2 });
-  });
+  let label = $derived.by(() => typingLabel(users.map((user) => user.name), i18n.t));
   let parts = $derived(label?.split('\u0000') ?? []);
 </script>
 

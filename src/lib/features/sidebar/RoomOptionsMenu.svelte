@@ -1,10 +1,11 @@
 <script lang="ts">
   import { copyText } from '#lib/platform/clipboard.js';
   import { goto } from '$app/navigation';
-  import type { RoomListItemView, RoomTag } from '#src/generated/protocol';
+  import type { NotificationModeView, RoomListItemView, RoomTag } from '#src/generated/protocol';
   import ArrowLineUpIcon from 'phosphor-svelte/lib/ArrowLineUpIcon';
   import ArrowUpIcon from 'phosphor-svelte/lib/ArrowUpIcon';
   import ArrowDownIcon from 'phosphor-svelte/lib/ArrowDownIcon';
+  import BellIcon from 'phosphor-svelte/lib/BellIcon';
   import ChatCircleIcon from 'phosphor-svelte/lib/ChatCircleIcon';
   import CircleDashedIcon from 'phosphor-svelte/lib/CircleDashedIcon';
   import ChecksIcon from 'phosphor-svelte/lib/ChecksIcon';
@@ -20,25 +21,33 @@
   import SignInIcon from 'phosphor-svelte/lib/SignInIcon';
   import SignOutIcon from 'phosphor-svelte/lib/SignOutIcon';
   import StarIcon from 'phosphor-svelte/lib/StarIcon';
+  import StackIcon from 'phosphor-svelte/lib/StackIcon';
   import UserPlusIcon from 'phosphor-svelte/lib/UserPlusIcon';
   import UsersThreeIcon from 'phosphor-svelte/lib/UsersThreeIcon';
 
   import RoomInviteDialog from '#lib/features/room/RoomInviteDialog.svelte';
+  import MergeDissolveDialog from '#lib/features/room/MergeDissolveDialog.svelte';
+  import MergeInfoDialog from '#lib/features/room/MergeInfoDialog.svelte';
+  import MergeCreateDialog from './MergeCreateDialog.svelte';
   import RoomNotificationSubmenu from '#lib/features/room/RoomNotificationSubmenu.svelte';
   import { spaceTimelinePath } from '#lib/features/room/event-timeline.js';
 
   import { useCoreClient } from '#lib/core/context.js';
   import { joinRoom } from '#lib/core/api/rooms.js';
   import { i18n } from '#lib/i18n.js';
+  import { markMergeRead, markMergeUnread, mergeHasUnread } from '#lib/rooms/merge-actions.js';
+  import { mergePath } from '#lib/rooms/merge-navigation.js';
   import { copyRoomLink } from '#lib/rooms/permalink.js';
+  import { mergedRooms, type MergedRoom } from '#lib/rooms/merged-rooms.svelte.js';
   import { isQuiet, setQuiet } from '#lib/rooms/quiet-rooms.svelte.js';
-  import { useRoomList } from '#lib/rooms/room-list.svelte.js';
+  import { roomPathParamFromId, useRoomList } from '#lib/rooms/room-list.svelte.js';
   import { preferences, readReceiptIsPrivate } from '#lib/settings/preferences.svelte.js';
   import { toasts } from '#lib/ui/toasts.svelte.js';
   import type { CursorAnchor } from '#lib/ui/cursor-anchor.js';
   import ActionMenu from '#lib/ui/primitives/ActionMenu.svelte';
   import ActionMenuItem from '#lib/ui/primitives/ActionMenuItem.svelte';
   import ActionMenuSeparator from '#lib/ui/primitives/ActionMenuSeparator.svelte';
+  import ActionMenuSub from '#lib/ui/primitives/ActionMenuSub.svelte';
   import { untrack } from 'svelte';
   import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 
@@ -49,14 +58,20 @@
   import { markRoomUnread, markRoomsRead, spaceDescendantRooms } from './nav-rooms.js';
 
   interface Props {
-    room: RoomListItemView;
+    // Exactly one of room/merge is passed: a real room's row passes room,
+    // a synthetic merged-room row passes merge. Most room-only sections
+    // below check for room's presence directly.
+    room?: RoomListItemView;
+    merge?: MergedRoom;
     parentSpaceId?: string | null;
     open?: boolean;
     anchor?: HTMLElement | CursorAnchor | null;
     align?: 'start' | 'end';
     side?: 'bottom' | 'right';
-    onSettings: (room: RoomListItemView) => void;
-    onLeave: (room: RoomListItemView) => void;
+    // Room-only: a merge has no settings surface beyond "Merge Settings" and
+    // dissolves through its own control, so neither callback is needed for it.
+    onSettings?: (room: RoomListItemView) => void;
+    onLeave?: (room: RoomListItemView) => void;
     onLobby?: (room: RoomListItemView) => void;
     onMoveUp?: () => void;
     onMoveDown?: () => void;
@@ -66,6 +81,7 @@
 
   let {
     room,
+    merge,
     parentSpaceId = null,
     open = $bindable(false),
     anchor = null,
@@ -86,27 +102,57 @@
   // hold its own answer until the next enrichment.
   const pendingTags = new SvelteMap<RoomTag, boolean>();
 
-  let favourite = $derived(pendingTags.get('favourite') ?? room.tags.includes('favourite'));
+  let favourite = $derived(
+    room ? (pendingTags.get('favourite') ?? room.tags.includes('favourite')) : false
+  );
   let parentSpace = $derived(roomList.byId(parentSpaceId) ?? null);
-  let addableSpaces = $derived(
-    roomList.rooms.filter(
+  let addableSpaces = $derived.by(() => {
+    if (!room) return [];
+    const currentRoomId = room.room_id;
+    return roomList.rooms.filter(
       (candidate) =>
         candidate.room_kind === 'space' &&
         candidate.state === 'joined' &&
-        candidate.room_id !== room.room_id &&
-        !candidate.space_children.some((child) => child.room_id === room.room_id) &&
-        !wouldCreateCycle(roomList.rooms, candidate.room_id, room.room_id)
-    )
+        candidate.room_id !== currentRoomId &&
+        !candidate.space_children.some((child) => child.room_id === currentRoomId) &&
+        !wouldCreateCycle(roomList.rooms, candidate.room_id, currentRoomId)
+    );
+  });
+
+  // The rooms a room's "mark as read" affects: a space's whole descendant
+  // tree, or just itself.
+  let readable = $derived.by((): RoomListItemView[] => {
+    if (!room) return [];
+    return room.room_kind === 'space'
+      ? spaceDescendantRooms(roomList.rooms, room.room_id)
+      : [room];
+  });
+  let unread = $derived(
+    merge
+      ? mergeHasUnread(merge, roomList.unreadForMerge)
+      : readable.some((entry) => entry.unread > 0 || entry.highlight > 0 || entry.marked_unread)
+  );
+  let quiet = $derived(room ? isQuiet(room.room_id) : false);
+  let quietBySpace = $derived(
+    room !== undefined && !quiet && roomList.quietRoomIds.has(room.room_id)
   );
 
-  let readable = $derived(
-    room.room_kind === 'space' ? spaceDescendantRooms(roomList.rooms, room.room_id) : [room]
-  );
-  let unread = $derived(
-    readable.some((entry) => entry.unread > 0 || entry.highlight > 0 || entry.marked_unread)
-  );
-  let quiet = $derived(isQuiet(room.room_id));
-  let quietBySpace = $derived(!quiet && roomList.quietRoomIds.has(room.room_id));
+  // "Merge with…" only makes sense on a DM row, and only once there's at
+  // least one other joined DM to offer it with.
+  let mergeCandidatesAvailable = $derived.by(() => {
+    if (!room) return false;
+    const currentRoomId = room.room_id;
+    return roomList.rooms.some(
+      (candidate) =>
+        candidate.state === 'joined' && candidate.is_direct && candidate.room_id !== currentRoomId
+    );
+  });
+
+  const mergeNotificationModes: readonly { mode: NotificationModeView; label: string }[] = [
+    { mode: 'all', label: 'room.notifyAll' },
+    { mode: 'mentions', label: 'room.notifyMentions' },
+    { mode: 'mute', label: 'room.notifyMute' },
+  ];
 
   const manageable = new SvelteSet<string>();
   let manageableRun = 0;
@@ -132,6 +178,8 @@
   }
 
   function readInvitePermission(): void {
+    if (!room) return;
+
     const run = ++inviteRun;
     canInvite = false;
     void core.rpc.members
@@ -154,6 +202,8 @@
   let parentsRun = 0;
 
   function readParents(): void {
+    if (!room) return;
+
     const run = ++parentsRun;
     joinableParents = [];
     void core.rpc.spaces
@@ -186,6 +236,9 @@
 
   let opened = $state(false);
   let addToSpaceOpen = $state(false);
+  let mergeCreateOpen = $state(false);
+  let mergeSettingsOpen = $state(false);
+  let mergeDissolveOpen = $state(false);
   let inviteOpen = $state(false);
   let canInvite = $state(false);
   let inviteRun = 0;
@@ -204,6 +257,8 @@
   }
 
   function toggleTag(tag: RoomTag, current: boolean): void {
+    if (!room) return;
+
     const next = !current;
     pendingTags.set(tag, next);
     void core.rpc.rooms
@@ -216,12 +271,14 @@
 
   /** One-directional, like v1: a DM becomes a group. */
   function convertToGroup(): void {
+    if (!room) return;
     void core.rpc.account
       .setDirect({ room_id: room.room_id, direct: false, user_id: null })
       .catch(report);
   }
 
   function addToSpaces(spaceIds: string[]): void {
+    if (!room) return;
     for (const spaceId of spaceIds) {
       void core.rpc.spaces
         .add({ space_id: spaceId, room_id: room.room_id, suggested: null })
@@ -230,22 +287,53 @@
   }
 
   function removeFromSpace(spaceId: string): void {
+    if (!room) return;
     void core.rpc.spaces.remove({ space_id: spaceId, room_id: room.room_id }).catch(report);
   }
 
+  // name and primary default silently to this room, editable later via
+  // the room-info panel. Navigates to the new merge to keep the user's
+  // view valid once the source room's own row disappears. async so
+  // MergeCreateDialog's apply() can await it before closing.
+  async function createMerge(childRoomIds: string[]): Promise<void> {
+    if (!room) return;
+    try {
+      const mergeId = mergedRooms.createMerge(
+        room.name ?? room.room_id,
+        [room.room_id, ...childRoomIds],
+        room.room_id
+      );
+      await goto(mergePath(mergeId));
+    } catch (error) {
+      report(error);
+    }
+  }
+
   function markRead(): void {
+    if (merge) {
+      markMergeRead(merge, roomList.rooms, core.rpc.timeline, readReceiptIsPrivate());
+      return;
+    }
+    if (!room) return;
     markRoomsRead(readable, core.rpc.timeline, readReceiptIsPrivate());
   }
 
   function markUnread(): void {
+    if (merge) {
+      markMergeUnread(merge, roomList.rooms, core.rpc.timeline);
+      return;
+    }
+    if (!room) return;
     markRoomUnread(room.room_id, core.rpc.timeline);
   }
 
   async function copyLink(): Promise<void> {
+    if (!room) return;
     if (!(await copyRoomLink(core, room))) toasts.error(i18n.t('errors.copyFailed'));
   }
 
   async function copyId(): Promise<void> {
+    if (!room) return;
     try {
       await copyText(room.room_id);
     } catch (error) {
@@ -277,7 +365,7 @@
   trigger={anchor ? undefined : optionsTrigger}
 >
   <IconContext values={{ 'aria-hidden': 'true' }}>
-    {#if room.room_kind === 'space' || unread}
+    {#if room?.room_kind === 'space' || unread}
       <ActionMenuItem disabled={!unread} onSelect={markRead}>
         <ChecksIcon />
         {i18n.t('common.markAsRead')}
@@ -289,181 +377,258 @@
       </ActionMenuItem>
     {/if}
     <ActionMenuSeparator />
-    <ActionMenuItem
-      onSelect={() => {
-        toggleTag('favourite', favourite);
-      }}
-    >
-      <StarIcon weight={favourite ? 'fill' : 'regular'} />
-      {i18n.t('room.menuFavourite')}
-    </ActionMenuItem>
-    <ActionMenuItem
-      disabled={quietBySpace}
-      onSelect={() => {
-        setQuiet(room.room_id, !quiet);
-      }}
-    >
-      {#if quiet || quietBySpace}
-        <EyeIcon />
-      {:else}
-        <EyeSlashIcon />
-      {/if}
-      {quietBySpace
-        ? i18n.t('room.menuUnreadHiddenBySpace')
-        : quiet
-          ? i18n.t('room.menuShowUnread')
-          : i18n.t('room.menuHideUnread')}
-    </ActionMenuItem>
+    {#if room}
+      <ActionMenuItem
+        onSelect={() => {
+          toggleTag('favourite', favourite);
+        }}
+      >
+        <StarIcon weight={favourite ? 'fill' : 'regular'} />
+        {i18n.t('room.menuFavourite')}
+      </ActionMenuItem>
+      <ActionMenuItem
+        disabled={quietBySpace}
+        onSelect={() => {
+          setQuiet(room.room_id, !quiet);
+        }}
+      >
+        {#if quiet || quietBySpace}
+          <EyeIcon />
+        {:else}
+          <EyeSlashIcon />
+        {/if}
+        {quietBySpace
+          ? i18n.t('room.menuUnreadHiddenBySpace')
+          : quiet
+            ? i18n.t('room.menuShowUnread')
+            : i18n.t('room.menuHideUnread')}
+      </ActionMenuItem>
 
-    {#if room.is_direct}
-      <ActionMenuItem onSelect={convertToGroup}>
-        <ChatCircleIcon />
-        {i18n.t('room.menuConvertToGroup')}
+      {#if room.is_direct}
+        <ActionMenuItem onSelect={convertToGroup}>
+          <ChatCircleIcon />
+          {i18n.t('room.menuConvertToGroup')}
+        </ActionMenuItem>
+        {#if mergeCandidatesAvailable}
+          <ActionMenuItem
+            onSelect={() => {
+              mergeCreateOpen = true;
+            }}
+          >
+            <StackIcon />
+            {i18n.t('room.menuMergeWith')}
+          </ActionMenuItem>
+        {/if}
+      {/if}
+    {:else if merge}
+      <ActionMenuItem
+        onSelect={() => {
+          mergeSettingsOpen = true;
+        }}
+      >
+        <StackIcon />
+        {i18n.t('room.menuMergeSettings')}
       </ActionMenuItem>
     {/if}
 
     <ActionMenuSeparator />
 
-    <ActionMenuItem
-      disabled={!canInvite}
-      onSelect={() => {
-        inviteOpen = true;
-      }}
-    >
-      <UserPlusIcon />
-      {i18n.t('room.menuInvite')}
-    </ActionMenuItem>
-    {#if room.room_kind === 'space' && onLobby}
+    {#if room}
       <ActionMenuItem
+        disabled={!canInvite}
         onSelect={() => {
-          onLobby(room);
+          inviteOpen = true;
         }}
       >
-        <FlagIcon />
-        {i18n.t('nav.lobby')}
+        <UserPlusIcon />
+        {i18n.t('room.menuInvite')}
       </ActionMenuItem>
-    {/if}
-    {#if room.room_kind === 'space'}
+      {#if room.room_kind === 'space' && onLobby}
+        <ActionMenuItem
+          onSelect={() => {
+            onLobby(room);
+          }}
+        >
+          <FlagIcon />
+          {i18n.t('nav.lobby')}
+        </ActionMenuItem>
+      {/if}
+      {#if room.room_kind === 'space'}
+        <ActionMenuItem
+          onSelect={() => {
+            // eslint-disable-next-line svelte/no-navigation-without-resolve -- spaceTimelinePath() resolves the route itself
+            void goto(spaceTimelinePath(room, roomList.rooms));
+          }}
+        >
+          <ListBulletsIcon />
+          {i18n.t('room.menuShowSpaceTimeline')}
+        </ActionMenuItem>
+      {/if}
+      <ActionMenuItem onSelect={copyLink}>
+        <LinkIcon />
+        {i18n.t('room.menuCopyLink')}
+      </ActionMenuItem>
+      {#if preferences.developerTools}
+        <ActionMenuItem onSelect={copyId}>
+          <FingerprintIcon />
+          {i18n.t('room.menuCopyId')}
+        </ActionMenuItem>
+      {/if}
       <ActionMenuItem
         onSelect={() => {
-          // eslint-disable-next-line svelte/no-navigation-without-resolve -- spaceTimelinePath() resolves the route itself
-          void goto(spaceTimelinePath(room, roomList.rooms));
+          onSettings?.(room);
         }}
       >
-        <ListBulletsIcon />
-        {i18n.t('room.menuShowSpaceTimeline')}
+        <GearIcon />
+        {i18n.t('room.menuSettings')}
       </ActionMenuItem>
-    {/if}
-    <ActionMenuItem onSelect={copyLink}>
-      <LinkIcon />
-      {i18n.t('room.menuCopyLink')}
-    </ActionMenuItem>
-    {#if preferences.developerTools}
-      <ActionMenuItem onSelect={copyId}>
-        <FingerprintIcon />
-        {i18n.t('room.menuCopyId')}
-      </ActionMenuItem>
-    {/if}
-    <ActionMenuItem
-      onSelect={() => {
-        onSettings(room);
-      }}
-    >
-      <GearIcon />
-      {i18n.t('room.menuSettings')}
-    </ActionMenuItem>
 
-    {#if onMoveUp}
-      <ActionMenuItem onSelect={onMoveUp}>
-        <ArrowUpIcon />
-        {i18n.t('room.menuMoveUp')}
-      </ActionMenuItem>
-    {/if}
-    {#if onMoveDown}
-      <ActionMenuItem onSelect={onMoveDown}>
-        <ArrowDownIcon />
-        {i18n.t('room.menuMoveDown')}
-      </ActionMenuItem>
-    {/if}
-    {#if onUnpin}
-      <ActionMenuItem onSelect={onUnpin}>
-        <PushPinSlashIcon />
-        {i18n.t('nav.unpinFromSidebar')}
-      </ActionMenuItem>
-    {/if}
-    {#if onRemoveFromFolder}
-      <ActionMenuItem onSelect={onRemoveFromFolder}>
-        <ArrowLineUpIcon />
-        {i18n.t('nav.folderRemoveSpace')}
-      </ActionMenuItem>
-    {/if}
+      {#if onMoveUp}
+        <ActionMenuItem onSelect={onMoveUp}>
+          <ArrowUpIcon />
+          {i18n.t('room.menuMoveUp')}
+        </ActionMenuItem>
+      {/if}
+      {#if onMoveDown}
+        <ActionMenuItem onSelect={onMoveDown}>
+          <ArrowDownIcon />
+          {i18n.t('room.menuMoveDown')}
+        </ActionMenuItem>
+        {/if}
+      {#if onUnpin}
+        <ActionMenuItem onSelect={onUnpin}>
+          <PushPinSlashIcon />
+          {i18n.t('nav.unpinFromSidebar')}
+        </ActionMenuItem>
+      {/if}
+      {#if onRemoveFromFolder}
+        <ActionMenuItem onSelect={onRemoveFromFolder}>
+          <ArrowLineUpIcon />
+          {i18n.t('nav.folderRemoveSpace')}
+        </ActionMenuItem>
+      {/if}
 
-    <RoomNotificationSubmenu roomId={room.room_id} active={opened} />
+      <RoomNotificationSubmenu roomId={room.room_id} active={opened} />
 
-    {#if offeredSpaces.length > 0}
+      {#if offeredSpaces.length > 0}
+        <ActionMenuItem
+          onSelect={() => {
+            addToSpaceOpen = true;
+          }}
+        >
+          <UsersThreeIcon />
+          {i18n.t('room.createParentLabel')}
+        </ActionMenuItem>
+      {/if}
+
+      {#each joinableParents as parent (parent.room_id)}
+        <ActionMenuItem
+          onSelect={() => {
+            joinParent(parent);
+          }}
+        >
+          <SignInIcon />
+          {i18n.t('room.menuJoinParentSpace', { space: parent.name ?? parent.room_id })}
+        </ActionMenuItem>
+      {/each}
+
+      {#if room.room_kind !== 'space' && removableParent}
+        <ActionMenuItem
+          onSelect={() => {
+            removeFromSpace(removableParent.room_id);
+          }}
+        >
+          <UsersThreeIcon />
+          {i18n.t('room.menuRemoveFromSpace', {
+            space: removableParent.name ?? removableParent.room_id,
+          })}
+        </ActionMenuItem>
+      {/if}
+
       <ActionMenuItem
+        destructive
         onSelect={() => {
-          addToSpaceOpen = true;
+          onLeave?.(room);
         }}
       >
-        <UsersThreeIcon />
-        {i18n.t('room.createParentLabel')}
+        <SignOutIcon />
+        {room.room_kind === 'space' ? i18n.t('room.menuLeaveSpace') : i18n.t('room.menuLeave')}
+      </ActionMenuItem>
+    {:else if merge}
+      <ActionMenuSub label={i18n.t('room.menuNotifications')} class="room-options-menu">
+        {#snippet trigger()}
+          <BellIcon />
+          {i18n.t('room.menuNotifications')}
+        {/snippet}
+        <IconContext values={{ 'aria-hidden': 'true' }}>
+          {#each mergeNotificationModes as option (option.mode)}
+            {@const selected = merge.notifications === option.mode}
+            <ActionMenuItem
+              checked={selected}
+              onSelect={() => {
+                mergedRooms.setNotifications(merge.id, option.mode);
+              }}
+            >
+              <span class="menu-check" aria-hidden="true">{selected ? '✓' : ''}</span>
+              {i18n.t(option.label)}
+            </ActionMenuItem>
+          {/each}
+        </IconContext>
+      </ActionMenuSub>
+
+      <ActionMenuItem
+        destructive
+        onSelect={() => {
+          mergeDissolveOpen = true;
+        }}
+      >
+        <SignOutIcon />
+        {i18n.t('mergeInfo.dissolve')}
       </ActionMenuItem>
     {/if}
-
-    {#each joinableParents as parent (parent.room_id)}
-      <ActionMenuItem
-        onSelect={() => {
-          joinParent(parent);
-        }}
-      >
-        <SignInIcon />
-        {i18n.t('room.menuJoinParentSpace', { space: parent.name ?? parent.room_id })}
-      </ActionMenuItem>
-    {/each}
-
-    {#if room.room_kind !== 'space' && removableParent}
-      <ActionMenuItem
-        onSelect={() => {
-          removeFromSpace(removableParent.room_id);
-        }}
-      >
-        <UsersThreeIcon />
-        {i18n.t('room.menuRemoveFromSpace', {
-          space: removableParent.name ?? removableParent.room_id,
-        })}
-      </ActionMenuItem>
-    {/if}
-
-    <ActionMenuItem
-      destructive
-      onSelect={() => {
-        onLeave(room);
-      }}
-    >
-      <SignOutIcon />
-      {room.room_kind === 'space' ? i18n.t('room.menuLeaveSpace') : i18n.t('room.menuLeave')}
-    </ActionMenuItem>
   </IconContext>
 </ActionMenu>
 
-<AddToSpaceDialog
-  open={addToSpaceOpen}
-  {room}
-  spaces={offeredSpaces}
-  onOpenChange={(next) => {
-    addToSpaceOpen = next;
-  }}
-  onApply={addToSpaces}
-/>
+{#if room}
+  <AddToSpaceDialog
+    open={addToSpaceOpen}
+    {room}
+    spaces={offeredSpaces}
+    onOpenChange={(next) => {
+      addToSpaceOpen = next;
+    }}
+    onApply={addToSpaces}
+  />
 
-<RoomInviteDialog
-  open={inviteOpen}
-  {room}
-  onOpenChange={(next) => {
-    inviteOpen = next;
-  }}
-/>
+  <MergeCreateDialog bind:open={mergeCreateOpen} fromRoom={room} onCreate={createMerge} />
+
+  <RoomInviteDialog
+    open={inviteOpen}
+    {room}
+    onOpenChange={(next) => {
+      inviteOpen = next;
+    }}
+  />
+{:else if merge}
+  <MergeInfoDialog
+    open={mergeSettingsOpen}
+    mergeId={merge.id}
+    onOpenChange={(next) => {
+      mergeSettingsOpen = next;
+    }}
+    onDissolved={() => {
+      mergeSettingsOpen = false;
+    }}
+  />
+
+  <MergeDissolveDialog
+    open={mergeDissolveOpen}
+    mergeId={merge.id}
+    onOpenChange={(next) => {
+      mergeDissolveOpen = next;
+    }}
+  />
+{/if}
 
 <style>
   :global(.room-options-menu) {

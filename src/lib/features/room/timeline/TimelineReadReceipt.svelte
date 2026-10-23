@@ -2,7 +2,7 @@
   import { onDestroy } from 'svelte';
 
   import { windowActivity } from '#lib/platform/window-activity.js';
-  import type { RoomTimeline } from '#lib/rooms/timeline.svelte.js';
+  import type { TimelineSnapshot } from '#lib/rooms/timeline.svelte.js';
 
   import { readReceiptEventId } from './timeline-format';
 
@@ -10,7 +10,9 @@
   const RETRY_MS = [1_000, 5_000, 30_000];
 
   interface Props {
-    timeline: RoomTimeline;
+    // Only .items and .mode are read, so a merged conversation can hand in
+    // its own timeline-shaped view of every child room at once.
+    timeline: Pick<TimelineSnapshot, 'items' | 'mode'>;
     /** The newest event whose row is fully scrolled past. */
     visibleEventId: string | null;
     atLatest?: boolean;

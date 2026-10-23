@@ -20,6 +20,8 @@
   import { notifiedRelation } from './messages/notified-relation.js';
   import { PinnedEvents, providePinnedEvents } from './timeline/pinned-events.svelte.js';
   import { useBookmarks } from '#lib/rooms/bookmarks.svelte.js';
+  import { mentionCount as accountMentionCount } from '#lib/rooms/merge-mention-count.js';
+  import { mergedRooms } from '#lib/rooms/merged-rooms.svelte.js';
   import ConversationComposer from './conversation/ConversationComposer.svelte';
   import InlineEdit from './conversation/InlineEdit.svelte';
   import { Conversation } from './conversation/conversation.svelte.js';
@@ -375,9 +377,7 @@
     void abbreviations.load(resolvedRoomId, key === '' ? [] : key.split(','));
   });
   let mentionCount = $derived(
-    roomList.rooms
-      .filter((room) => room.state === 'joined' && room.room_kind !== 'space')
-      .reduce((total, room) => total + roomList.notificationsFor(room).highlight, 0)
+    accountMentionCount(roomList.rooms, roomList.notificationsFor, mergedRooms.merges)
   );
   let pageTitle = $derived(
     mentionCount > 0 ? `(${mentionCount}) ${roomName} - Sable` : `${roomName} - Sable`

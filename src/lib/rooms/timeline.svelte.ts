@@ -28,6 +28,10 @@ export interface TimelineSnapshot {
   readonly error: string | null;
   readonly mode: TimelineMode;
   readonly aggregations?: readonly TimelineItemView[];
+  readonly resumingLive: boolean;
+  readonly readMarkerEventId: string | null;
+  readonly canResumeLive: boolean;
+  readonly reachesLatest: boolean;
 }
 
 type SubscriptionState = 'pending' | 'active' | 'stopped';
