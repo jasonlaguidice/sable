@@ -3,6 +3,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+import userEvent from '@testing-library/user-event';
 import { mount, tick, unmount } from 'svelte';
 import { afterEach, beforeEach, expect, test, vi, type Mock } from 'vitest';
 
@@ -79,18 +80,18 @@ const coreStub = (() => {
   const legacy = {
     // Resolves so the coalesced `onRead` call in the fan-out tests below
     // doesn't hang.
-    markRead: vi.fn(() => Promise.resolve()),
+    markRead: vi.fn((..._args: unknown[]) => Promise.resolve()),
     fetchMedia: vi.fn((): Promise<Uint8Array> => new Promise(() => {})),
     userProfile: vi.fn(() => Promise.reject(new Error('no profile'))),
     userRelations: vi.fn(() => Promise.resolve({ mutualRooms: [], ignored: false })),
     // MergedRoomPage calls pinnedEvents.loadMany on mount, needed so a
     // real PinnedEvents(core.commands) doesn't throw.
-    pinnedEvents: vi.fn(() => Promise.resolve<string[]>([])),
+    pinnedEvents: vi.fn((..._args: unknown[]) => Promise.resolve<string[]>([])),
     setPinned: vi.fn(() => Promise.resolve<string[]>([])),
     // RoomComposer + Conversation's command surface, present so mounting
     // a real composer doesn't throw on its own mount-time effects (member
     // loading, permissions).
-    roomPermissions: vi.fn(() =>
+    roomPermissions: vi.fn((..._args: unknown[]) =>
       Promise.resolve({
         can_post: true,
         can_invite: true,
@@ -99,10 +100,12 @@ const coreStub = (() => {
         can_change_settings: false,
       })
     ),
-    roomMembers: vi.fn((_roomId: string): Promise<MemberView[]> => Promise.resolve([])),
+    roomMembers: vi.fn(
+      (_roomId: string, ..._rest: unknown[]): Promise<MemberView[]> => Promise.resolve([])
+    ),
     urlPreview: vi.fn((_url: string): Promise<UrlPreviewView | null> => Promise.resolve(null)),
     sendMessage: vi.fn(() => Promise.resolve()),
-    editMessage: vi.fn(() => Promise.resolve()),
+    editMessage: vi.fn((..._args: unknown[]) => Promise.resolve()),
     sendAttachment: vi.fn(() => Promise.resolve()),
     sendGallery: vi.fn(() => Promise.resolve()),
     sendSticker: vi.fn(() => Promise.resolve()),
@@ -115,15 +118,15 @@ const coreStub = (() => {
     // aggregation is covered by ScheduledMessages.svelte.test.ts directly.
     scheduledMessages: vi.fn(() => Promise.resolve([])),
     setTyping: vi.fn(() => Promise.resolve()),
-    retrySend: vi.fn(),
-    cancelSend: vi.fn(),
-    toggleReaction: vi.fn(),
-    votePoll: vi.fn(),
-    endPoll: vi.fn(),
-    redact: vi.fn(),
-    roomViaServers: vi.fn(() => Promise.resolve<string[]>([])),
-    markUnread: vi.fn(() => Promise.resolve()),
-    fetchEventDetails: vi.fn(() => Promise.resolve()),
+    retrySend: vi.fn((..._args: unknown[]) => Promise.resolve(null)),
+    cancelSend: vi.fn((..._args: unknown[]) => Promise.resolve(null)),
+    toggleReaction: vi.fn((..._args: unknown[]) => Promise.resolve(null)),
+    votePoll: vi.fn((..._args: unknown[]) => Promise.resolve(null)),
+    endPoll: vi.fn((..._args: unknown[]) => Promise.resolve(null)),
+    redact: vi.fn((..._args: unknown[]) => Promise.resolve(null)),
+    roomViaServers: vi.fn((..._args: unknown[]) => Promise.resolve<string[]>([])),
+    markUnread: vi.fn((..._args: unknown[]) => Promise.resolve()),
+    fetchEventDetails: vi.fn((..._args: unknown[]) => Promise.resolve()),
     // MediaImage's media-progress effect subscribes to core events.
     subscribeEvents: () => () => {},
     session: null,
@@ -162,6 +165,8 @@ const coreStub = (() => {
       coreStub.editMessage(text(p.room_id), text(p.event_id), text(p.body), p)
     ),
     urlPreview: vi.fn((p: Params) => coreStub.urlPreview(text(p.url))),
+    // Staging an attachment first asks for the homeserver's upload limit.
+    mediaConfig: vi.fn(() => Promise.resolve({ upload_size: 100_000_000 })),
   });
   Object.assign(rpc.timeline, {
     markRead: vi.fn((p: Params) =>
@@ -189,6 +194,12 @@ const gotoSpy = vi.hoisted(() => vi.fn(() => Promise.resolve()));
 
 vi.mock('$app/state', () => ({ page: pageState }));
 vi.mock('$app/navigation', () => ({ goto: gotoSpy }));
+// The viewer's back-button guard pushes history entries and closes on the
+// resulting pops, which jsdom never settles; it is covered by its own tests.
+vi.mock('#lib/platform/overlay-back.svelte.js', () => ({
+  holdOverlayBack: () => {},
+  afterOverlayPops: () => Promise.resolve(),
+}));
 vi.mock('$app/paths', () => ({
   resolve: (path: string, params?: Record<string, string>) => {
     const stripped = path.startsWith('/(app)') ? path.slice('/(app)'.length) : path;
@@ -279,7 +290,6 @@ function room(overrides: Partial<RoomListItemView>): RoomListItemView {
     supports_knock_restricted: true,
     space_children: [],
     unread: 0,
-    notifying: 0,
     highlight: 0,
     marked_unread: false,
     latest_event: null,
@@ -319,6 +329,7 @@ function messageItem(id: string): TimelineItemView {
     mention: 'none',
     forwarded: null,
     forum_title: null,
+    link_previews_removed: null,
   });
 }
 
@@ -431,7 +442,10 @@ async function runAnimationFrames(): Promise<void> {
   for (let index = 0; index < 10; index += 1) {
     await Promise.resolve();
     for (const callback of animationFrames.splice(0)) callback(0);
-    await tick();
+    // Svelte's async-mode `tick` races a (faked) setTimeout, so under fake
+    // timers it has to be driven by the clock instead.
+    if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(0);
+    else await tick();
   }
 }
 
@@ -621,7 +635,7 @@ test('reading the merged view fans a read receipt out per child room', async () 
 
   const instance = mount(MergedRoomPageHarness, { target: document.body, props: { mergeId } });
   viewport();
-  await tick();
+  await vi.advanceTimersByTimeAsync(0);
   await runAnimationFrames();
   await vi.advanceTimersByTimeAsync(1_000);
 
@@ -892,7 +906,7 @@ test('retrying a failed send routes to its own room, not the picker target', asy
     ...messageItem('m1'),
     event_id: null,
     transaction_id: 'tx-1',
-    send_state: { status: 'failed', recoverable: false, error: 'offline' },
+    send_state: { status: 'failed', recoverable: false, error: 'offline', blocked: null },
   };
   const itemRoomIds = new WeakMap<TimelineItemView, string>([[pending, '!b:example.org']]);
   const timeline = fakeTimeline({ items: [pending], itemRoomIds, backwardPagination: 'end' });
@@ -933,6 +947,8 @@ function imageItem(id: string): TimelineItemView {
       size: null,
       blurhash: null,
       spoiler: null,
+      thumbnail: null,
+      animated: null,
     },
   };
 }
@@ -959,8 +975,9 @@ test('clicking an image opens the media viewer, the reported bug this file exist
 
   expect(document.querySelector('.viewer')).toBeNull();
 
-  document.querySelector<HTMLButtonElement>('button.image')?.click();
+  document.querySelector<HTMLButtonElement>('button.media-image-activation')?.click();
   await tick();
+  await runAnimationFrames();
 
   expect(document.querySelector('.viewer')).not.toBeNull();
   expect(document.querySelector('.viewer strong')?.textContent).toBe('Bob');
@@ -1096,6 +1113,7 @@ test('a matrix.to room link navigates in-app instead of the browser default', as
       emote: false,
       notice: false,
       edited: false,
+      jumbo: null,
     },
   };
   const itemRoomIds = new WeakMap<TimelineItemView, string>([[message, '!b:example.org']]);
@@ -1300,6 +1318,8 @@ test('attaching several images sends them to the active target as one gallery', 
     room({ room_id: '!b:example.org', name: 'Discord' }),
   ];
   activeMergedTimelineMock.mockReturnValue(fakeActive(fakeTimeline()));
+  const asGallery = preferences.sendAttachmentsAsGallery;
+  preferences.sendAttachmentsAsGallery = true;
 
   const instance = mount(MergedRoomPageHarness, { target: document.body, props: { mergeId } });
   await tick();
@@ -1326,6 +1346,7 @@ test('attaching several images sends them to the active target as one gallery', 
   );
   expect(coreStub.sendAttachment).not.toHaveBeenCalled();
 
+  preferences.sendAttachmentsAsGallery = asGallery;
   await unmount(instance);
 });
 
@@ -1379,7 +1400,6 @@ test.skip("the composer's encryption follows the active target room", async () =
   expect(document.body.textContent).toContain(encryptedNote);
 
   await unmount(instance);
-  clearDrafts();
 });
 
 test('the edit-last shortcut edits your latest message in its own room', async () => {
@@ -1423,6 +1443,11 @@ test('the edit-last shortcut edits your latest message in its own room', async (
     );
     expect(editor.textContent).toBe('latest');
 
+    // An edit that changes nothing is dropped, so change the text first.
+    editor.focus();
+    await userEvent.setup().paste(' edited');
+    expect(editor.textContent).toContain('edited');
+
     document
       .querySelector('.composer-dock form')
       ?.dispatchEvent(new Event('submit', { bubbles: true }));
@@ -1432,7 +1457,7 @@ test('the edit-last shortcut edits your latest message in its own room', async (
     expect(coreStub.editMessage).toHaveBeenCalledWith(
       '!b:example.org',
       '$latest',
-      'latest',
+      expect.stringContaining('edited'),
       expect.anything()
     );
 
@@ -1497,21 +1522,13 @@ test('focusing the composer near latest follows the latest message', async () =>
 });
 
 function galleryItem(id: string): TimelineItemView {
-  const tile = (name: string) => ({
-    kind: 'image' as const,
-    body: name,
-    source: `https://example.org/${name}`,
-    mime: 'image/png',
-    width: 800,
-    height: 600,
-  });
   return {
     ...messageItem(id),
     content: {
       kind: 'gallery',
       body: '',
       html: '',
-      items: [tile('first.png'), tile('second.png')],
+      items: [galleryTile('first'), galleryTile('second')],
     },
   };
 }
@@ -1532,7 +1549,7 @@ test('clicking the second image of a gallery opens the viewer on that image', as
   await tick();
   await runAnimationFrames();
 
-  const tiles = document.querySelectorAll<HTMLButtonElement>('.gallery button');
+  const tiles = document.querySelectorAll<HTMLButtonElement>('.gallery button.media-image-activation');
   expect(tiles).toHaveLength(2);
   tiles[1].click();
   await tick();
@@ -1632,6 +1649,7 @@ test("names mentions and senders from every child room's members", async () => {
       emote: false,
       notice: false,
       edited: false,
+      jumbo: null,
     },
   };
   const itemRoomIds = new WeakMap<TimelineItemView, string>([
@@ -1646,7 +1664,8 @@ test("names mentions and senders from every child room's members", async () => {
   await tick();
   await runAnimationFrames();
 
-  expect(coreStub.roomMembers.mock.calls.map(([roomId]) => roomId).toSorted()).toEqual([
+  // The composer and the page may each load a room's members, so compare the set.
+  expect([...new Set(coreStub.roomMembers.mock.calls.map(([roomId]) => roomId))].toSorted()).toEqual([
     '!a:example.org',
     '!b:example.org',
   ]);
@@ -1882,6 +1901,7 @@ test('fetches a missing reply preview in the child room of the replying message'
       sender_mentioned: false,
       sender_name: null,
       body: null,
+      fallback: null,
     },
   };
   const timeline = fakeTimeline({
@@ -1893,7 +1913,9 @@ test('fetches a missing reply preview in the child room of the replying message'
   const instance = mount(MergedRoomPageHarness, { target: document.body, props: { mergeId } });
   await tick();
 
-  expect(coreStub.fetchEventDetails).toHaveBeenCalledWith('!b:example.org', '$reply', null);
+  await vi.waitFor(() => {
+    expect(coreStub.fetchEventDetails).toHaveBeenCalledWith('!b:example.org', '$reply', null);
+  });
   await unmount(instance);
 });
 
@@ -2008,9 +2030,11 @@ test("the room-level receipt footer shows who read the latest message in that me
     await runAnimationFrames();
 
     await vi.waitFor(() => {
-      expect(
-        document.querySelector('.room-read-receipts .read-receipt-stack')?.getAttribute('title')
-      ).toBe('Jane (Discord)');
+      const faces = Array.from(
+        document.querySelectorAll('.room-read-receipts .read-receipt-stack button')
+      ).map((face) => face.getAttribute('aria-label') ?? '');
+      expect(faces).toHaveLength(1);
+      expect(faces[0]).toContain('Jane (Discord)');
     });
 
     preferences.hideReadReceipts = true;

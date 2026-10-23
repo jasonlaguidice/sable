@@ -40,7 +40,7 @@
     {#if unread}
       <ActionMenuItem onSelect={onMarkRead}>
         <ChecksIcon />
-        {i18n.t('room.menuMarkRead')}
+        {i18n.t('common.markAsRead')}
       </ActionMenuItem>
     {:else}
       <ActionMenuItem onSelect={onMarkUnread}>
