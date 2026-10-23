@@ -582,10 +582,12 @@
 
   let infoOpen = $state(false);
 
-  // Mirrors RoomView.svelte's openSearch()... a merge: chip scoped to this
-  // merge's own id, which never needs quoting (a plain UUID, no spaces).
+  // Searches every child room of this merge at once: one `in:` token per
+  // child (the existing room filter unions them). Room ids resolve exactly,
+  // so two children that share a display name cannot be confused.
   function openSearch(): void {
-    const target = `${resolve('/(app)/search')}?q=${encodeURIComponent(`merge:${mergeId} `)}`;
+    const query = childRoomIds.map((roomId) => `in:${roomId}`).join(' ');
+    const target = `${resolve('/(app)/search')}?q=${encodeURIComponent(`${query} `)}`;
     goto(target).catch(() => {
       window.location.assign(target);
     });

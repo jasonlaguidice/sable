@@ -15,6 +15,7 @@ import { parsePushPayload, webPushValidation } from '#lib/notifications/push-pay
 import { enabled, line, tag, title } from './present';
 import { retireReadAlerts, retireRoomAlerts } from './retire';
 import { playNotificationSound } from './sound';
+import { roomTag } from './tag';
 
 export const settingsChanges = $state({ version: 0 });
 
@@ -32,6 +33,7 @@ export class NotificationCenter {
   private client: CoreClient | null = null;
   private open: OpenRoom | null = null;
   private reading: string | null = null;
+  private readingRooms: readonly string[] = [];
   private retirePosted: ReturnType<typeof setTimeout> | undefined;
   private readRooms: readonly string[] = [];
   private rooms: readonly RoomListItemView[] = [];
@@ -90,6 +92,7 @@ export class NotificationCenter {
     this.client = null;
     this.open = null;
     this.reading = null;
+    this.readingRooms = [];
     this.unread.clear();
     this.retired.clear();
     this.invites.clear();
@@ -98,13 +101,25 @@ export class NotificationCenter {
   }
 
   readRoom(roomId: string | null): void {
-    if (this.reading === roomId) return;
-    this.reading = roomId;
+    this.read(roomId, roomId, roomId === null ? [] : [roomId]);
+  }
+
+  // Viewing a merge reads every child at once: their alerts are suppressed and
+  // cleared as if each child were the open room.
+  readMerge(mergeId: string, roomIds: readonly string[]): void {
+    this.read(null, mergeId, roomIds);
+  }
+
+  private read(coreRoomId: string | null, key: string | null, roomIds: readonly string[]): void {
+    if (this.reading === key && sameRooms(this.readingRooms, roomIds)) return;
+
+    this.reading = key;
+    this.readingRooms = [...roomIds];
 
     void this.client?.rpc.session
-      .setReadRoom({ room_id: roomId })
+      .setReadRoom({ room_id: coreRoomId })
       .catch(failed('setting read room'));
-    if (roomId !== null) this.settle(roomId);
+    if (roomIds.length > 0) this.settleAll(roomIds);
   }
 
   retireRead(rooms: readonly RoomListItemView[], unreadFor: RoomUnread = roomNotifications): void {
@@ -176,6 +191,23 @@ export class NotificationCenter {
     this.retireAll([roomId]);
   }
 
+  // A merge's shared notification is dismissed with the same batch, unless a
+  // sibling child still has unread messages.
+  private dismissMergeAlerts(roomIds: readonly string[]): void {
+    for (const roomId of roomIds) {
+      const mergeId = mergeIdForChildRoom(mergedRooms.merges, roomId);
+      if (mergeId === null) continue;
+      const merge = mergedRooms.merges[mergeId];
+      const siblingUnread = merge.children.some(
+        (child) => child.roomId !== roomId && this.unread.has(child.roomId)
+      );
+      if (siblingUnread) continue;
+      this.conversations.delete(mergeId);
+      this.presented.get(mergeId)?.close();
+      this.presented.delete(mergeId);
+    }
+  }
+
   private retireAll(roomIds: readonly string[]): void {
     if (roomIds.length === 0) return;
     for (const roomId of roomIds) {
@@ -183,10 +215,17 @@ export class NotificationCenter {
       this.presented.get(roomId)?.close();
       this.presented.delete(roomId);
     }
+    this.dismissMergeAlerts(roomIds);
+
 
     const userId = this.client?.session?.user_id;
     if (userId === undefined) return;
     void retireRoomAlerts(userId, roomIds).catch(failed('retiring room alerts'));
+  }
+
+  private identityKeyFor(roomId: string): string {
+    // A hidden child resolves to its merge id; a real room resolves to itself.
+    return mergeIdForChildRoom(mergedRooms.merges, roomId) ?? roomId;
   }
 
   present(view: NotificationView): void {
@@ -197,9 +236,15 @@ export class NotificationCenter {
       this.unread.add(view.room_id);
     }
 
-    const standing = this.conversations.get(view.room_id) ?? [];
+    const key = this.identityKeyFor(view.room_id);
+    const merge = key === view.room_id ? null : (mergedRooms.merges[key] ?? null);
+    // A merge's own mute/mentions mode is client-side only, so no push rule covers it.
+    if (merge?.notifications === 'mute') return;
+    if (merge?.notifications === 'mentions' && !view.mention) return;
+
+    const standing = this.conversations.get(key) ?? [];
     const lines = appendLine(standing, line(view));
-    this.conversations.set(view.room_id, lines);
+    this.conversations.set(key, lines);
 
     const allowed = soundsAllowed();
     const chime = view.noisy !== false && preferences.notificationSounds && allowed;
@@ -217,9 +262,11 @@ export class NotificationCenter {
       });
     }
 
-    if (!enabled() || this.reading === view.room_id) return;
+    if (!enabled() || this.reading === view.room_id || this.readingRooms.includes(view.room_id)) {
+      return;
+    }
 
-    void this.show(view, lines);
+    void this.show(view, lines, merge, key);
   }
 
   private retirePush(raw: string): void {
@@ -233,7 +280,11 @@ export class NotificationCenter {
       }
       return;
     }
-    if (notification.unread === 0 || this.reading === roomId) {
+    if (
+      notification.unread === 0 ||
+      this.reading === roomId ||
+      this.readingRooms.includes(roomId)
+    ) {
       this.retire(roomId);
       return;
     }
@@ -252,22 +303,28 @@ export class NotificationCenter {
     );
   }
 
-  private async show(view: NotificationView, lines: readonly ConversationLine[]): Promise<void> {
+  private async show(
+    view: NotificationView,
+    lines: readonly ConversationLine[],
+    merge: { name: string; primary: string } | null,
+    key: string
+  ): Promise<void> {
     const core = this.client;
     const open = this.open;
     if (core === null || open === null) return;
 
+    const heading = merge ? merge.name : title(view);
     const options = {
       body: summarise(lines),
-      tag: tag(view),
-      icon: await avatar(core, view),
+      tag: merge ? roomTag(view.user_id, key) : tag(view),
+      icon: merge ? await this.mergeAvatar(core, merge) : await avatar(core, view),
       silent: true,
     };
     let notification: Notification;
     try {
-      notification = new Notification(title(view), options);
+      notification = new Notification(heading, options);
     } catch {
-      await showFromWorker(title(view), {
+      await showFromWorker(heading, {
         ...options,
         data: { roomId: view.room_id, userId: view.user_id, eventId: view.event_id },
       });
@@ -277,13 +334,25 @@ export class NotificationCenter {
     notification.addEventListener('click', () => {
       globalThis.focus();
       notification.close();
+      // Still the real child room/event: the router redirects a hidden child to its merge.
       open(view.room_id, view.event_id);
     });
     notification.addEventListener('close', () => {
-      if (this.presented.get(view.room_id) === notification) this.presented.delete(view.room_id);
+      if (this.presented.get(key) === notification) this.presented.delete(key);
     });
 
-    this.presented.set(view.room_id, notification);
+    this.presented.set(key, notification);
+  }
+
+  private async mergeAvatar(
+    core: CoreClient,
+    merge: { name: string; primary: string }
+  ): Promise<string> {
+    const primary = this.rooms.find((room) => room.room_id === merge.primary);
+    const source = primary?.avatar_url ?? null;
+    if (source === null) return FALLBACK_ICON;
+
+    return loadMediaUrl(core, source, AVATAR_SIZE, AVATAR_SIZE).catch(() => FALLBACK_ICON);
   }
 }
 
@@ -314,4 +383,8 @@ function failed(what: string): (error: unknown) => void {
 function soundsAllowed(): boolean {
   if (preferences.backgroundNotificationSounds) return true;
   return typeof document !== 'undefined' && document.hasFocus();
+}
+
+function sameRooms(current: readonly string[], next: readonly string[]): boolean {
+  return current.length === next.length && next.every((roomId) => current.includes(roomId));
 }

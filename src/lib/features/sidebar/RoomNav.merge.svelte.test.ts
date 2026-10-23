@@ -5,7 +5,11 @@ import { userEvent } from '@testing-library/user-event';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
-import type { NotificationSettingsView, RoomListItemView } from '#src/generated/protocol';
+import type {
+  NotificationSettingsView,
+  RoomListItemView,
+  RoomPermissionsView,
+} from '#src/generated/protocol';
 
 import { mergeUnread, type MergeUnreadSource } from '#lib/rooms/merge-unread.js';
 import { roomNotifications, roomUnread } from '#lib/rooms/unread.js';

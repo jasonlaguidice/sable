@@ -10,11 +10,7 @@
   import { BREAKPOINTS } from '#lib/ui/breakpoints.js';
   import { useCoreClient } from '#lib/core/context.js';
   import { provideRoomList, RoomList } from '#lib/rooms/room-list.svelte.js';
-  import {
-    mergeIdForChildRoom,
-    mergedRooms,
-    type Merge,
-  } from '#lib/rooms/merged-rooms.svelte.js';
+  import { mergeIdForChildRoom, mergedRooms, type Merge } from '#lib/rooms/merged-rooms.svelte.js';
   import { roomSectionPath } from '#lib/rooms/permalink.js';
   import {
     conversationPath,
@@ -921,9 +917,13 @@
     }
     const merge = mergedRooms.merges[openConversation] as Merge | undefined;
     if (merge === undefined) notifications.readRoom(openConversation);
-    // Viewing a merge reads every child: each child is settled exactly as if
-    // it were the open room (see notifications.svelte.ts's readRoom).
-    else for (const child of merge.children) notifications.readRoom(child.roomId);
+    // Viewing a merge reads every child at once: their alerts are suppressed
+    // and cleared as if each child were the open room (see readMerge).
+    else
+      notifications.readMerge(
+        openConversation,
+        merge.children.map((child) => child.roomId)
+      );
   });
 
   $effect(() => {
