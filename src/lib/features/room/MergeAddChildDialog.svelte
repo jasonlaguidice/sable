@@ -99,9 +99,9 @@
           ? ''
           : i18n.t('mergeInfo.addChildSelected', { count: selected.length })}
       </span>
-      <Button variant="ghost" onclick={cancel}>{i18n.t('mergeInfo.addChildCancel')}</Button>
+      <Button variant="ghost" onclick={cancel}>{i18n.t('common.cancel')}</Button>
       <Button disabled={selected.length === 0} onclick={add}>
-        {i18n.t('mergeInfo.addChildConfirm')}
+        {i18n.t('common.add')}
       </Button>
     </div>
   </div>

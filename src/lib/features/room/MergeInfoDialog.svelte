@@ -212,7 +212,7 @@
       </SettingsSection>
 
       <div class="close-bar">
-        <Button variant="ghost" onclick={close}>{i18n.t('mergeInfo.close')}</Button>
+        <Button variant="ghost" onclick={close}>{i18n.t('common.close')}</Button>
       </div>
     </div>
   {/if}

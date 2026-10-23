@@ -132,7 +132,7 @@ test('confirming a selection calls onAdd with exactly the selected room ids', as
   await tick();
 
   const confirm = Array.from(document.querySelectorAll<HTMLButtonElement>('.actions button')).find(
-    (button) => button.textContent.includes('mergeInfo.addChildConfirm')
+    (button) => button.textContent.includes('common.add')
   );
   expect(confirm?.disabled).toBe(false);
   confirm?.click();
@@ -147,7 +147,7 @@ test('the confirm button is disabled until at least one room is selected', async
   const { instance } = await mountDialog({});
 
   const confirm = Array.from(document.querySelectorAll<HTMLButtonElement>('.actions button')).find(
-    (button) => button.textContent.includes('mergeInfo.addChildConfirm')
+    (button) => button.textContent.includes('common.add')
   );
   expect(confirm?.disabled).toBe(true);
   await unmount(instance);
@@ -163,7 +163,7 @@ test('cancel closes without calling onAdd', async () => {
   await tick();
 
   const cancel = Array.from(document.querySelectorAll<HTMLButtonElement>('.actions button')).find(
-    (button) => button.textContent.includes('mergeInfo.addChildCancel')
+    (button) => button.textContent.includes('common.cancel')
   );
   cancel?.click();
   await tick();

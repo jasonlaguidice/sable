@@ -1,13 +1,13 @@
 // @vitest-environment happy-dom
 
 import { render, screen } from '@testing-library/svelte';
-import { tick, unmount } from 'svelte';
+import { tick } from 'svelte';
 import { afterEach, beforeEach, expect, onTestFinished, test, vi } from 'vitest';
 
-import type { CoreEvent, RoomListItemView } from '#src/generated/protocol';
+import type { RoomListItemView } from '#src/generated/protocol';
 
-// A merged conversation is one entry in the rail, so the rail's own hrefs
-// (built through `resolve`) have to substitute their `[roomId]` segment.
+// The rail builds its hrefs with `resolve`, so the mock has to substitute the
+// `[roomId]` segment the way the router does.
 vi.mock('$app/paths', () => ({
   resolve: (path: string, params: Record<string, string> = {}) => {
     const resolved = (path.startsWith('/') ? path : `/${path}`).replace(
@@ -23,7 +23,6 @@ vi.mock('$app/state', () => import('#lib/test-support/app-state.js'));
 vi.mock('$app/navigation', () => import('#lib/test-support/app-navigation.js'));
 
 import { visit } from '#lib/test-support/app-state.js';
-import { navigated } from '#lib/test-support/app-navigation.js';
 
 vi.mock('#lib/i18n.js', () => import('#lib/test-support/i18n.js'));
 
@@ -32,8 +31,6 @@ const fixture = vi.hoisted(() => ({ roomList: null as RoomList | null }));
 vi.mock('#lib/rooms/room-list.svelte.js', async (importOriginal) => ({
   ...(await importOriginal<object>()),
   useRoomList: () => fixture.roomList,
-  roomLabel: (room: RoomListItemView) => room.name ?? room.canonical_alias ?? room.room_id,
-  roomAvatarUrl: (room: RoomListItemView) => room.avatar_url,
 }));
 
 vi.mock('#lib/core/context.js');
@@ -55,13 +52,14 @@ vi.mock('#lib/rooms/presence.svelte.js', async (importOriginal) => ({
   usePresenceStore: () => ({ get: () => null, peek: () => null }),
 }));
 
-import { core } from '#lib/core/__mocks__/context.js';
+import { setPreference } from '#lib/settings/preferences.svelte.js';
+
+import SidebarNav from './SidebarNavHarness.test.svelte';
+
 import { RoomList } from '#lib/rooms/room-list.svelte.js';
 import type { CoreClient } from '#lib/core/client.svelte.js';
 import { withCounts } from '#lib/rooms/summary-fixtures.js';
 import { mergedRooms } from '#lib/rooms/merged-rooms.svelte.js';
-
-import SidebarNav from './SidebarNavHarness.test.svelte';
 
 beforeEach(() => {
   visit('/direct');
@@ -71,14 +69,11 @@ afterEach(() => {
   mergedRooms.replace({});
   localStorage.clear();
   sidebarFixture.items = [];
+  setPreference('showHome', false);
+  setPreference('showUnreadCounts', false);
 });
 
-function dm(
-  roomId: string,
-  name: string,
-  unread: number,
-  timestamp: number
-): RoomListItemView {
+function dm(roomId: string, name: string, unread: number, timestamp: number): RoomListItemView {
   return withCounts({
     room_id: roomId,
     canonical_alias: null,
@@ -107,36 +102,29 @@ function dm(
   });
 }
 
-function roomListWith(rooms: RoomListItemView[]): Promise<RoomList> {
-  const client = {
+async function showSidebar(path: string, rooms: RoomListItemView[], mobile = true) {
+  const core = {
     session: null,
     subscribeEvents: () => () => {},
+    userProfile: () => Promise.reject(new Error('no profile')),
     rpc: {
       timeline: {
         subscribeRoomList: () => Promise.resolve({ subscription: 1, rooms }),
         unsubscribe: () => Promise.resolve(),
+        warmRooms: () => Promise.resolve(),
       },
     },
   } as unknown as CoreClient;
-  const roomList = new RoomList(client);
+  const roomList = new RoomList(core);
   fixture.roomList = roomList;
   onTestFinished(() => {
     roomList.stop();
     fixture.roomList = null;
   });
-  return roomList.start().then(() => roomList);
-}
-
-function railHrefs(): (string | null)[] {
-  return [...document.querySelectorAll('.rail a[href^="/direct/"]')].map((link) =>
-    link.getAttribute('href')
-  );
-}
-
-async function renderAt(path: string, rooms: RoomListItemView[], mobile = true) {
-  await roomListWith(rooms);
+  await roomList.start();
   visit(path);
   const instance = render(SidebarNav, { props: { mobile } });
+  await tick();
   await tick();
   return instance;
 }
@@ -147,29 +135,115 @@ function railHrefs(): (string | null)[] {
   );
 }
 
-function railNames(): (string | null)[] {
-  return screen
-    .getAllByRole('link')
-    .map((link) => link.getAttribute('aria-label'))
-    .filter((name) => name !== null && name !== 'nav.unspaced' && name !== 'common.directMessages');
+function badgeText(selector: string): string | null {
+  return document.querySelector(selector)?.querySelector('.unread-badge')?.textContent ?? null;
 }
 
-test('a merged conversation takes one rail entry, hidden behind its children', async () => {
+function roomNames(): string[] {
+  return [...document.querySelectorAll('.room-row .room-name')].map((node) => node.textContent);
+}
+
+test('a merge takes one rail entry, linking to the merge rather than to its children', async () => {
   const mergeId = mergedRooms.createMerge(
     'Bob',
     ['!a:example.org', '!b:example.org'],
     '!a:example.org'
   );
-  const instance = await renderAt('/direct', [
+  const instance = await showSidebar('/direct', [
     dm('!a:example.org', 'WhatsApp Bob', 3, 10),
     dm('!b:example.org', 'Signal Bob', 4, 20),
+    dm('!c:example.org', 'Cleo', 2, 30),
   ]);
 
   try {
-    expect(railHrefs()).toEqual([`/direct/${encodeURIComponent(mergeId)}`]);
-    const merge = screen.getByRole('link', { name: 'Bob' });
-    expect(merge).toHaveAccessibleDescription('nav.unreadMessages:7');
-    expect(railNames()).toEqual(['Bob']);
+    expect(railHrefs()).toEqual([
+      `/direct/${encodeURIComponent(mergeId)}`,
+      `/direct/${encodeURIComponent('!c:example.org')}`,
+    ]);
+    const entry = screen.getByRole('link', { name: 'Bob' });
+    expect(entry).toHaveAccessibleDescription('nav.unreadMessages:7');
+    expect(screen.queryByRole('link', { name: 'WhatsApp Bob' })).toBeNull();
+    expect(screen.queryByRole('link', { name: 'Signal Bob' })).toBeNull();
+  } finally {
+    instance.unmount();
+  }
+});
+
+test('a merge sorts itself among the real DMs by its newest child', async () => {
+  const mergeId = mergedRooms.createMerge(
+    'Bob',
+    ['!a:example.org', '!b:example.org'],
+    '!a:example.org'
+  );
+  const instance = await showSidebar('/direct', [
+    dm('!c:example.org', 'Cleo', 1, 100),
+    dm('!a:example.org', 'WhatsApp Bob', 3, 10),
+    dm('!b:example.org', 'Signal Bob', 4, 50),
+    dm('!d:example.org', 'Dee', 1, 10),
+  ]);
+
+  try {
+    expect(railHrefs()).toEqual([
+      `/direct/${encodeURIComponent('!c:example.org')}`,
+      `/direct/${encodeURIComponent(mergeId)}`,
+      `/direct/${encodeURIComponent('!d:example.org')}`,
+    ]);
+  } finally {
+    instance.unmount();
+  }
+});
+
+test('a muted merge keeps its children out of the rail and adds nothing to the totals', async () => {
+  setPreference('showHome', true);
+  setPreference('showUnreadCounts', true);
+  const id = mergedRooms.createMerge(
+    'Muted',
+    ['!a:example.org', '!b:example.org'],
+    '!a:example.org'
+  );
+  mergedRooms.setNotifications(id, 'mute');
+  const instance = await showSidebar('/home', [
+    dm('!a:example.org', 'WhatsApp Bob', 3, 10),
+    dm('!b:example.org', 'Signal Bob', 4, 20),
+    dm('!c:example.org', 'Cleo', 2, 30),
+  ]);
+
+  try {
+    // The merge mutes its children's unread, and the hidden children count
+    // nowhere: neither in the Direct rail nor in the Home total.
+    expect(railHrefs()).toEqual([`/direct/${encodeURIComponent('!c:example.org')}`]);
+    expect(badgeText('.rail a[href="/direct"]')).toBe('2');
+    expect(badgeText('.rail a[href="/home"]')).toBeNull();
+  } finally {
+    instance.unmount();
+  }
+});
+
+test('a merge outside the top three rail entries still badges the Direct section', async () => {
+  setPreference('showUnreadCounts', true);
+  const id = mergedRooms.createMerge(
+    'Merged',
+    ['!a:example.org', '!b:example.org'],
+    '!a:example.org'
+  );
+  mergedRooms.setNotifications(id, 'mute');
+  const instance = await showSidebar('/direct', [
+    dm('!a:example.org', 'WhatsApp Bob', 3, 10),
+    dm('!b:example.org', 'Signal Bob', 4, 20),
+    dm('!f:example.org', 'Faye', 2, 5),
+    dm('!c:example.org', 'Cleo', 1, 30),
+    dm('!d:example.org', 'Dee', 1, 40),
+    dm('!e:example.org', 'Eli', 1, 50),
+  ]);
+
+  try {
+    expect(railHrefs()).toEqual([
+      `/direct/${encodeURIComponent('!e:example.org')}`,
+      `/direct/${encodeURIComponent('!d:example.org')}`,
+      `/direct/${encodeURIComponent('!c:example.org')}`,
+    ]);
+    // Faye's two, once the merge's two hidden children collapse into one row.
+    expect(badgeText('.rail a[href="/direct"]')).toBe('2');
   } finally {
     instance.unmount();
   }

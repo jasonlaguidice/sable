@@ -274,7 +274,7 @@ test('the dissolve action asks for confirmation and cancelling keeps the merge',
   expect(mergedRooms.merges[mergeId]).toBeDefined();
   expect(document.body.textContent).toContain('mergeInfo.dissolveConfirmBody');
 
-  buttonWithText('mergeInfo.dissolveCancel')?.click();
+  buttonWithText('common.cancel')?.click();
   await tick();
 
   expect(mergedRooms.merges[mergeId]).toBeDefined();
@@ -348,7 +348,7 @@ test('opening the add-child dialog and confirming a pick adds a new child', asyn
   document.querySelector<HTMLButtonElement>('.targets button')?.click();
   await tick();
   const confirm = Array.from(document.querySelectorAll<HTMLButtonElement>('.actions button')).find(
-    (button) => button.textContent.includes('mergeInfo.addChildConfirm')
+    (button) => button.textContent.includes('common.add')
   );
   confirm?.click();
   await tick();

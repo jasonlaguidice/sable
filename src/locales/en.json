@@ -3299,8 +3299,7 @@
     "heading": "Send from",
     "sendingFrom": "Sending from {{name}}",
     "autoFollow": "Follow most recent",
-    "autoFollowHint": "Automatically switches to whichever chat just received (or sent) the newest message.",
-    "cancel": "Cancel"
+    "autoFollowHint": "Automatically switches to whichever chat just received (or sent) the newest message."
   },
   "mergeInfo": {
     "open": "Merge info",
@@ -3320,16 +3319,12 @@
     "addChildEmpty": "No chats match that search.",
     "addChildSelected_one": "{{count}} chat selected",
     "addChildSelected_other": "{{count}} chats selected",
-    "addChildCancel": "Cancel",
-    "addChildConfirm": "Add",
     "dissolveTitle": "Dissolve merge",
     "dissolveHint": "Un-merges every chat above. They stay exactly as they are — nothing is deleted — and become visible in the direct message list again.",
     "dissolve": "Dissolve merge",
     "dissolveConfirmTitle": "Dissolve {{name}}?",
     "dissolveConfirmBody": "The merged conversation splits back into its separate chats. You stay in every one of them and no messages are deleted.",
-    "dissolveConfirm": "Dissolve",
-    "dissolveCancel": "Cancel",
-    "close": "Close"
+    "dissolveConfirm": "Dissolve"
   },
   "call": {
     "participantVolume": "Volume for {{name}}",

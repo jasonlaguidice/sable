@@ -57,7 +57,7 @@
           onOpenChange(false);
         }}
       >
-        {i18n.t('mergeInfo.dissolveCancel')}
+        {i18n.t('common.cancel')}
       </Button>
       <Button variant="danger" loading={dissolving} onclick={confirm}>
         {i18n.t('mergeInfo.dissolveConfirm')}
