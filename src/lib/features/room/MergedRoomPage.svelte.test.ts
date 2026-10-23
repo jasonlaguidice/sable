@@ -131,6 +131,59 @@ const coreStub = (() => {
   return Object.assign(stub, legacy, { commands: legacy });
 })();
 
+// The page talks to the typed RPC. These forwarders call the flat legacy mocks
+// above with their old positional arguments, so the assertions below keep
+// proving that each action reached the right ROOM (the point of this file).
+{
+  type Params = Record<string, unknown>;
+  const text = (value: unknown): string => value as string;
+  const orNull = <T>(value: T | null | undefined): T | null => value ?? null;
+  const rpc = coreStub.rpc as unknown as Record<string, Record<string, unknown>>;
+  Object.assign(rpc.messages, {
+    react: vi.fn((p: Params) =>
+      coreStub.toggleReaction(
+        text(p.room_id),
+        text(p.event_id),
+        text(p.key),
+        orNull(p.source_pack),
+        orNull(p.thread_root)
+      )
+    ),
+    retrySend: vi.fn((p: Params) =>
+      coreStub.retrySend(text(p.room_id), text(p.transaction_id), orNull(p.thread_root))
+    ),
+    cancelSend: vi.fn((p: Params) =>
+      coreStub.cancelSend(text(p.room_id), text(p.transaction_id), orNull(p.thread_root))
+    ),
+    redact: vi.fn((p: Params) =>
+      coreStub.redact(text(p.room_id), text(p.event_id), orNull(p.reason))
+    ),
+    edit: vi.fn((p: Params) =>
+      coreStub.editMessage(text(p.room_id), text(p.event_id), text(p.body), p)
+    ),
+    urlPreview: vi.fn((p: Params) => coreStub.urlPreview(text(p.url))),
+  });
+  Object.assign(rpc.timeline, {
+    markRead: vi.fn((p: Params) =>
+      coreStub.markRead(text(p.room_id), orNull(p.event_id), (p.private_receipt as boolean) ?? false)
+    ),
+    markUnread: vi.fn((p: Params) =>
+      coreStub.markUnread(text(p.room_id), orNull(p.read_marker))
+    ),
+    pinnedEvents: vi.fn((p: Params) => coreStub.pinnedEvents(text(p.room_id))),
+    fetchEventDetails: vi.fn((p: Params) =>
+      coreStub.fetchEventDetails(text(p.room_id), text(p.event_id), orNull(p.thread_root))
+    ),
+  });
+  Object.assign(rpc.members, {
+    list: vi.fn((p: Params) => coreStub.roomMembers(text(p.room_id), p.memberships)),
+    permissions: vi.fn((p: Params) => coreStub.roomPermissions(text(p.room_id))),
+  });
+  Object.assign(rpc.rooms, {
+    viaServers: vi.fn((p: Params) => coreStub.roomViaServers(text(p.room_id))),
+  });
+}
+
 const activeMergedTimelineMock = vi.hoisted(() => vi.fn());
 const gotoSpy = vi.hoisted(() => vi.fn(() => Promise.resolve()));
 
