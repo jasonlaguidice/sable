@@ -1,7 +1,7 @@
 import type { RoomListItemView } from '#src/generated/protocol';
 
 import { resolveMergeChildIcon } from './merge-child-icon.js';
-import type { Merge } from './merged-rooms.svelte.js';
+import type { Merge } from '#lib/rooms/merged-rooms.svelte.js';
 
 // Per-message source indicator data for a merged conversation. icon is
 // pre-resolved by resolveMergeChildIcon. encrypted null means the state

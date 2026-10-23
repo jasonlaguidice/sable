@@ -4,7 +4,7 @@
 
   import type { RoomListItemView } from '#src/generated/protocol';
   import { i18n } from '#lib/i18n.js';
-  import { resolveMergeChildIcon } from '#lib/rooms/merge-child-icon.js';
+  import { resolveMergeChildIcon } from '#lib/features/merge/merge-child-icon.js';
   import type { MergeChild } from '#lib/rooms/merged-rooms.svelte.js';
   import Avatar from '#lib/ui/primitives/Avatar.svelte';
   import Switch from '#lib/ui/primitives/Switch.svelte';

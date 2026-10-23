@@ -5,7 +5,7 @@
   import type { NotificationModeView } from '#src/generated/protocol';
 
   import { i18n } from '#lib/i18n.js';
-  import { resolveMergeChildIcon } from '#lib/rooms/merge-child-icon.js';
+  import { resolveMergeChildIcon } from '#lib/features/merge/merge-child-icon.js';
   import { mergedRooms } from '#lib/rooms/merged-rooms.svelte.js';
   import { useRoomList } from '#lib/rooms/room-list.svelte.js';
   import Avatar from '#lib/ui/primitives/Avatar.svelte';

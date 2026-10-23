@@ -34,7 +34,7 @@
   }
 
   let { users, onProfile }: Props = $props();
-  let label = $derived.by(() => typingLabel(users.map((user) => user.name), i18n.t));
+  let label = $derived(typingLabel(users.map((user) => user.name), i18n.t));
   let parts = $derived(label?.split('\u0000') ?? []);
 </script>
 

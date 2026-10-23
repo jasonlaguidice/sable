@@ -35,12 +35,12 @@
   import { useCoreClient } from '#lib/core/context.js';
   import { joinRoom } from '#lib/core/api/rooms.js';
   import { i18n } from '#lib/i18n.js';
-  import { markMergeRead, markMergeUnread, mergeHasUnread } from '#lib/rooms/merge-actions.js';
-  import { mergePath } from '#lib/rooms/merge-navigation.js';
+  import { markMergeRead, markMergeUnread, mergeHasUnread } from '#lib/features/merge/merge-actions.js';
+  import { mergePath } from '#lib/features/merge/merge-navigation.js';
   import { copyRoomLink } from '#lib/rooms/permalink.js';
   import { mergedRooms, type MergedRoom } from '#lib/rooms/merged-rooms.svelte.js';
   import { isQuiet, setQuiet } from '#lib/rooms/quiet-rooms.svelte.js';
-  import { roomPathParamFromId, useRoomList } from '#lib/rooms/room-list.svelte.js';
+  import { useRoomList } from '#lib/rooms/room-list.svelte.js';
   import { preferences, readReceiptIsPrivate } from '#lib/settings/preferences.svelte.js';
   import { toasts } from '#lib/ui/toasts.svelte.js';
   import type { CursorAnchor } from '#lib/ui/cursor-anchor.js';
@@ -303,6 +303,7 @@
         [room.room_id, ...childRoomIds],
         room.room_id
       );
+      // eslint-disable-next-line svelte/no-navigation-without-resolve -- mergePath() resolves the route itself
       await goto(mergePath(mergeId));
     } catch (error) {
       report(error);

@@ -4,7 +4,7 @@
   import LockOpenIcon from 'phosphor-svelte/lib/LockOpenIcon';
 
   import { i18n } from '#lib/i18n.js';
-  import type { MessageSourceBadge } from '#lib/rooms/merge-source-badges.js';
+  import type { MessageSourceBadge } from '#lib/features/merge/merge-source-badges.js';
   import Avatar from '#lib/ui/primitives/Avatar.svelte';
 
   interface Props {

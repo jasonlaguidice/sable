@@ -1,7 +1,7 @@
 import type { RoomListItemView, SpaceChildEdge } from '#src/generated/protocol';
 import { isActiveSpace } from '#lib/features/sidebar/nav-rooms.js';
 
-import type { MergeChild } from './merged-rooms.svelte.js';
+import type { MergeChild } from '#lib/rooms/merged-rooms.svelte.js';
 
 // Manual per-child override, then the icon of whichever joined space the
 // child sits in. Returns null when neither resolves. Callers render a

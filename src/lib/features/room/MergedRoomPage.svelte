@@ -16,15 +16,15 @@
   import { i18n } from '#lib/i18n.js';
   import { useCoreClient } from '#lib/core/context.js';
   import { usePersonaStore } from '#lib/personas/personas.svelte.js';
-  import { markMergeRead, markMergeUnread, mergeHasUnread } from '#lib/rooms/merge-actions.js';
+  import { markMergeRead, markMergeUnread, mergeHasUnread } from '#lib/features/merge/merge-actions.js';
   import { childEventBefore, childRoomIdForEvent } from '#lib/rooms/merge-event-lookup.js';
   import { combineMergeMembers } from '#lib/rooms/merge-member-list.js';
   import { MergeMemberLoader } from '#lib/rooms/merge-members.svelte.js';
   import { mentionCount as accountMentionCount } from '#lib/rooms/merge-mention-count.js';
   import { activeMergedTimeline } from '#lib/rooms/merged-timeline.svelte.js';
   import { mergedRooms } from '#lib/rooms/merged-rooms.svelte.js';
-  import { childReadReceipts } from '#lib/rooms/merge-read-receipts.js';
-  import { buildMergeSourceBadges } from '#lib/rooms/merge-source-badges.js';
+  import { childReadReceipts } from '#lib/features/merge/merge-read-receipts.js';
+  import { buildMergeSourceBadges } from '#lib/features/merge/merge-source-badges.js';
   import { MergeTargetController } from '#lib/rooms/merge-target.svelte.js';
   import { mergeTypingUsers } from '#lib/rooms/merge-typing.js';
   import { matrixToUrl, roomSectionPath } from '#lib/rooms/permalink.js';
@@ -180,6 +180,7 @@
       link.kind === 'event' ? link.event_id : null,
       via
     );
+    // eslint-disable-next-line svelte/no-navigation-without-resolve -- roomSectionPath() resolves the route itself
     void goto(target);
   }
 
@@ -588,6 +589,7 @@
   function openSearch(): void {
     const query = childRoomIds.map((roomId) => `in:${roomId}`).join(' ');
     const target = `${resolve('/(app)/search')}?q=${encodeURIComponent(`${query} `)}`;
+    // eslint-disable-next-line svelte/no-navigation-without-resolve -- target is built from resolve()
     goto(target).catch(() => {
       window.location.assign(target);
     });

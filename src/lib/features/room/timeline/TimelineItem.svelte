@@ -1,5 +1,5 @@
 <script module lang="ts">
-  export type { MessageSourceBadge } from '#lib/rooms/merge-source-badges.js';
+  export type { MessageSourceBadge } from '#lib/features/merge/merge-source-badges.js';
 </script>
 
 <script lang="ts">
@@ -70,7 +70,7 @@
   import TimelineTransfer from './TimelineTransfer.svelte';
 
   import type { MessageCallbacks } from '../messages/message-action-controller.svelte.js';
-  import type { MessageSourceBadge } from '#lib/rooms/merge-source-badges.js';
+  import type { MessageSourceBadge } from '#lib/features/merge/merge-source-badges.js';
   import MessageSourceIndicator from '../MessageSourceIndicator.svelte';
 
   interface Props extends MessageCallbacks {

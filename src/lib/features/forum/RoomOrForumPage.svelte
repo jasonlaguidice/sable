@@ -8,7 +8,7 @@
   import RoomPage from '#lib/features/room/RoomPage.svelte';
   import { leaveDissolvedMerge } from '#lib/rooms/merge-dissolved-route.js';
   import { mergedRooms, mergeIdForChildRoom } from '#lib/rooms/merged-rooms.svelte.js';
-  import { mergePath } from '#lib/rooms/merge-navigation.js';
+  import { mergePath } from '#lib/features/merge/merge-navigation.js';
   import { setNativeOpenConversation } from '#lib/platform/native-notifications.js';
   import { findRoomByPathId, useRoomList } from '#lib/rooms/room-list.svelte.js';
 
@@ -45,6 +45,7 @@
     // Dropping events for now due to complexity (and, for example, a link
     // to a message in a DM will probably never come from somewhere else)
     const query = new URLSearchParams({ child });
+    // eslint-disable-next-line svelte/no-navigation-without-resolve -- mergePath() resolves the route itself
     void goto(`${mergePath(target)}?${query.toString()}`, { replace: true });
   });
 

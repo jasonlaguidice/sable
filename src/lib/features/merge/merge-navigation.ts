@@ -5,9 +5,9 @@ import type { RoomListItemView, Rpc } from '#src/generated/protocol';
 import { markRoomsRead } from '#lib/features/sidebar/nav-rooms.js';
 
 import { markMergeRead } from './merge-actions.js';
-import type { Merge } from './merged-rooms.svelte.js';
-import { roomSectionPath } from './permalink.js';
-import { findRoomByPathId, roomPathParamFromId } from './room-list.svelte.js';
+import type { Merge } from '#lib/rooms/merged-rooms.svelte.js';
+import { roomSectionPath } from '#lib/rooms/permalink.js';
+import { findRoomByPathId, roomPathParamFromId } from '#lib/rooms/room-list.svelte.js';
 
 // The conversation a route shows: the merge id for a merge route, otherwise
 // the id of the room the path resolves to.

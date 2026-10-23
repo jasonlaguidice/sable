@@ -81,7 +81,7 @@
     withoutFavourites,
     type RoomNavRow,
   } from './nav-rows.js';
-  import { markMergeRead } from '#lib/rooms/merge-actions.js';
+  import { markMergeRead } from '#lib/features/merge/merge-actions.js';
   import { mergedRooms, type MergedRoom } from '#lib/rooms/merged-rooms.svelte.js';
   import { PeerProfiles } from './peer-profiles.svelte.js';
   import { publishVisibleRoomOrder } from './visible-rooms.svelte.js';

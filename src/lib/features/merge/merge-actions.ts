@@ -3,10 +3,10 @@ import { goto } from '$app/navigation';
 import { page } from '$app/state';
 import { markRoomsRead, markRoomUnread } from '#lib/features/sidebar/nav-rooms.js';
 
-import type { MergeUnreadSource } from './merge-unread.js';
-import { mergedRooms, type Merge } from './merged-rooms.svelte.js';
-import { roomSectionPath } from './permalink.js';
-import { hasUnread, type UnreadCount } from './unread.js';
+import type { MergeUnreadSource } from '#lib/rooms/merge-unread.js';
+import { mergedRooms, type Merge } from '#lib/rooms/merged-rooms.svelte.js';
+import { roomSectionPath } from '#lib/rooms/permalink.js';
+import { hasUnread, type UnreadCount } from '#lib/rooms/unread.js';
 
 // Every child that currently resolves to a joined room, in the merge's
 // child order.

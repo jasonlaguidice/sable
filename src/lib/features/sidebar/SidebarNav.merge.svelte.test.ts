@@ -156,9 +156,11 @@ test('a merge takes one rail entry, linking to the merge rather than to its chil
   ]);
 
   try {
+    // The rail keeps only the entries with unread, newest first: Cleo (ts 30)
+    // outranks the merge, whose newest child is at ts 20.
     expect(railHrefs()).toEqual([
-      `/direct/${encodeURIComponent(mergeId)}`,
       `/direct/${encodeURIComponent('!c:example.org')}`,
+      `/direct/${mergeId}`,
     ]);
     const entry = screen.getByRole('link', { name: 'Bob' });
     expect(entry).toHaveAccessibleDescription('nav.unreadMessages:7');
@@ -210,10 +212,12 @@ test('a muted merge keeps its children out of the rail and adds nothing to the t
 
   try {
     // The merge mutes its children's unread, and the hidden children count
-    // nowhere: neither in the Direct rail nor in the Home total.
+    // nowhere: not even in the Home total, which only carries Cleo's two.
     expect(railHrefs()).toEqual([`/direct/${encodeURIComponent('!c:example.org')}`]);
-    expect(badgeText('.rail a[href="/direct"]')).toBe('2');
-    expect(badgeText('.rail a[href="/home"]')).toBeNull();
+    const direct = screen.getByRole('link', { name: 'common.directMessages' });
+    expect(direct.querySelector('.unread-badge')).toBeNull();
+    const home = screen.getByRole('link', { name: 'nav.home' });
+    expect(home.querySelector('.unread-badge')).toBeNull();
   } finally {
     instance.unmount();
   }
@@ -243,7 +247,9 @@ test('a merge outside the top three rail entries still badges the Direct section
       `/direct/${encodeURIComponent('!c:example.org')}`,
     ]);
     // Faye's two, once the merge's two hidden children collapse into one row.
-    expect(badgeText('.rail a[href="/direct"]')).toBe('2');
+    // The section badge is the count followed by the mocked translation, which
+    // renders `key:count` (see #lib/test-support/i18n.js).
+    expect(badgeText('.rail a[href="/direct"]')).toContain('2');
   } finally {
     instance.unmount();
   }

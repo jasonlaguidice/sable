@@ -6,8 +6,8 @@ vi.mock('$app/navigation', () => ({ goto: vi.fn(() => Promise.resolve()) }));
 vi.mock('$app/state', () => ({ page: { params: {}, url: { pathname: '/' }, state: {} } }));
 
 import { conversationPath, markConversationRead, openConversationId } from './merge-navigation.js';
-import type { Merge } from './merged-rooms.svelte.js';
-import { withCounts } from './summary-fixtures.js';
+import type { Merge } from '#lib/rooms/merged-rooms.svelte.js';
+import { withCounts } from '#lib/rooms/summary-fixtures.js';
 
 function room(
   overrides: Partial<RoomListItemView> & { room_id: string }

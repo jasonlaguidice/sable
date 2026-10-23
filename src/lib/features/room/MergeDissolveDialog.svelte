@@ -1,6 +1,6 @@
 <script lang="ts">
   import { i18n } from '#lib/i18n.js';
-  import { dissolveMergeAndNavigate } from '#lib/rooms/merge-actions.js';
+  import { dissolveMergeAndNavigate } from '#lib/features/merge/merge-actions.js';
   import { mergedRooms } from '#lib/rooms/merged-rooms.svelte.js';
   import { useRoomList } from '#lib/rooms/room-list.svelte.js';
   import Button from '#lib/ui/primitives/Button.svelte';

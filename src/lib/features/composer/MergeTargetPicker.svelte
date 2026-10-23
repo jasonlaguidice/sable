@@ -5,7 +5,7 @@
 
   import type { RoomListItemView } from '#src/generated/protocol';
   import { i18n } from '#lib/i18n.js';
-  import { resolveMergeChildIcon } from '#lib/rooms/merge-child-icon.js';
+  import { resolveMergeChildIcon } from '#lib/features/merge/merge-child-icon.js';
   import type { MergeChild } from '#lib/rooms/merged-rooms.svelte.js';
   import { BREAKPOINTS } from '#lib/ui/breakpoints.js';
   import { overlayLayer } from '#lib/ui/overlay-layer.js';

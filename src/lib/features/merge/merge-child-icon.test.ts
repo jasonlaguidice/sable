@@ -4,7 +4,7 @@ import type { RoomListItemView } from '#src/generated/protocol';
 
 import { resolveMergeChildIcon } from './merge-child-icon.js';
 
-import { withCounts } from './summary-fixtures.js';
+import { withCounts } from '#lib/rooms/summary-fixtures.js';
 
 function room(overrides: Partial<RoomListItemView>): RoomListItemView {
   return withCounts({

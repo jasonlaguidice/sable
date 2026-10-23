@@ -126,6 +126,17 @@ function anyItem(text: string): HTMLElement | undefined {
   ).find((item) => item.textContent?.trim().endsWith(text));
 }
 
+function must<T>(value: T | null | undefined): T {
+  if (value === null || value === undefined) throw new Error('expected element is missing');
+  return value;
+}
+
+function requireItem(text: string): HTMLElement {
+  const item = anyItem(text);
+  if (!item) throw new Error(`menu item not found: ${text}`);
+  return item;
+}
+
 // The merge's own store entry: the menu edits its notification mode and
 // dissolves it through that store.
 function makeMerge(name: string, childRoomIds: string[], primaryRoomId: string): MergedRoom {
@@ -180,7 +191,7 @@ test('a merged row offers its own notification submenu, checked to its mode', as
 
   const user = await openMenu({ merge });
 
-  await user.click(anyItem('room.menuNotifications')!);
+  await user.click(requireItem('room.menuNotifications'));
 
   await vi.waitFor(() => {
     expect(anyItem('room.notifyAll')).toBeDefined();
@@ -197,12 +208,12 @@ test('choosing a notification mode writes it to the merged room itself', async (
 
   const user = await openMenu({ merge });
 
-  await user.click(anyItem('room.menuNotifications')!);
+  await user.click(requireItem('room.menuNotifications'));
   await vi.waitFor(() => {
     expect(anyItem('room.notifyMute')).toBeDefined();
   });
 
-  await user.click(anyItem('room.notifyMute')!);
+  await user.click(requireItem('room.notifyMute'));
 
   await vi.waitFor(() => {
     expect(mergedRooms.merges[merge.id]?.notifications).toBe('mute');
@@ -222,7 +233,7 @@ test('a merged row marks itself read through each of its child rooms', async () 
   const markAsRead = anyItem('common.markAsRead');
   expect(markAsRead).toBeDefined();
 
-  await user.click(markAsRead!);
+  await user.click(must(markAsRead));
   await vi.waitFor(
     () => {
       expect(coreStub.rpc.timeline.markRead).toHaveBeenCalledWith(
@@ -246,7 +257,7 @@ test('a merged row without unread marks its newest child unread', async () => {
 
   const user = await openMenu({ merge });
 
-  await user.click(anyItem('room.menuMarkUnread')!);
+  await user.click(requireItem('room.menuMarkUnread'));
 
   await vi.waitFor(
     () => {
@@ -270,7 +281,7 @@ test.skip('a DM row merges it with the rooms picked in the create dialog', async
   const mergeWith = anyItem('room.menuMergeWith');
   expect(mergeWith).toBeDefined();
 
-  fireEvent.click(mergeWith!);
+  fireEvent.click(must(mergeWith));
 
   await vi.waitFor(
     () => {
@@ -306,7 +317,7 @@ test.skip('a merged row dissolves itself from its own settings dialog', async ()
   const settings = anyItem('room.menuMergeSettings');
   expect(settings).toBeDefined();
 
-  fireEvent.click(settings!);
+  fireEvent.click(must(settings));
 
   await vi.waitFor(
     () => {
@@ -322,7 +333,7 @@ test.skip('a merged row dissolves itself from its own settings dialog', async ()
   );
   expect(dissolve).toBeDefined();
 
-  await user.click(dissolve!);
+  await user.click(must(dissolve));
 
   await vi.waitFor(
     () => {
@@ -336,7 +347,7 @@ test.skip('a merged row dissolves itself from its own settings dialog', async ()
   );
   expect(confirm).toBeDefined();
 
-  await user.click(confirm!);
+  await user.click(must(confirm));
 
   await vi.waitFor(
     () => {

@@ -15,7 +15,7 @@
   } from '#src/generated/protocol';
   import { i18n } from '#lib/i18n.js';
   import { windowActivity } from '#lib/platform/window-activity.js';
-  import { childCumulativeReadBy } from '#lib/rooms/merge-read-receipts.js';
+  import { childCumulativeReadBy } from '#lib/features/merge/merge-read-receipts.js';
   import type { TimelineSnapshot } from '#lib/rooms/timeline.svelte.js';
   import { preferences } from '#lib/settings/preferences.svelte.js';
   import { MOTION_MS, motionMs, shouldReduceMotion } from '#lib/ui/motion.js';

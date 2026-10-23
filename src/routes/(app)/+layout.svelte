@@ -16,7 +16,7 @@
     conversationPath,
     markConversationRead,
     openConversationId,
-  } from '#lib/rooms/merge-navigation.js';
+  } from '#lib/features/merge/merge-navigation.js';
   import { rememberLastRoom } from '#lib/rooms/last-room.js';
   import { provideSpaceSidebar, SpaceSidebar } from '#lib/spaces/sidebar-layout.svelte.js';
   import { PersonaStore, providePersonaStore } from '#lib/personas/personas.svelte.js';
