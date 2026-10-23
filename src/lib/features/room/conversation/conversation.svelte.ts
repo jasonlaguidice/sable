@@ -816,9 +816,9 @@ export class Conversation {
     this.#requestedDetails.clear();
   };
 
+  // A reply lives in the same room as the event it answers, so each detail is
+  // fetched in the replying item's own room.
   readonly fetchMissingReplyDetails = (): void => {
-    const roomId = this.#roomId();
-
     for (const item of this.#timeline.items) {
       const reply = item.in_reply_to;
       if (!reply || reply.body !== null || reply.fallback !== null) continue;
@@ -828,7 +828,11 @@ export class Conversation {
 
       this.#requestedDetails.add(eventId);
       void this.#core.rpc.timeline
-        .fetchEventDetails({ room_id: roomId, event_id: eventId, thread_root: this.#threadRoot })
+        .fetchEventDetails({
+          room_id: this.#roomOf(item),
+          event_id: eventId,
+          thread_root: this.#threadRoot,
+        })
         .catch((error: unknown) => {
           console.debug('[sable room] reply details unavailable', error);
         });

@@ -30,8 +30,6 @@
   provideRoomScopes(roomScopes);
   provideRoomCosmetics(new RoomCosmetics(core));
   provideRoomMediaPreviews(new RoomMediaPreviews(() => null));
-  // The page hosts no MediaViewer of its own: a row hands the opened event
-  // to `MediaImage`, which looks the item up through this context.
   provideMediaViewerOpener(() => {});
   provideRoomAbbreviations(new RoomAbbreviations(core.rpc));
   provideSenderRoles(() => null);

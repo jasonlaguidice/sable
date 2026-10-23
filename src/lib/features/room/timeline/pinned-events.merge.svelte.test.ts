@@ -7,8 +7,8 @@ const B = '!b:example.org';
 
 /** A merged conversation reads its pins from every room it merges, not just one. */
 function pinsWith(
-  pinnedEvents = vi.fn(() => Promise.resolve<readonly string[]>([])),
-  setPinned = vi.fn(() => Promise.resolve<readonly string[]>([]))
+  pinnedEvents: PinnedEventCommands['pinnedEvents'] = vi.fn(() => Promise.resolve<string[]>([])),
+  setPinned: PinnedEventCommands['setPinned'] = vi.fn(() => Promise.resolve<string[]>([]))
 ): PinnedEvents {
   const commands: PinnedEventCommands = { pinnedEvents, setPinned };
   return new PinnedEvents(commands);

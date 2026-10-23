@@ -60,8 +60,8 @@ function setup(
   const core = { session: { user_id: userId }, media: {}, rpc } as unknown as CoreClient;
   const stub = {
     personas: [],
-    selectionFor: () => null,
-    disabledIn: () => false,
+    selectionFor: (_roomId: string) => null,
+    disabledIn: (_roomId: string) => false,
     select: () => Promise.resolve(),
     save: () => Promise.resolve(),
   };

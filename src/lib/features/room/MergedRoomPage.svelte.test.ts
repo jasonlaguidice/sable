@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { mount, tick, unmount } from 'svelte';
-import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, expect, test, vi, type Mock } from 'vitest';
 
 import type {
   MemberView,
@@ -32,6 +32,47 @@ const roomsFixture = vi.hoisted(() => ({
     return this.typing[roomId] ?? [];
   },
 }));
+
+// The page now loads members through `core.rpc.members.list`, which takes the
+// whole `{ room_id, memberships }` filter instead of a bare room id.
+function memberList(members: readonly (string | [string, string])[]): MemberView[] {
+  return members.map((one) => {
+    const [userId, displayName] = typeof one === 'string' ? [one, one] : one;
+    return {
+      user_id: userId,
+      display_name: displayName,
+      avatar_url: null,
+      power_level: 0,
+      membership: 'join',
+      member_ts: null,
+      kicked: false,
+      service: false,
+    };
+  });
+}
+
+function memberLists(byRoom: Record<string, readonly (string | [string, string])[]>): Mock {
+  return vi.fn((filter: { room_id: string; memberships: readonly string[] }) =>
+    Promise.resolve(memberList(byRoom[filter.room_id] ?? []))
+  );
+}
+
+// `GalleryItemView` carries no `id`, so each tile is spelled out in full.
+function galleryTile(name: string) {
+  return {
+    kind: 'image' as const,
+    filename: `${name}.png`,
+    caption: `${name}.png`,
+    source: `https://example.org/${name}.png`,
+    mime: 'image/png',
+    width: 800,
+    height: 600,
+    size: null,
+    blurhash: null,
+    thumbnail: null,
+    spoiler: null,
+  };
+}
 
 const coreStub = (() => {
   const stub = createCoreStub();
