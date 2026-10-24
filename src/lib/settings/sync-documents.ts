@@ -152,10 +152,7 @@ export function draftsDocumentFor(accountId: string): SyncedDocument {
 export function scheduledDocumentFor(accountId: string): SyncedDocument {
   return {
     eventType: SCHEDULED_ACCOUNT_DATA_TYPE,
-    // Specifically not implementing the gate here for settings sync under the
-    // premise that scheduled messages should sync across clients by default. In
-    // place but commented out. Delete along with this comment if agreed
-    // enabled: () => preferences.settingsSync,
+    // Not gated on settingsSync: queued messages sync across clients by default.
 
     snapshot: () => ({ content: { v: DOCUMENT_VERSION, scheduled: scheduledQueue(accountId) } }),
 
@@ -171,11 +168,7 @@ export function scheduledDocumentFor(accountId: string): SyncedDocument {
 
 export const mergedRoomsDocument: SyncedDocument = {
   eventType: MERGED_ROOMS_ACCOUNT_DATA_TYPE,
-  // Specifically not implementing the gate here for settings sync under the
-  // same premise as scheduledDocument above: a merge has no persistence
-  // outside account data, so it should sync by default. In place but
-  // commented out. Delete along with this comment if agreed
-  // enabled: () => preferences.settingsSync,
+  // Not gated on settingsSync: a merge has no persistence outside account data.
 
   snapshot: () => ({ content: { v: DOCUMENT_VERSION, merges: mergedRooms.merges } }),
 
