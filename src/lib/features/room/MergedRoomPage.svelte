@@ -15,6 +15,7 @@
   } from '#src/generated/protocol';
   import { i18n } from '#lib/i18n.js';
   import { useCoreClient } from '#lib/core/context.js';
+  import { setPageState } from '#lib/platform/page-state.js';
   import { usePersonaStore } from '#lib/personas/personas.svelte.js';
   import { markMergeRead, markMergeUnread, mergeHasUnread } from '#lib/features/merge/merge-actions.js';
   import { childEventBefore, childRoomIdForEvent } from '#lib/rooms/merge-event-lookup.js';
@@ -386,6 +387,22 @@
     if (!current.children.some((child) => child.roomId === requested)) return;
     lockedChildFor = key;
     pickTarget(requested);
+  });
+
+  // A notification tap arrives here through RoomOrForumPage.svelte's
+  // redirect, which carries the event id in page state. The feed focuses it
+  // once, then the id leaves page state so back and reload do not re-jump.
+  let landedEventId: string | null = null;
+  $effect(() => {
+    const id = mergeId;
+    const current = merge;
+    if (!current || openedFor !== id) return;
+    const notified = page.state.notified;
+    if (typeof notified !== 'string' || notified === '') return;
+    if (landedEventId === notified) return;
+    landedEventId = notified;
+    jumpToEvent(notified);
+    void setPageState({ ...page.state, notified: undefined }, true);
   });
 
   // Trigger 2 - a new inbound message while already open. No-op until the

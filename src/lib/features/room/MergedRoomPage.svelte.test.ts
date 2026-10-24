@@ -167,9 +167,15 @@ const coreStub = (() => {
 
 const activeMergedTimelineMock = vi.hoisted(() => vi.fn());
 const gotoSpy = vi.hoisted(() => vi.fn(() => Promise.resolve()));
+const setPageStateSpy = vi.hoisted(() =>
+  vi.fn((_state: App.PageState, _replace?: boolean) => Promise.resolve())
+);
 
 vi.mock('$app/state', () => ({ page: pageState }));
 vi.mock('$app/navigation', () => ({ goto: gotoSpy }));
+// `setPageState` only forwards to `goto` above, so the page's own page-state
+// write is watched on this spy instead.
+vi.mock('#lib/platform/page-state.js', () => ({ setPageState: setPageStateSpy }));
 // The viewer's back-button guard pushes history entries and closes on the
 // resulting pops, which jsdom never settles; it is covered by its own tests.
 vi.mock('#lib/platform/overlay-back.svelte.js', () => ({
@@ -245,7 +251,10 @@ import { withCounts } from '#lib/rooms/summary-fixtures.js';
 import { preferences } from '#lib/settings/preferences.svelte.js';
 
 import { roomSectionPath } from '#lib/rooms/permalink.js';
+import { TimelineWindow } from '#lib/timeline/timeline-window.js';
 import { withRowFields } from '#lib/features/room/timeline/row-fixtures.js';
+import { textDoc } from '#lib/features/composer/editor/serialize.js';
+import { writeDraft } from '#lib/composer/composer-drafts.svelte.js';
 
 import MergedRoomPageHarness from './MergedRoomPageHarness.test.svelte';
 
@@ -364,6 +373,7 @@ beforeEach(() => {
   activeMergedTimelineMock.mockReset();
   pageState.url = { pathname: '/direct', searchParams: new URLSearchParams() };
   pageState.params = {};
+  pageState.state = {};
   coreStub.markRead.mockClear();
   coreStub.pinnedEvents.mockClear();
   coreStub.roomMembers.mockReset();
@@ -1199,6 +1209,84 @@ test('an unrecognized `?child=` value (a stale or bogus link) is ignored', async
   await unmount(instance);
 });
 
+// --- A notification tap that lands inside the merge: RoomOrForumPage.svelte
+// redirects here with the event id in page state, which the feed focuses once
+// before the id leaves page state again.
+
+function feedFromChild(childRoomId: string, eventId: string): FakeTimeline {
+  const first = messageItem('a1');
+  const notified = messageItem(eventId.slice(1));
+  return fakeTimeline({
+    items: [first, notified],
+    itemRoomIds: new WeakMap<TimelineItemView, string>([
+      [first, '!a:example.org'],
+      [notified, childRoomId],
+    ]),
+    backwardPagination: 'end',
+  });
+}
+
+test('a notification tap focuses its event in the merged feed and clears the page state', async () => {
+  const mergeId = mergedRooms.createMerge(
+    'Jane Doe',
+    ['!a:example.org', '!b:example.org'],
+    '!a:example.org'
+  );
+  roomsFixture.rooms = [
+    room({ room_id: '!a:example.org', name: 'Telegram' }),
+    room({ room_id: '!b:example.org', name: 'Discord' }),
+  ];
+  // The redirect RoomOrForumPage issues for a hidden child room carries both
+  // the child as `?child=` and the tapped event as page state.
+  pageState.url = {
+    pathname: '/direct',
+    searchParams: new URLSearchParams({ child: '!b:example.org' }),
+  };
+  pageState.state = { notified: '$b1' };
+  activeMergedTimelineMock.mockReturnValue(fakeActive(feedFromChild('!b:example.org', '$b1')));
+  const jumps = vi.spyOn(TimelineWindow.prototype, 'jumpTo');
+
+  const instance = mount(MergedRoomPageHarness, { target: document.body, props: { mergeId } });
+  viewport();
+  await tick();
+  await runAnimationFrames();
+
+  // The windowing engine is asked to centre the notified event's own row,
+  // which is the only way the feed can bring the tapped message into view.
+  expect(jumps.mock.calls.some(([key]) => key?.includes('b1'))).toBe(true);
+  expect(document.querySelector('.message.highlighted')?.textContent).toContain('b1');
+
+  const [state, replace] = setPageStateSpy.mock.calls[0] ?? [];
+  expect(setPageStateSpy).toHaveBeenCalledTimes(1);
+  expect(state?.notified).toBeUndefined();
+  expect(replace).toBe(true);
+
+  await unmount(instance);
+});
+
+test('a merge opened without a notified event leaves the page state alone', async () => {
+  const mergeId = mergedRooms.createMerge(
+    'Jane Doe',
+    ['!a:example.org', '!b:example.org'],
+    '!a:example.org'
+  );
+  roomsFixture.rooms = [
+    room({ room_id: '!a:example.org', name: 'Telegram' }),
+    room({ room_id: '!b:example.org', name: 'Discord' }),
+  ];
+  activeMergedTimelineMock.mockReturnValue(fakeActive(feedFromChild('!b:example.org', '$b1')));
+
+  const instance = mount(MergedRoomPageHarness, { target: document.body, props: { mergeId } });
+  viewport();
+  await tick();
+  await runAnimationFrames();
+
+  expect(setPageStateSpy).not.toHaveBeenCalled();
+  expect(document.querySelector('.message.highlighted')).toBeNull();
+
+  await unmount(instance);
+});
+
 test('the header menu button opens the room-info panel', async () => {
   const mergeId = mergedRooms.createMerge(
     'Jane Doe',
@@ -1347,8 +1435,7 @@ async function pickTargetNamed(name: string): Promise<void> {
     ?.click();
 }
 
-// TODO: re-express against the core-model draft store (draftScope=mergeId); composer-drafts.svelte.ts was removed upstream
-test.skip("the composer's encryption follows the active target room", async () => {
+test("the composer's encryption follows the active target room", async () => {
   const mergeId = mergedRooms.createMerge(
     'Jane Doe',
     ['!a:example.org', '!b:example.org'],
@@ -1360,13 +1447,19 @@ test.skip("the composer's encryption follows the active target room", async () =
   ];
   activeMergedTimelineMock.mockReturnValue(fakeActive(fakeTimeline()));
 
+  // A draft for the whole merge, keyed by its merge id, so the composer has
+  // something to schedule and the send button answers the schedule gesture.
+  writeDraft(mergeId, { doc: textDoc('later').toJSON(), staged: [], nextStagedId: 0 });
+
   const instance = mount(MergedRoomPageHarness, { target: document.body, props: { mergeId } });
   await tick();
+  await runAnimationFrames();
 
   const send = document.querySelector('.composer-dock .composer-send');
   if (!(send instanceof HTMLButtonElement)) throw new Error('send button not found');
   send.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
   await tick();
+  await runAnimationFrames();
 
   const encryptedNote = 'This room is encrypted, so the message waits in your account data';
   expect(document.body.textContent).toContain('Schedule this message');

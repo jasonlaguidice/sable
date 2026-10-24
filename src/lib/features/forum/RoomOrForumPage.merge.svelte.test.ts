@@ -25,7 +25,7 @@ vi.mock('$app/paths', () => ({
 vi.mock('$app/state', () => import('#lib/test-support/app-state.js'));
 vi.mock('$app/navigation', () => import('#lib/test-support/app-navigation.js'));
 
-import { visit } from '#lib/test-support/app-state.js';
+import { page, visit } from '#lib/test-support/app-state.js';
 import { goto } from '#lib/test-support/app-navigation.js';
 
 vi.mock('#lib/i18n.js', () => import('#lib/test-support/i18n.js'));
@@ -139,6 +139,49 @@ test('a hidden child room is redirected to its merge, naming the child', async (
   });
   // Nothing renders while that redirect is pending: the child never flashes.
   expect(rendered).toEqual([]);
+  instance.unmount();
+});
+
+// A notification tap names the event it landed on through page state, and
+// the redirect has to hand that id to the merged page.
+test('a redirect from a notified child keeps carrying the notified event', async () => {
+  const mergeId = mergedRooms.createMerge(
+    'Jane Doe',
+    ['!a:example.org', '!b:example.org'],
+    '!a:example.org'
+  );
+
+  page.state.notified = '$ev1';
+  visit('/direct/!b:example.org', { roomId: '!b:example.org' });
+  const instance = render(RoomOrForumPage);
+  await settle();
+
+  expect(goto).toHaveBeenCalledOnce();
+  expect(goto).toHaveBeenCalledWith(`/direct/${mergeId}?child=%21b%3Aexample.org`, {
+    replace: true,
+    state: { notified: '$ev1' },
+  });
+  instance.unmount();
+});
+
+// Only the notified event id travels with the redirect: an unnotified one
+// hands over no page state at all.
+test('a redirect without a notified event carries no event state', async () => {
+  const mergeId = mergedRooms.createMerge(
+    'Jane Doe',
+    ['!a:example.org', '!b:example.org'],
+    '!a:example.org'
+  );
+
+  page.state.overlay = 0;
+  visit('/direct/!b:example.org', { roomId: '!b:example.org' });
+  const instance = render(RoomOrForumPage);
+  await settle();
+
+  expect(goto).toHaveBeenCalledOnce();
+  expect(goto).toHaveBeenCalledWith(`/direct/${mergeId}?child=%21b%3Aexample.org`, {
+    replace: true,
+  });
   instance.unmount();
 });
 

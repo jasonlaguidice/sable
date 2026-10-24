@@ -42,11 +42,16 @@
     const child = roomId;
     if (target === null) return;
 
-    // Dropping events for now due to complexity (and, for example, a link
-    // to a message in a DM will probably never come from somewhere else)
+    // A notification tap hands the event id over as page state, which the
+    // merged page lands the feed on. Other event links are not carried over.
     const query = new URLSearchParams({ child });
+    const notified = page.state.notified;
+    // Sibling state (a drawer or an open overlay) belongs to the child room's
+    // own route, so only the event id travels to the merge.
+    const options =
+      typeof notified === 'string' ? { replace: true, state: { notified } } : { replace: true };
     // eslint-disable-next-line svelte/no-navigation-without-resolve -- mergePath() resolves the route itself
-    void goto(`${mergePath(target)}?${query.toString()}`, { replace: true });
+    void goto(`${mergePath(target)}?${query.toString()}`, options);
   });
 
   $effect(() => {
