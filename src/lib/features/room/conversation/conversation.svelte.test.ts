@@ -803,7 +803,7 @@ function scheduling() {
   return new Conversation({
     core,
     personas: { list: [] } as unknown as PersonaStore,
-    timeline: { items: [] } as unknown as RoomTimeline,
+    timeline: { items: [] },
     roomId: () => ROOM,
     encrypted: () => true,
   });
@@ -852,7 +852,7 @@ function rescheduling(
   const conversation = new Conversation({
     core,
     personas: { list: [] } as unknown as PersonaStore,
-    timeline: { items: [] } as unknown as RoomTimeline,
+    timeline: { items: [] },
     roomId: () => ROOM,
   });
 

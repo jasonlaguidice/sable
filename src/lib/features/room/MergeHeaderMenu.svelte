@@ -23,14 +23,14 @@
   let open = $state(false);
 </script>
 
-<ActionMenu bind:open label={i18n.t('room.menuMoreOptions')} class="room-options-menu">
+<ActionMenu bind:open label={i18n.t('common.moreOptions')} class="room-options-menu">
   {#snippet trigger({ props })}
     <IconButton
       {...props}
       class="room-menu-button selection-open"
       variant="ghost"
       size="small"
-      label={i18n.t('room.menuMoreOptions')}
+      label={i18n.t('common.moreOptions')}
     >
       <DotsThreeVerticalIcon weight={open ? 'fill' : 'regular'} />
     </IconButton>

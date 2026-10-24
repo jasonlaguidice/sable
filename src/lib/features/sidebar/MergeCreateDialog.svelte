@@ -103,7 +103,7 @@
     {/if}
 
     <div class="actions">
-      <Button variant="ghost" onclick={close}>{i18n.t('room.leaveCancel')}</Button>
+      <Button variant="ghost" onclick={close}>{i18n.t('common.cancel')}</Button>
       <Button disabled={selected.length === 0} onclick={apply}>
         {i18n.t('room.mergeCreateApply', { count: selected.length })}
       </Button>

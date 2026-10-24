@@ -118,7 +118,7 @@ function roomNames(): string[] {
 
 function rowNamed(name: string): HTMLElement | undefined {
   return Array.from(document.querySelectorAll<HTMLElement>('.room-row')).find((node) =>
-    node.textContent?.includes(name)
+    node.textContent.includes(name)
   );
 }
 
@@ -132,7 +132,7 @@ const user = userEvent.setup();
 
 async function openMenu(name: string): Promise<void> {
   const row = Array.from(document.querySelectorAll('.room-row')).find((node) =>
-    node.textContent?.includes(name)
+    node.textContent.includes(name)
   );
   if (!row) throw new Error(`no row named ${name}`);
   await user.pointer({ keys: '[MouseRight]', target: row });
@@ -280,7 +280,7 @@ test("a merge row takes the merge's own avatar, falling back to its initials", a
   mergedRooms.createMerge('Zed Bridge', ['!a:example.org', '!b:example.org'], '!a:example.org');
 
   const instance = await mountNav();
-  expect(rowNamed('Zed Bridge')?.querySelector('.avatar-root')?.textContent?.trim()).toBe('Z');
+  expect(rowNamed('Zed Bridge')?.querySelector('.avatar-root')?.textContent.trim()).toBe('Z');
   instance.unmount();
 });
 

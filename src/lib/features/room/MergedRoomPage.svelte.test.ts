@@ -5,7 +5,7 @@ import { join } from 'node:path';
 
 import userEvent from '@testing-library/user-event';
 import { mount, tick, unmount } from 'svelte';
-import { afterEach, beforeEach, expect, test, vi, type Mock } from 'vitest';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
 import type {
   MemberView,
@@ -33,30 +33,6 @@ const roomsFixture = vi.hoisted(() => ({
     return this.typing[roomId] ?? [];
   },
 }));
-
-// The page now loads members through `core.rpc.members.list`, which takes the
-// whole `{ room_id, memberships }` filter instead of a bare room id.
-function memberList(members: readonly (string | [string, string])[]): MemberView[] {
-  return members.map((one) => {
-    const [userId, displayName] = typeof one === 'string' ? [one, one] : one;
-    return {
-      user_id: userId,
-      display_name: displayName,
-      avatar_url: null,
-      power_level: 0,
-      membership: 'join',
-      member_ts: null,
-      kicked: false,
-      service: false,
-    };
-  });
-}
-
-function memberLists(byRoom: Record<string, readonly (string | [string, string])[]>): Mock {
-  return vi.fn((filter: { room_id: string; memberships: readonly string[] }) =>
-    Promise.resolve(memberList(byRoom[filter.room_id] ?? []))
-  );
-}
 
 // `GalleryItemView` carries no `id`, so each tile is spelled out in full.
 function galleryTile(name: string) {
@@ -170,7 +146,7 @@ const coreStub = (() => {
   });
   Object.assign(rpc.timeline, {
     markRead: vi.fn((p: Params) =>
-      coreStub.markRead(text(p.room_id), orNull(p.event_id), (p.private_receipt as boolean) ?? false)
+      coreStub.markRead(text(p.room_id), orNull(p.event_id), p.private_receipt)
     ),
     markUnread: vi.fn((p: Params) =>
       coreStub.markUnread(text(p.room_id), orNull(p.read_marker))
@@ -295,7 +271,7 @@ function room(overrides: Partial<RoomListItemView>): RoomListItemView {
     latest_event: null,
     ...overrides,
     notifying: overrides.notifying ?? overrides.unread ?? 0,
-  } as RoomListItemView);
+  });
 }
 
 function messageItem(id: string): TimelineItemView {

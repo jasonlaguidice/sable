@@ -139,10 +139,6 @@ function badgeText(selector: string): string | null {
   return document.querySelector(selector)?.querySelector('.unread-badge')?.textContent ?? null;
 }
 
-function roomNames(): string[] {
-  return [...document.querySelectorAll('.room-row .room-name')].map((node) => node.textContent);
-}
-
 test('a merge takes one rail entry, linking to the merge rather than to its children', async () => {
   const mergeId = mergedRooms.createMerge(
     'Bob',

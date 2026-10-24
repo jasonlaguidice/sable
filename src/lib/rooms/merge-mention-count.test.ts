@@ -34,7 +34,7 @@ function room(overrides: Partial<RoomListItemView>): RoomListItemView {
     latest_event: null,
     ...overrides,
     notifying: overrides.notifying ?? overrides.unread ?? 0,
-  } as RoomListItemView);
+  });
 }
 
 function merges(notifications: Merge['notifications']): Record<string, Merge> {

@@ -5,7 +5,7 @@ import type { NotificationModeView, RoomListItemView } from '#src/generated/prot
 import { applyMergeMode, joinedMergeChildren, mergeUnread } from './merge-unread.js';
 import type { Merge } from './merged-rooms.svelte.js';
 import { withCounts } from './summary-fixtures.js';
-import { roomUnread, type RoomUnread } from './unread.js';
+import { roomUnread } from './unread.js';
 
 function room(overrides: Partial<RoomListItemView>): RoomListItemView {
   return withCounts({
@@ -34,7 +34,7 @@ function room(overrides: Partial<RoomListItemView>): RoomListItemView {
     latest_event: null,
     ...overrides,
     notifying: overrides.notifying ?? overrides.unread ?? 0,
-  } as RoomListItemView);
+  });
 }
 
 function merge(

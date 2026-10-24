@@ -114,7 +114,7 @@ function room(
     marked_unread: false,
     latest_event: { timestamp: 1 } as RoomListItemView['latest_event'],
     ...overrides,
-  } as RoomListItemView);
+  });
 }
 
 // The menu renders into a portal, so its rows are looked up by text rather
@@ -123,7 +123,7 @@ function room(
 function anyItem(text: string): HTMLElement | undefined {
   return Array.from(
     document.querySelectorAll<HTMLElement>('[role="menu"] .menu-item, .action-menu-rows .menu-item')
-  ).find((item) => item.textContent?.trim().endsWith(text));
+  ).find((item) => item.textContent.trim().endsWith(text));
 }
 
 function must<T>(value: T | null | undefined): T {
@@ -281,7 +281,7 @@ test.skip('a DM row merges it with the rooms picked in the create dialog', async
   const mergeWith = anyItem('room.menuMergeWith');
   expect(mergeWith).toBeDefined();
 
-  fireEvent.click(must(mergeWith));
+  await fireEvent.click(must(mergeWith));
 
   await vi.waitFor(
     () => {
@@ -317,7 +317,7 @@ test.skip('a merged row dissolves itself from its own settings dialog', async ()
   const settings = anyItem('room.menuMergeSettings');
   expect(settings).toBeDefined();
 
-  fireEvent.click(must(settings));
+  await fireEvent.click(must(settings));
 
   await vi.waitFor(
     () => {
@@ -329,7 +329,7 @@ test.skip('a merged row dissolves itself from its own settings dialog', async ()
   const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
   if (!dialog) throw new Error('the merge settings did not open');
   const dissolve = Array.from(dialog.querySelectorAll<HTMLButtonElement>('button')).find(
-    (button) => button.textContent?.trim() === 'mergeInfo.dissolve'
+    (button) => button.textContent.trim() === 'mergeInfo.dissolve'
   );
   expect(dissolve).toBeDefined();
 
@@ -343,7 +343,7 @@ test.skip('a merged row dissolves itself from its own settings dialog', async ()
   );
 
   const confirm = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
-    (button) => button.textContent?.trim() === 'mergeInfo.dissolveConfirm'
+    (button) => button.textContent.trim() === 'mergeInfo.dissolveConfirm'
   );
   expect(confirm).toBeDefined();
 

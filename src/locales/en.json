@@ -422,6 +422,8 @@
     "pinsUnreadable": "This message could not be loaded.",
     "pinDenied": "You don’t have permission to pin messages in this room.",
     "menuMarkUnread": "Mark as unread",
+    "menuMergeWith": "Merge with…",
+    "menuMergeSettings": "Merge settings",
     "menuInvite": "Invite",
     "menuJumpToTime": "Jump to time",
     "inviteTitle": "Invite",

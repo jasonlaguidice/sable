@@ -82,7 +82,7 @@ function room(overrides: Partial<RoomListItemView> & { room_id: string }): RoomL
     marked_unread: false,
     latest_event: { timestamp: 1 } as RoomListItemView['latest_event'],
     ...overrides,
-  } as RoomListItemView);
+  });
 }
 
 async function settle(): Promise<void> {

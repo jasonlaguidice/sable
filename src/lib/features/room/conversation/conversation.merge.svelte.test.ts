@@ -60,15 +60,14 @@ function setup(
   const core = { session: { user_id: userId }, media: {}, rpc } as unknown as CoreClient;
   const stub = {
     personas: [],
-    selectionFor: (_roomId: string) => null,
+    selectionFor: (_roomId: string) => undefined,
     disabledIn: (_roomId: string) => false,
     select: () => Promise.resolve(),
     save: () => Promise.resolve(),
   };
   const personas = {
     ...stub,
-    associationFor: (id: string) =>
-      stub.disabledIn(id) ? false : (stub.selectionFor(id) ?? undefined),
+    associationFor: (id: string) => (stub.disabledIn(id) ? false : undefined),
   } as unknown as PersonaStore;
   const timeline = { items, aggregations: [], subscriptionId: 7 } as unknown as RoomTimeline;
 
@@ -209,8 +208,10 @@ test('the newest message from me is found in any room, and only mine', () => {
     everyItemElsewhere
   );
 
+  const latestItem: unknown = expect.objectContaining({ event_id: '$mine-latest' });
+
   expect(mine.conversation.lastOwnMessage()).toEqual({
-    item: expect.objectContaining({ event_id: '$mine-latest' }),
+    item: latestItem,
     itemId: '$mine-latest',
     body: 'Latest',
     html: '<p>Latest</p>',

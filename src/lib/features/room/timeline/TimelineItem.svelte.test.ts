@@ -2051,7 +2051,7 @@ test('a merged-timeline message shows its source room icon', async () => {
 });
 
 test('flags an encrypted source room explicitly', async () => {
-  const instance = render(TimelineItemHarness, {
+  render(TimelineItemHarness, {
     props: {
       core,
       item: {

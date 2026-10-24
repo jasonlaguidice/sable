@@ -37,7 +37,7 @@ function room(
     marked_unread: false,
     latest_event: { timestamp: 1 } as RoomListItemView['latest_event'],
     ...overrides,
-  } as RoomListItemView);
+  });
 }
 
 const merges: Record<string, Merge> = {
@@ -78,7 +78,7 @@ test('marking an open merge read marks every child read', () => {
 
   markConversationRead('merge1', rooms, merges, { markRead });
 
-  expect(markRead.mock.calls.map(([params]) => params?.room_id)).toEqual([
+  expect(markRead.mock.calls.map(([params]) => params.room_id)).toEqual([
     '!a:example.org',
     '!b:example.org',
   ]);
@@ -91,5 +91,5 @@ test('marking an open room read marks only that room', () => {
 
   markConversationRead('!c:example.org', rooms, merges, { markRead });
 
-  expect(markRead.mock.calls.map(([params]) => params?.room_id)).toEqual(['!c:example.org']);
+  expect(markRead.mock.calls.map(([params]) => params.room_id)).toEqual(['!c:example.org']);
 });

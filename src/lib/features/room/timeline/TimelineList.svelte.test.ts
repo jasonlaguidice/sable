@@ -2935,19 +2935,6 @@ test('a room covered by the settings dialog is not read', async () => {
   expect(await readsWhileSettings(true)).not.toHaveBeenCalled();
 });
 
-async function openMenu(element: Element | null | undefined): Promise<void> {
-  if (!element) throw new Error('nothing to open a menu on');
-  await userEvent.pointer({ keys: '[MouseRight]', target: element });
-}
-
-function dialog(): HTMLElement | null {
-  return document.querySelector<HTMLElement>('[role="dialog"]');
-}
-
-function menuLabels(): string[] {
-  return screen.getAllByRole('menuitem').map((row) => (row.textContent ?? '').trim());
-}
-
 async function openSource(message: Element | null | undefined): Promise<void> {
   if (!message) throw new Error('message row not rendered');
   message.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));

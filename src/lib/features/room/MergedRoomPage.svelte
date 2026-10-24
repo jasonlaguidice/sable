@@ -626,7 +626,7 @@
         class="search-button"
         variant="ghost"
         size="small"
-        label={i18n.t('search.open')}
+        label={i18n.t('common.searchMessages')}
         onclick={openSearch}
       >
         <MagnifyingGlassIcon />

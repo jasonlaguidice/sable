@@ -39,7 +39,7 @@ function room(overrides: Partial<RoomListItemView> = {}): RoomListItemView {
     marked_unread: false,
     latest_event: null,
     ...overrides,
-  } as RoomListItemView);
+  });
 }
 
 function merge(overrides: Partial<Pick<Merge, 'children'>> = {}): Pick<Merge, 'children'> {

@@ -47,7 +47,7 @@ function makeRoom(overrides: Partial<RoomListItemView>): RoomListItemView {
     marked_unread: false,
     latest_event: null,
     ...overrides,
-  } as RoomListItemView);
+  });
 }
 
 const fromRoom = makeRoom({ room_id: '!from:example.org', name: 'From Room', is_direct: true });
@@ -209,7 +209,7 @@ test('cancel closes without calling onCreate', async () => {
   await tick();
 
   const cancel = Array.from(document.querySelectorAll<HTMLButtonElement>('.actions button')).find(
-    (button) => button.textContent.includes('room.leaveCancel')
+    (button) => button.textContent.includes('common.cancel')
   );
   cancel?.click();
   await tick();
