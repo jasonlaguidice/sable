@@ -1,5 +1,69 @@
 # Sable Changelog
 
+## 2.1.6 (2026-10-23)
+
+### Fixes
+
+* Install Binaryen automatically for FOSS Android builds.
+* Fix Android incoming calls ignoring silent mode and make background call alerts repeat (#1309).
+* Fix the missing unread dot in the Electron Linux tray (#1315).
+* Enable PipeWire camera support by default on Linux in the Electron app (#468).
+* Fix raw HTML in notifications from Element's rich text editor (#1320).
+* Add an optional macOS App Sandbox build with Hardened Runtime (#1306).
+* Open Matrix links in Sable, including room joins and direct chats with confirmation. Register the matrix: scheme in native builds and support matrix.to links in Android's supported-link settings.
+* Block external images in messages to prevent IP address leaks.
+* Wrap room notification option labels to avoid a missing text-node crash (#1319).
+* Restore screen-share audio selection on Windows build 20348+: share one app or system audio, excluding Sable (#1316).
+
+* Open iOS registration and account settings in the app. Fix account deletion for OAuth providers such as matrix.org.
+
+## 2.1.5 (2026-10-22)
+
+### Fixes
+
+* Added reply button in the reactions view
+* Clear deafen state when a call ends so the next call uses the lobby microphone setting.
+* Fix long messages extending under the composer's expand button on iOS.
+* Keep a custom profile name colour legible on a tinted profile card in the dark theme.
+* Update desktop and web dependencies and fix certificate trust vulnerabilities.
+* Allow dots in sticker and emote shortcodes.
+* Update the emoji picker to Emoji 18 with refreshed labels and shortcodes.
+* Fix Flatpak startup by extracting the app to the correct directory.
+* Add a toggle to omit original event metadata when forwarding a message. Existing forwards retain their metadata as required by MSC4553.
+* Keep custom emoji as images when placed inside inline code in plain-text mode.
+* Keep role tag colours legible on every theme, whatever the name colour correction is set to.
+* Fix the login Tab order so the password field comes before the forgot-password link.
+* Use the selected per-message profile for polls, locations, galleries, reactions, gestures, bot commands, forwards, scheduled messages, and notification replies.
+* Open the native file dialog for profile pictures, banners, avatars and emoji uploads in the desktop and mobile apps.
+* Give every incoming message its own alert on desktop and web push instead of replacing a room's notification.
+* Keep inline code hidden inside spoilers when composing and editing messages.
+* Remember the desktop window's size, position, maximized and full screen state across restarts.
+
+## 2.1.4 (2026-10-21)
+
+### Fixes
+
+* Allow messages with a file, video or audio attachment to be edited, by editing their caption.
+* Open the native file dialog for attachments and exports in the Electron app, rather than the browser's.
+* Fixed launch crash on Windows.
+* Install the Linux app as `sable` again, so the deb, the rpm and the AUR packages put `/usr/bin/sable` back in `PATH`.
+* Add Windows tray support.
+
+## 2.1.3 (2026-10-21)
+
+### Fixes
+
+* Allow messages with a file, video or audio attachment to be edited, by editing their caption.
+* Open the native file dialog for attachments and exports in the Electron app, rather than the browser's.
+* Install the Linux app as `sable` again, so the deb, the rpm and the AUR packages put `/usr/bin/sable` back in `PATH`.
+
+## 2.1.2 (2026-10-21)
+
+### Fixes
+
+* Fixed launch crash on Windows.
+* Add Windows tray support.
+
 ## 2.1.1 (2026-10-21)
 
 ### Fixes

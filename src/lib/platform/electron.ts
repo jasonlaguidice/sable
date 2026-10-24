@@ -1,4 +1,5 @@
 import type { UpdateChannel, WebRtcIpPolicy } from '#lib/settings/preferences.svelte.js';
+import type { PickedFile, PickFilesRequest, SaveFileRequest } from './file-dialog-types';
 import type { ScreenAudioChoice } from './screen-audio-stream';
 import type { ScreenAudioListing } from './screen-audio-types';
 import type { DesktopWindowSettings, DesktopWindowState } from './window-decorations';
@@ -19,20 +20,27 @@ export interface ScreenShareCandidate {
 
 export interface ElectronBridge {
   platform: string;
+  screenAudioAvailable: boolean;
+  setTrayUnread(unread: boolean): Promise<void>;
   applyWindowSettings(settings: DesktopWindowSettings): Promise<DesktopWindowState | null>;
   minimizeWindow(): void;
   toggleMaximizeWindow(): void;
   closeWindow(): void;
   isWindowMaximized(): Promise<boolean>;
   onWindowMaximized(callback: (maximized: boolean) => void): () => void;
+  onWindowHiddenToTray(callback: () => void): () => void;
   applySettings(settings: ElectronSettings): void;
   setTelemetryConsent(enabled: boolean): void;
   takeDeepLinks(): Promise<string[]>;
   onDeepLinks(callback: (urls: string[]) => void): () => void;
   screenAudioApps(): Promise<ScreenAudioListing>;
   startScreenAudio(selection: Exclude<ScreenAudioChoice, { kind: 'none' }>): Promise<string>;
+  startScreenAudioStream(selection: Exclude<ScreenAudioChoice, { kind: 'none' }>): Promise<void>;
+  onScreenAudioFrames(callback: (data: ArrayBuffer) => void): () => void;
   stopScreenAudio(): Promise<void>;
   unmuteScreenAudio(): Promise<void>;
+  pickFiles(request: PickFilesRequest): Promise<PickedFile[] | null>;
+  saveFile(request: SaveFileRequest): Promise<{ path: string } | null>;
   checkForUpdate(): Promise<{ version: string; notes: string | undefined } | null>;
   downloadUpdate(onProgress: (percent: number) => void): Promise<void>;
   installUpdate(): Promise<void>;

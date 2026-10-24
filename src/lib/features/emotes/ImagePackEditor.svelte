@@ -10,6 +10,7 @@
   import { useCoreClient } from '#lib/core/context.js';
   import { i18n } from '#lib/i18n.js';
   import { pickFiles } from '#lib/platform/files.js';
+  import { nativeFilePicker } from '#lib/platform/native-file-picker.js';
   import MediaImage from '#lib/ui/MediaImage.svelte';
   import Alert from '#lib/ui/primitives/Alert.svelte';
   import Button from '#lib/ui/primitives/Button.svelte';
@@ -339,6 +340,7 @@
           </Button>
           <input
             bind:this={avatarInput}
+            use:nativeFilePicker
             class="file-input"
             type="file"
             accept="image/*"
@@ -398,6 +400,34 @@
     title={i18n.t('emotes.images')}
     description={i18n.t('emotes.imageCount', { count: current.images.length })}
   >
+    {#if canEdit}
+      <div class="settings-form">
+        <div class="inline">
+          <TextInput
+            bind:value={shortcode}
+            placeholder={i18n.t('emotes.shortcodePlaceholder')}
+            aria-label={i18n.t('emotes.shortcode')}
+          />
+          <Button disabled={busy} onclick={() => imageInput?.click()}>
+            {i18n.t('emotes.upload')}
+          </Button>
+        </div>
+        <input
+          bind:this={imageInput}
+          use:nativeFilePicker
+          class="file-input"
+          type="file"
+          accept="image/*"
+          multiple
+          tabindex="-1"
+          aria-hidden="true"
+          onchange={(event) => {
+            void addImages(event);
+          }}
+        />
+      </div>
+    {/if}
+
     {#if current.images.length > 0}
       <ul class="settings-rows">
         {#each current.images as image (image.shortcode)}
@@ -488,33 +518,6 @@
       </ul>
     {:else}
       <p class="status settings-form">{i18n.t('emotes.noImages')}</p>
-    {/if}
-
-    {#if canEdit}
-      <div class="settings-form">
-        <div class="inline">
-          <TextInput
-            bind:value={shortcode}
-            placeholder={i18n.t('emotes.shortcodePlaceholder')}
-            aria-label={i18n.t('emotes.shortcode')}
-          />
-          <Button disabled={busy} onclick={() => imageInput?.click()}>
-            {i18n.t('emotes.upload')}
-          </Button>
-        </div>
-        <input
-          bind:this={imageInput}
-          class="file-input"
-          type="file"
-          accept="image/*"
-          multiple
-          tabindex="-1"
-          aria-hidden="true"
-          onchange={(event) => {
-            void addImages(event);
-          }}
-        />
-      </div>
     {/if}
   </SettingsSection>
 

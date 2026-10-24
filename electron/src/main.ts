@@ -6,11 +6,10 @@ import {
   ipcMain,
   Menu,
   protocol,
+  screen,
   session,
   shell,
   systemPreferences,
-  Tray,
-  nativeImage,
   utilityProcess,
   webContents,
   type DesktopCapturerSource,
@@ -21,27 +20,47 @@ import {
 } from 'electron';
 import { createReadStream } from 'node:fs';
 import { readFile, stat, writeFile } from 'node:fs/promises';
-import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
-import { extname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { Readable } from 'node:stream';
+import { cspHeader, inlineScripts } from '../../scripts/build/csp.mjs';
 
+import type {
+  PickedFile,
+  PickFilesRequest,
+  SaveFileRequest,
+} from '../../src/lib/platform/file-dialog-types';
+
+import { deepLinksIn, deepLinkSchemes } from './deep-links';
 import { claimSchemes } from './linux-schemes';
+import { openExternal, originOf } from './navigation';
 import { enforcePermissions } from './permissions';
+import { writeDownload } from './downloads';
 import * as screenAudio from './screen-audio';
+import { available as screenAudioAvailable } from './audiofox';
+import { screenShareStreams } from './screen-share';
 import { initSentry, setTelemetryConsent } from './sentry';
 import { readSettings, sanitize } from './settings';
 import { ignoreBrokenPipes } from './stdio';
 import { importTauriConfig } from './tauri-import';
-import { registerUpdater, setUpdateChannel } from './updater';
+import { DesktopTray, hideToTray } from './tray';
+import { registerUpdater, setUpdateChannel, supportsAutoUpdate } from './updater';
+import {
+  MIN_HEIGHT,
+  MIN_WIDTH,
+  readWindowState,
+  windowStateOnScreen,
+  writeWindowState,
+} from './window-state';
 
 declare const __SABLE_CSP__: Record<string, string>;
 declare const __SABLE_IDENTIFIER__: string;
 
+ignoreBrokenPipes([process.stdout, process.stderr]);
+
 const IDENTIFIER = process.env.SABLE_IDENTIFIER ?? __SABLE_IDENTIFIER__;
 const SCHEME = 'sable-app';
-const DEEP_LINK_SCHEMES =
-  IDENTIFIER === 'moe.sable.client' ? ['moe.sable.app', 'sable'] : ['moe.sable.next'];
+const DEEP_LINK_SCHEMES = deepLinkSchemes(IDENTIFIER);
 const APP_ORIGIN = `${SCHEME}://app`;
 const PANIC_MARKER = 'SABLE_CORE_PANIC ';
 
@@ -58,21 +77,24 @@ function xdgDataHome(): string {
 
 const dataDir = join(isLinux ? xdgDataHome() : app.getPath('appData'), IDENTIFIER);
 app.setPath('userData', join(app.getPath('appData'), `${IDENTIFIER}.electron`));
-importTauriConfig(
-  [
-    join(
-      process.env.XDG_CONFIG_HOME && isAbsolute(process.env.XDG_CONFIG_HOME)
-        ? process.env.XDG_CONFIG_HOME
-        : join(homedir(), '.config'),
-      IDENTIFIER
-    ),
-    join(app.getPath('appData'), IDENTIFIER),
-  ],
-  app.getPath('userData')
-);
+if (!process.mas) {
+  importTauriConfig(
+    [
+      join(
+        process.env.XDG_CONFIG_HOME && isAbsolute(process.env.XDG_CONFIG_HOME)
+          ? process.env.XDG_CONFIG_HOME
+          : join(homedir(), '.config'),
+        IDENTIFIER
+      ),
+      join(app.getPath('appData'), IDENTIFIER),
+    ],
+    app.getPath('userData')
+  );
+}
 initSentry(app.getPath('userData'));
 const settingsPath = join(app.getPath('userData'), 'settings.json');
 let settings = readSettings(settingsPath);
+const windowStatePath = join(app.getPath('userData'), 'window-state.json');
 
 function setFeatures(enable: string[], disable: string[]): void {
   const read = (name: string) =>
@@ -93,23 +115,24 @@ function setFeatures(enable: string[], disable: string[]): void {
 }
 
 if (!settings.hardwareAcceleration) app.disableHardwareAcceleration();
-setFeatures(
-  isLinux && settings.hardwareAcceleration && settings.hardwareVideoAcceleration
-    ? [
-        'AcceleratedVideoDecodeLinuxGL',
-        'AcceleratedVideoDecodeLinuxZeroCopyGL',
-        'AcceleratedVideoEncoder',
-      ]
-    : [],
-  isLinux ? ['WaylandWpColorManagerV1'] : []
-);
+const enabledFeatures = isLinux ? ['WebRtcPipeWireCamera'] : [];
+if (isLinux && settings.hardwareAcceleration && settings.hardwareVideoAcceleration) {
+  enabledFeatures.push(
+    'AcceleratedVideoDecodeLinuxGL',
+    'AcceleratedVideoDecodeLinuxZeroCopyGL',
+    'AcceleratedVideoEncoder'
+  );
+}
+setFeatures(enabledFeatures, isLinux ? ['WaylandWpColorManagerV1'] : []);
 if (!settings.smoothScrolling) app.commandLine.appendSwitch('disable-smooth-scrolling');
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
-ignoreBrokenPipes([process.stdout, process.stderr]);
-
 if (process.platform !== 'darwin') Menu.setApplicationMenu(null);
-if (process.platform === 'win32') app.setAppUserModelId('moe.sable.next.electron');
+if (process.platform === 'win32') {
+  app.setAppUserModelId(
+    IDENTIFIER === 'moe.sable.client' ? 'moe.sable.client' : 'moe.sable.next.electron'
+  );
+}
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -125,11 +148,6 @@ protocol.registerSchemesAsPrivileged([
   },
 ]);
 
-function originOf(url: string): string {
-  const { protocol: scheme, host } = new URL(url);
-  return `${scheme}//${host}`;
-}
-
 const appOrigin = devUrl ? originOf(devUrl) : APP_ORIGIN;
 
 function isAppUrl(url: string | undefined): boolean {
@@ -140,30 +158,13 @@ function isAppFrame(frame: WebFrameMain | null | undefined): boolean {
   return frame?.origin === appOrigin;
 }
 
-function openExternal(url: string): void {
-  const { protocol: scheme } = new URL(url);
-  if (['http:', 'https:', 'mailto:', 'tel:'].includes(scheme)) void shell.openExternal(url);
-}
-
-function policy(inlineScripts: string[] = []): string {
-  const directives = { ...__SABLE_CSP__ };
-  const hashes = inlineScripts.map(
-    (script) => `'sha256-${createHash('sha256').update(script).digest('base64')}'`
-  );
-  directives['script-src'] = [directives['script-src'], ...hashes].join(' ');
-  return Object.entries(directives)
-    .map(([directive, sources]) => `${directive} ${sources}`)
-    .join('; ');
-}
-
 const pagePolicies = new Map<string, string>();
 
 async function pagePolicy(file: string): Promise<string> {
   const cached = pagePolicies.get(file);
   if (cached) return cached;
   const html = await readFile(file, 'utf8');
-  const scripts = [...html.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)];
-  const computed = policy(scripts.map(([, body]) => body));
+  const computed = cspHeader(__SABLE_CSP__, inlineScripts(html));
   pagePolicies.set(file, computed);
   return computed;
 }
@@ -197,17 +198,32 @@ async function serveApp(request: Request): Promise<Response> {
 
   const headers = new Headers({
     'Content-Type': CONTENT_TYPES[extname(target)] ?? 'application/octet-stream',
-    'Content-Security-Policy': target.endsWith('.html') ? await pagePolicy(target) : policy(),
+    'Content-Security-Policy': target.endsWith('.html')
+      ? await pagePolicy(target)
+      : cspHeader(__SABLE_CSP__),
   });
   // Not `net.fetch`: one network loader per module exhausts Chromium's pool on first load.
   return new Response(Readable.toWeb(createReadStream(target)) as ReadableStream, { headers });
 }
 
 let mainWindow: BrowserWindow | null = null;
-let tray: Tray | null = null;
 let core: UtilityProcess | null = null;
 let quitting = false;
 let pageListening = false;
+let savedWindowState = readWindowState(windowStatePath);
+
+function rememberWindowState(window: BrowserWindow): void {
+  if (window.isDestroyed()) return;
+  savedWindowState = {
+    ...window.getNormalBounds(),
+    maximized: window.isMaximized(),
+    fullscreen: window.isFullScreen(),
+  };
+}
+
+function persistWindowState(): void {
+  if (savedWindowState) writeWindowState(windowStatePath, savedWindowState);
+}
 
 interface DesktopWindowSettings {
   closeToTray: boolean;
@@ -222,44 +238,17 @@ let desktopWindowSettings: DesktopWindowSettings = {
 };
 
 function showMainWindow(): void {
-  if (!mainWindow) return;
-  if (mainWindow.isMinimized()) mainWindow.restore();
-  mainWindow.show();
-  mainWindow.focus();
+  desktopTray.showWindow();
 }
 
 function trayIconPath(): string {
+  const extension = process.platform === 'win32' ? 'ico' : 'png';
   return app.isPackaged
-    ? join(process.resourcesPath, 'sable-tray.png')
-    : join(app.getAppPath(), '../src-tauri/icons/icon.png');
+    ? join(process.resourcesPath, `sable-tray.${extension}`)
+    : join(app.getAppPath(), `../src-tauri/icons/icon.${extension}`);
 }
 
-function updateTray(show: boolean): boolean {
-  if (!isLinux) return false;
-  if (!show) {
-    tray?.destroy();
-    tray = null;
-    return false;
-  }
-  if (tray) return true;
-
-  const icon = nativeImage.createFromPath(trayIconPath());
-  if (icon.isEmpty()) {
-    console.error('[sable tray] could not load the tray icon', trayIconPath());
-    return false;
-  }
-  tray = new Tray(icon);
-  tray.setToolTip('Sable');
-  tray.setContextMenu(
-    Menu.buildFromTemplate([
-      { label: 'Show Sable', click: showMainWindow },
-      { type: 'separator' },
-      { role: 'quit' },
-    ])
-  );
-  tray.on('click', showMainWindow);
-  return true;
-}
+const desktopTray = new DesktopTray(trayIconPath(), () => mainWindow);
 
 function sanitizeDesktopWindowSettings(value: unknown): DesktopWindowSettings {
   const stored = (typeof value === 'object' && value !== null ? value : {}) as Record<
@@ -284,19 +273,12 @@ function setCustomTitleBar(custom: boolean): void {
   if (!mainWindow || mainWindow.isDestroyed()) return;
 
   const previous = mainWindow;
-  const bounds = previous.getBounds();
-  const maximized = previous.isMaximized();
+  rememberWindowState(previous);
   mainWindow = createWindow();
-  mainWindow.setBounds(bounds);
-  if (maximized) mainWindow.maximize();
   previous.destroy();
 }
 
-function deepLinksIn(argv: string[]): string[] {
-  return argv.filter((arg) => DEEP_LINK_SCHEMES.some((scheme) => arg.startsWith(`${scheme}:`)));
-}
-
-const pendingDeepLinks = deepLinksIn(process.argv);
+const pendingDeepLinks = deepLinksIn(process.argv, DEEP_LINK_SCHEMES);
 
 function deliverDeepLinks(urls: string[]): void {
   if (urls.length === 0) return;
@@ -315,8 +297,13 @@ ipcMain.on('sable-deep-links-listening', (event) => {
 function startCore(): UtilityProcess {
   const child = utilityProcess.fork(join(__dirname, 'core-host.cjs'), [], {
     serviceName: 'Sable Core',
-    stdio: ['ignore', 'inherit', 'pipe'],
+    // Explorer launches on Windows have no stdout handle for Chromium to inherit.
+    stdio: ['ignore', 'pipe', 'pipe'],
     env: { ...process.env, SABLE_DATA_DIR: dataDir },
+  });
+
+  child.stdout?.on('data', (chunk: Buffer) => {
+    process.stdout.write(chunk);
   });
 
   let panic: string | undefined;
@@ -360,11 +347,16 @@ ipcMain.on('sable-telemetry-consent', (event, enabled: unknown) => {
   setTelemetryConsent(enabled);
 });
 
+ipcMain.handle('sable-tray-unread', (event, unread: unknown) => {
+  if (!isAppFrame(event.senderFrame) || typeof unread !== 'boolean') return;
+  desktopTray.setUnread(unread);
+});
+
 ipcMain.handle('sable-apply-window-settings', (event, value: unknown) => {
   if (!isAppFrame(event.senderFrame)) return null;
   desktopWindowSettings = sanitizeDesktopWindowSettings(value);
   setCustomTitleBar(isCustomTitleBarRequested(value));
-  return { trayAvailable: updateTray(desktopWindowSettings.showSystemTrayIcon) };
+  return { trayAvailable: desktopTray.update(desktopWindowSettings.showSystemTrayIcon) };
 });
 
 function windowOf(event: IpcMainEvent | IpcMainInvokeEvent): BrowserWindow | null {
@@ -388,11 +380,18 @@ ipcMain.on('sable-core-connect', (event) => {
 });
 
 function createWindow(): BrowserWindow {
+  const restored = savedWindowState
+    ? windowStateOnScreen(
+        savedWindowState,
+        screen.getAllDisplays().map((display) => display.workArea)
+      )
+    : undefined;
   const window = new BrowserWindow({
-    width: 1280,
-    height: 800,
-    minWidth: 400,
-    minHeight: 500,
+    width: restored?.width ?? 1280,
+    height: restored?.height ?? 800,
+    ...(restored ? { x: restored.x, y: restored.y } : {}),
+    minWidth: MIN_WIDTH,
+    minHeight: MIN_HEIGHT,
     show: false,
     autoHideMenuBar: true,
     ...(settings.customTitleBar &&
@@ -401,21 +400,36 @@ function createWindow(): BrowserWindow {
       preload: join(__dirname, 'preload.cjs'),
       sandbox: true,
       contextIsolation: true,
+      additionalArguments: [
+        ...(supportsAutoUpdate() ? [] : ['--sable-disable-auto-update']),
+        ...(screenAudioAvailable ? ['--sable-screen-audio'] : []),
+      ],
     },
   });
 
+  const remember = () => {
+    rememberWindowState(window);
+  };
+  window.on('move', remember);
+  window.on('resize', remember);
+
   window.once('ready-to-show', () => {
+    if (restored?.fullscreen) window.setFullScreen(true);
+    else if (restored?.maximized) window.maximize();
     window.show();
   });
   window.on('closed', () => {
     if (mainWindow !== window) return;
+    screenAudio.stop();
     mainWindow = null;
     pageListening = false;
   });
   window.on('close', (event) => {
-    if (!quitting && desktopWindowSettings.closeToTray && tray) {
+    rememberWindowState(window);
+    persistWindowState();
+    if (!quitting && desktopWindowSettings.closeToTray && desktopTray.available) {
       event.preventDefault();
-      window.hide();
+      hideToTray(window);
     }
   });
   const reportMaximized = () => {
@@ -424,8 +438,8 @@ function createWindow(): BrowserWindow {
   window.on('maximize', reportMaximized);
   window.on('unmaximize', reportMaximized);
   window.on('minimize', () => {
-    if (!quitting && desktopWindowSettings.minimizeToTray && tray) {
-      window.hide();
+    if (!quitting && desktopWindowSettings.minimizeToTray && desktopTray.available) {
+      hideToTray(window);
     }
   });
   window.webContents.on('before-input-event', (event, input) => {
@@ -443,6 +457,9 @@ function createWindow(): BrowserWindow {
   window.webContents.on('did-navigate', () => {
     pageListening = false;
     cancelPicks();
+    screenAudio.stop();
+  });
+  window.webContents.on('render-process-gone', () => {
     screenAudio.stop();
   });
   window.webContents.setWindowOpenHandler(({ url }) => {
@@ -477,12 +494,62 @@ ipcMain.handle('sable-screen-audio-start', (event, selection: unknown) => {
   return screenAudio.start(selection);
 });
 
+ipcMain.handle('sable-screen-audio-stream-start', (event, selection: unknown) => {
+  if (!isAppFrame(event.senderFrame) || !screenAudioAvailable)
+    throw new Error('screen audio is unavailable');
+  return screenAudio.startStream(selection, (data) => {
+    if (!event.sender.isDestroyed() && isAppFrame(event.senderFrame))
+      event.sender.send('sable-screen-audio-frames', data);
+  });
+});
+
 ipcMain.handle('sable-screen-audio-stop', (event) => {
   if (isAppFrame(event.senderFrame)) screenAudio.stop();
 });
 
 ipcMain.handle('sable-screen-audio-unmute', (event) => {
   if (isAppFrame(event.senderFrame)) screenAudio.unmute();
+});
+
+ipcMain.handle('sable-pick-files', async (event, request: unknown) => {
+  if (!isAppFrame(event.senderFrame)) return null;
+  const { filters, multiple } = (request ?? {}) as Partial<PickFilesRequest>;
+  const window = BrowserWindow.fromWebContents(event.sender);
+  const properties: ('openFile' | 'multiSelections')[] = multiple
+    ? ['openFile', 'multiSelections']
+    : ['openFile'];
+  const options = { properties, filters };
+  const { canceled, filePaths } = window
+    ? await dialog.showOpenDialog(window, options)
+    : await dialog.showOpenDialog(options);
+  if (canceled) return [];
+
+  const picked: PickedFile[] = [];
+  for (const filePath of filePaths) {
+    picked.push({ name: basename(filePath), bytes: new Uint8Array(await readFile(filePath)) });
+  }
+  return picked;
+});
+
+ipcMain.handle('sable-save-file', async (event, request: unknown) => {
+  if (!isAppFrame(event.senderFrame)) return null;
+  const { name, bytes, filters, askLocation } = (request ?? {}) as Partial<SaveFileRequest>;
+  if (typeof name !== 'string' || !(bytes instanceof Uint8Array)) return null;
+
+  const window = BrowserWindow.fromWebContents(event.sender);
+  if (!askLocation) {
+    const path = await writeDownload(app.getPath('downloads'), name, bytes);
+    return { path };
+  }
+
+  const options = { defaultPath: name, filters };
+  const { canceled, filePath } = window
+    ? await dialog.showSaveDialog(window, options)
+    : await dialog.showSaveDialog(options);
+  if (canceled) return null;
+
+  await writeFile(filePath, bytes);
+  return { path: filePath };
 });
 
 function cancelPicks(): void {
@@ -545,7 +612,7 @@ function registerScreenShare(): void {
     }
     void chooseShareSource().then(
       (source) => {
-        callback(source ? { video: source } : null);
+        callback(source ? screenShareStreams(source, request.audioRequested) : null);
       },
       (error: unknown) => {
         console.error('[sable screen share] could not select a source', error);
@@ -570,22 +637,26 @@ if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
   app.on('second-instance', (_event, argv) => {
-    deliverDeepLinks(deepLinksIn(argv));
-    if (!mainWindow) return;
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.show();
-    mainWindow.focus();
+    deliverDeepLinks(deepLinksIn(argv, DEEP_LINK_SCHEMES));
+    if (!mainWindow && app.isReady()) mainWindow = createWindow();
+    showMainWindow();
   });
 
   app.on('open-url', (event, url) => {
     event.preventDefault();
-    deliverDeepLinks([url]);
+    const urls = deepLinksIn([url], DEEP_LINK_SCHEMES);
+    if (urls.length === 0) return;
+    deliverDeepLinks(urls);
+    if (!mainWindow && app.isReady()) mainWindow = createWindow();
+    showMainWindow();
   });
 
   app.on('before-quit', () => {
     quitting = true;
-    tray?.destroy();
-    tray = null;
+    screenAudio.stop();
+    if (mainWindow && !mainWindow.isDestroyed()) rememberWindowState(mainWindow);
+    persistWindowState();
+    desktopTray.destroy();
   });
 
   app.on('window-all-closed', () => {
@@ -599,7 +670,7 @@ if (!app.requestSingleInstanceLock()) {
 
   void app.whenReady().then(() => {
     registerDeepLinks();
-    updateTray(desktopWindowSettings.showSystemTrayIcon);
+    desktopTray.update(desktopWindowSettings.showSystemTrayIcon);
     core = startCore();
     protocol.handle(SCHEME, serveApp);
     enforcePermissions(

@@ -469,15 +469,6 @@ export function createWebTransport(open: () => CoreConnection = openSharedWorker
       await request<null>((id) => ({ id, forget: { source } }));
     },
 
-    // A browser decodes what it advertises, so nothing here should ask.
-    videoStreamMime() {
-      return Promise.reject(new CoreError({ code: 'unsupported' }));
-    },
-
-    streamVideo() {
-      return Promise.reject(new CoreError({ code: 'unsupported' }));
-    },
-
     async sendAttachment({
       roomId,
       filename,
@@ -528,6 +519,7 @@ export function createWebTransport(open: () => CoreConnection = openSharedWorker
       inReplyTo,
       silentReply,
       threadRoot,
+      persona,
     }) {
       const transfer = attachments.map((attachment) => attachment.bytes.buffer);
       await request<null>(
@@ -543,6 +535,7 @@ export function createWebTransport(open: () => CoreConnection = openSharedWorker
             inReplyTo: inReplyTo ?? null,
             silentReply: silentReply ?? false,
             threadRoot: threadRoot ?? null,
+            persona: persona ?? null,
           },
         }),
         transfer

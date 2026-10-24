@@ -221,7 +221,12 @@ vi.mock('#lib/rooms/merged-timeline.svelte.js', () => ({
   activeMergedTimeline: activeMergedTimelineMock,
 }));
 vi.mock('#lib/personas/personas.svelte.js', () => ({
-  usePersonaStore: () => ({ personas: [], load: () => Promise.resolve() }),
+  usePersonaStore: () => ({
+    personas: [],
+    load: () => Promise.resolve(),
+    selectionFor: () => null,
+    associationFor: () => undefined,
+  }),
 }));
 // `Bookmarks` (`bookmarks.svelte.js`) is normally provided by the real
 // `(app)/+layout.svelte`, not mounted here, so stub the module instead of

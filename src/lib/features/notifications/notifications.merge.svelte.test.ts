@@ -37,7 +37,6 @@ import { withCounts } from "#lib/rooms/summary-fixtures.js";
 import { preferences } from "#lib/settings/preferences.svelte.js";
 
 import { NotificationCenter } from "./notifications.svelte";
-import { roomTag } from "./tag";
 
 class FakeNotification {
   static permission: NotificationPermission = "granted";
@@ -160,7 +159,7 @@ function center(): NotificationCenter {
   return notifications;
 }
 
-test("a child's message is posted as its merge, under the merge name, tag and icon", async () => {
+test("a child's message is posted as its merge, under the merge name and icon", async () => {
   mergedRooms.replace({ [MERGE_ID]: merge() });
   const notifications = center();
   notifications.retireRead([
@@ -175,7 +174,6 @@ test("a child's message is posted as its merge, under the merge name, tag and ic
   });
   const posted = FakeNotification.instances[0];
   expect(posted.title).toBe("Jane Doe");
-  expect(posted.options.tag).toBe(roomTag("@me:example.org", MERGE_ID));
   expect(posted.options.icon).toBe("mocked-icon-url");
 });
 
@@ -191,7 +189,7 @@ test("a merge with no listed primary child keeps the fallback icon", async () =>
   expect(FakeNotification.instances[0].options.icon).toBe("/favicon.png");
 });
 
-test("messages from two children of one merge share a single conversation", async () => {
+test("messages from two children of one merge are each posted under the merge name", async () => {
   mergedRooms.replace({ [MERGE_ID]: merge() });
   const notifications = center();
 
@@ -209,8 +207,7 @@ test("messages from two children of one merge share a single conversation", asyn
 
   const [first, second] = FakeNotification.instances;
   expect(second.title).toBe("Jane Doe");
-  expect(second.options.tag).toBe(first.options.tag);
-  expect(second.options.body).toContain("from telegram");
+  expect(first.options.body).toContain("from telegram");
   expect(second.options.body).toContain("from discord");
 });
 
@@ -299,7 +296,7 @@ test("opening a merge retires its shared alert with the same batch", async () =>
   expect(closed).toHaveBeenCalledOnce();
 });
 
-test("a room outside any merge keeps its own name, tag and avatar", async () => {
+test("a room outside any merge keeps its own name and avatar", async () => {
   mergedRooms.replace({ [MERGE_ID]: merge() });
   const notifications = center();
 
@@ -312,10 +309,6 @@ test("a room outside any merge keeps its own name, tag and avatar", async () => 
   });
   const posted = FakeNotification.instances[0];
   expect(posted.title).toBe("Some Room");
-  expect(posted.options.tag).toBe(
-    roomTag("@me:example.org", "!unrelated:example.org"),
-  );
-  expect(posted.options.tag).not.toBe(roomTag("@me:example.org", MERGE_ID));
   expect(mocks.retire).not.toHaveBeenCalled();
 });
 

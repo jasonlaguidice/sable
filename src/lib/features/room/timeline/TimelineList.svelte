@@ -14,6 +14,7 @@
     TimelineItemView,
   } from '#src/generated/protocol';
   import { i18n } from '#lib/i18n.js';
+  import { dismissKeyboardOnScroll } from '#lib/platform/keyboard.js';
   import { windowActivity } from '#lib/platform/window-activity.js';
   import { childCumulativeReadBy } from '#lib/features/merge/merge-read-receipts.js';
   import type { TimelineSnapshot } from '#lib/rooms/timeline.svelte.js';
@@ -1200,6 +1201,7 @@
         {@attach mountWindow}
         {@attach userScrollMarker}
         {@attach scrollLock(scrollLocked || menuOpen)}
+        {@attach dismissKeyboardOnScroll}
         role="log"
         aria-live="off"
       >

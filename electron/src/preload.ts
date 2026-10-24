@@ -1,4 +1,9 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
+import type {
+  PickedFile,
+  PickFilesRequest,
+  SaveFileRequest,
+} from '../../src/lib/platform/file-dialog-types';
 import type { ScreenAudioListing } from '../../src/lib/platform/screen-audio-types';
 
 interface ScreenShareCandidate {
@@ -11,6 +16,11 @@ type ScreenSharePick = (sources: ScreenShareCandidate[]) => Promise<string | nul
 
 let screenSharePick: ScreenSharePick | null = null;
 
+contextBridge.exposeInMainWorld(
+  '__SABLE_AUTO_UPDATE__',
+  !process.argv.includes('--sable-disable-auto-update')
+);
+
 ipcRenderer.on('sable-pick-screen', (_event, request: number, sources: ScreenShareCandidate[]) => {
   const pick = screenSharePick ?? (() => Promise.resolve(null));
   void pick(sources)
@@ -22,6 +32,9 @@ ipcRenderer.on('sable-pick-screen', (_event, request: number, sources: ScreenSha
 
 contextBridge.exposeInMainWorld('sableElectron', {
   platform: process.platform,
+  screenAudioAvailable: process.argv.includes('--sable-screen-audio'),
+  setTrayUnread: (unread: boolean) =>
+    ipcRenderer.invoke('sable-tray-unread', unread) as Promise<void>,
   applyWindowSettings: (settings: unknown) =>
     ipcRenderer.invoke('sable-apply-window-settings', settings) as Promise<{
       trayAvailable: boolean;
@@ -36,6 +49,15 @@ contextBridge.exposeInMainWorld('sableElectron', {
     ipcRenderer.send('sable-window-close');
   },
   isWindowMaximized: () => ipcRenderer.invoke('sable-window-is-maximized') as Promise<boolean>,
+  onWindowHiddenToTray: (callback: () => void) => {
+    const listener = () => {
+      callback();
+    };
+    ipcRenderer.on('sable-window-hidden-to-tray', listener);
+    return () => {
+      ipcRenderer.removeListener('sable-window-hidden-to-tray', listener);
+    };
+  },
   onWindowMaximized: (callback: (maximized: boolean) => void) => {
     const listener = (_event: IpcRendererEvent, maximized: boolean) => {
       callback(maximized);
@@ -66,8 +88,23 @@ contextBridge.exposeInMainWorld('sableElectron', {
     ipcRenderer.invoke('sable-screen-audio-apps') as Promise<ScreenAudioListing>,
   startScreenAudio: (selection: unknown) =>
     ipcRenderer.invoke('sable-screen-audio-start', selection) as Promise<string>,
+  startScreenAudioStream: (selection: unknown) =>
+    ipcRenderer.invoke('sable-screen-audio-stream-start', selection) as Promise<void>,
+  onScreenAudioFrames: (callback: (data: ArrayBuffer) => void) => {
+    const listener = (_event: IpcRendererEvent, data: Uint8Array) => {
+      callback(new Uint8Array(data).buffer);
+    };
+    ipcRenderer.on('sable-screen-audio-frames', listener);
+    return () => {
+      ipcRenderer.removeListener('sable-screen-audio-frames', listener);
+    };
+  },
   stopScreenAudio: () => ipcRenderer.invoke('sable-screen-audio-stop') as Promise<void>,
   unmuteScreenAudio: () => ipcRenderer.invoke('sable-screen-audio-unmute') as Promise<void>,
+  pickFiles: (request: PickFilesRequest) =>
+    ipcRenderer.invoke('sable-pick-files', request) as Promise<PickedFile[] | null>,
+  saveFile: (request: SaveFileRequest) =>
+    ipcRenderer.invoke('sable-save-file', request) as Promise<{ path: string } | null>,
   checkForUpdate: () =>
     ipcRenderer.invoke('sable-update-check') as Promise<{
       version: string;

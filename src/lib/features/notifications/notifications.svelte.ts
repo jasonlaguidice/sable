@@ -10,12 +10,10 @@ import { hasUnread, roomNotifications, type RoomUnread } from '#lib/rooms/unread
 import { preferences } from '#lib/settings/preferences.svelte.js';
 import { loadMediaUrl } from '#lib/ui/media-url.js';
 
-import { appendLine, type ConversationLine, summarise } from './conversation';
 import { parsePushPayload, webPushValidation } from '#lib/notifications/push-payload.js';
-import { enabled, line, tag, title } from './present';
+import { body, enabled, title } from './present';
 import { retireReadAlerts, retireRoomAlerts } from './retire';
 import { playNotificationSound } from './sound';
-import { roomTag } from './tag';
 
 export const settingsChanges = $state({ version: 0 });
 
@@ -43,8 +41,7 @@ export class NotificationCenter {
   private readonly unread = new Set<string>();
   private readonly retired = new Set<string>();
   private readonly invites = new Map<string, boolean>();
-  private readonly conversations = new Map<string, ConversationLine[]>();
-  private readonly presented = new Map<string, Notification>();
+  private readonly presented = new Map<string, Notification[]>();
   /* eslint-enable svelte/prefer-svelte-reactivity */
 
   start(core: CoreClient, open: OpenRoom): void {
@@ -96,7 +93,6 @@ export class NotificationCenter {
     this.unread.clear();
     this.retired.clear();
     this.invites.clear();
-    this.conversations.clear();
     this.presented.clear();
   }
 
@@ -184,7 +180,6 @@ export class NotificationCenter {
     this.unread.delete(roomId);
     this.retired.add(roomId);
     this.invites.delete(roomId);
-    this.conversations.delete(roomId);
   }
 
   private retire(roomId: string): void {
@@ -202,8 +197,7 @@ export class NotificationCenter {
         (child) => child.roomId !== roomId && this.unread.has(child.roomId)
       );
       if (siblingUnread) continue;
-      this.conversations.delete(mergeId);
-      this.presented.get(mergeId)?.close();
+      for (const notification of [...(this.presented.get(mergeId) ?? [])]) notification.close();
       this.presented.delete(mergeId);
     }
   }
@@ -212,11 +206,12 @@ export class NotificationCenter {
     if (roomIds.length === 0) return;
     for (const roomId of roomIds) {
       this.forget(roomId);
-      this.presented.get(roomId)?.close();
+      const shown = this.presented.get(roomId);
+      if (shown === undefined) continue;
+      for (const notification of [...shown]) notification.close();
       this.presented.delete(roomId);
     }
     this.dismissMergeAlerts(roomIds);
-
 
     const userId = this.client?.session?.user_id;
     if (userId === undefined) return;
@@ -242,10 +237,6 @@ export class NotificationCenter {
     if (merge?.notifications === 'mute') return;
     if (merge?.notifications === 'mentions' && !view.mention) return;
 
-    const standing = this.conversations.get(key) ?? [];
-    const lines = appendLine(standing, line(view));
-    this.conversations.set(key, lines);
-
     const allowed = soundsAllowed();
     const chime = view.noisy !== false && preferences.notificationSounds && allowed;
     recordDebugLog('debug', 'notification', 'sound', chime ? 'chime' : 'silent', {
@@ -266,7 +257,7 @@ export class NotificationCenter {
       return;
     }
 
-    void this.show(view, lines, merge, key);
+    void this.show(view, merge, key);
   }
 
   private retirePush(raw: string): void {
@@ -305,7 +296,6 @@ export class NotificationCenter {
 
   private async show(
     view: NotificationView,
-    lines: readonly ConversationLine[],
     merge: { name: string; primary: string } | null,
     key: string
   ): Promise<void> {
@@ -315,8 +305,7 @@ export class NotificationCenter {
 
     const heading = merge ? merge.name : title(view);
     const options = {
-      body: summarise(lines),
-      tag: merge ? roomTag(view.user_id, key) : tag(view),
+      body: body(view),
       icon: merge ? await this.mergeAvatar(core, merge) : await avatar(core, view),
       silent: true,
     };
@@ -337,11 +326,14 @@ export class NotificationCenter {
       // Still the real child room/event: the router redirects a hidden child to its merge.
       open(view.room_id, view.event_id);
     });
+    const shown = this.presented.get(key) ?? [];
+    shown.push(notification);
     notification.addEventListener('close', () => {
-      if (this.presented.get(key) === notification) this.presented.delete(key);
+      const index = shown.indexOf(notification);
+      if (index !== -1) shown.splice(index, 1);
+      if (shown.length === 0 && this.presented.get(key) === shown) this.presented.delete(key);
     });
-
-    this.presented.set(key, notification);
+    this.presented.set(key, shown);
   }
 
   private async mergeAvatar(

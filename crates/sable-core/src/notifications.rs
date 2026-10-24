@@ -279,13 +279,14 @@ async fn saved_push_account(
     let mut account = push_account(&accounts, user_id, device_id).cloned()?;
     let logins = crate::credentials::LoginTokens::new(store_dir);
     let (account_id, device_id) = (account.account_id.clone(), device_id.to_owned());
-    // Until the app first moves them into a file, a registry still holds the tokens.
-    if let Some(tokens) = tokio::task::spawn_blocking(move || logins.load(&account_id, &device_id))
-        .await
-        .ok()?
-    {
-        account.session.credentials.set_tokens(tokens);
-    }
+    let embedded = account.session.credentials.tokens();
+    let (tokens, _) = tokio::task::spawn_blocking(move || {
+        logins.read_or_migrate(&account_id, &device_id, &embedded)
+    })
+    .await
+    .ok()?
+    .ok()?;
+    account.session.credentials.set_tokens(tokens);
     Some(account)
 }
 
@@ -395,9 +396,13 @@ fn install_push_session_callbacks(client: &Client, base_store: &str, account: &P
         let logins = crate::credentials::LoginTokens::new(base_store);
         let (account_id, device_id) = (account.account_id.clone(), device_id.clone());
         move |_: Client| {
-            logins
-                .load(&account_id, &device_id)
-                .ok_or_else(|| "this login has no saved tokens".into())
+            let tokens = logins
+                .read(&account_id, &device_id)?
+                .ok_or("this login has no saved tokens")?;
+            if tokens.access_token.is_empty() {
+                return Err("saved login access token is empty".into());
+            }
+            Ok(tokens)
         }
     };
     let save = {
@@ -733,6 +738,17 @@ impl PushSession {
         let Some(room) = self.host.client().get_room(&self.room_id) else {
             return false;
         };
+        let profile = match self
+            .host
+            .retry(|| crate::personas::notification_profile(self.host.client(), &self.room_id))
+            .await
+        {
+            Ok(profile) => profile,
+            Err(error) => {
+                tracing::warn!("notification reply profile unavailable: {error}");
+                return false;
+            }
+        };
         let content = crate::outgoing::message_content(
             text.to_owned(),
             None,
@@ -740,12 +756,18 @@ impl PushSession {
             Vec::new(),
             false,
         );
+        let Ok(mut content) = serde_json::to_value(content) else {
+            return false;
+        };
+        if let Some(profile) = profile.as_ref() {
+            crate::personas::stamp_profile(&mut content, profile);
+        }
         let transaction = matrix_sdk::ruma::OwnedTransactionId::from(transaction_id);
         let sent = self
             .host
             .retry(|| {
-                room.send(content.clone())
-                    .with_transaction_id(transaction.clone())
+                room.send_raw("m.room.message", content.clone())
+                    .with_transaction_id(&transaction)
                     .into_future()
             })
             .await;
@@ -1772,6 +1794,7 @@ mod tests {
         server.mock_versions().ok().mount().await;
         let account = saved_login(&server, data_dir.path()).await;
         let core = core_of(data_dir.path());
+        core.accounts().await.unwrap();
         let lease = crate::session::store_lease(&account.store_id).await;
         let client = core.saved_account_client(&account, &lease).await.unwrap();
         drop(lease);
@@ -2599,47 +2622,83 @@ mod tests {
         use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
         use matrix_sdk::ruma::events::receipt::ReceiptThread;
 
-        let fixture = ColdFixture::new("reply", media_room(None), None).await;
-        mount_notified_event(&fixture, None).await;
-        fixture
-            .server
-            .mock_room_state_encryption()
-            .expect_access_token("test-token")
-            .plain()
-            .mount()
-            .await;
-        wiremock::Mock::given(wiremock::matchers::method("PUT"))
-            .and(wiremock::matchers::path_regex(
-                r"^/_matrix/client/v3/rooms/.*/send/m\.room\.message/reply-1$",
-            ))
-            .and(wiremock::matchers::body_partial_json(
-                json!({"msgtype": "m.text", "body": "on my way"}),
-            ))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200).set_body_json(json!({"event_id": "$reply"})),
-            )
-            .expect(1)
-            .mount(fixture.server.server())
-            .await;
-        fixture
-            .server
-            .mock_send_receipt(ReceiptType::Read)
-            .expect_access_token("test-token")
-            .match_thread(ReceiptThread::Main)
-            .match_event_id(event_id!("$notified"))
-            .ok()
-            .expect(1)
-            .mount()
-            .await;
+        for selected in [false, true] {
+            let fixture =
+                ColdFixture::new(&format!("reply-{selected}"), media_room(None), None).await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path_regex(r"/account_data/"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(404)
+                        .set_body_json(json!({"errcode": "M_NOT_FOUND", "error": "not found"})),
+                )
+                .with_priority(10)
+                .mount(fixture.server.server())
+                .await;
+            let mut expected = json!({"msgtype": "m.text", "body": "on my way"});
+            if selected {
+                for (event_type, content) in [
+                    (
+                        "fyi.cisnt.permessageprofile.roomassociation",
+                        json!({"associations": {COLD_ROOM: {"profileId": "kris"}}}),
+                    ),
+                    (
+                        "fi.mau.msc4461.per_message_profiles.v3",
+                        json!({"profiles": [{"id": "kris", "displayname": "Kris"}]}),
+                    ),
+                ] {
+                    wiremock::Mock::given(wiremock::matchers::method("GET"))
+                        .and(wiremock::matchers::path_regex(format!(
+                            "/account_data/{}$",
+                            event_type.replace('.', "\\.")
+                        )))
+                        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(content))
+                        .mount(fixture.server.server())
+                        .await;
+                }
+                expected[crate::personas::PER_MESSAGE_PROFILE] =
+                    json!({"id": "kris", "displayname": "Kris"});
+            }
+            mount_notified_event(&fixture, None).await;
+            fixture
+                .server
+                .mock_room_state_encryption()
+                .expect_access_token("test-token")
+                .plain()
+                .mount()
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("PUT"))
+                .and(wiremock::matchers::path_regex(
+                    r"^/_matrix/client/v3/rooms/.*/send/m\.room\.message/reply-1$",
+                ))
+                .and(wiremock::matchers::body_partial_json(expected))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(json!({"event_id": "$reply"})),
+                )
+                .expect(1)
+                .mount(fixture.server.server())
+                .await;
+            fixture
+                .server
+                .mock_send_receipt(ReceiptType::Read)
+                .expect_access_token("test-token")
+                .match_thread(ReceiptThread::Main)
+                .match_event_id(event_id!("$notified"))
+                .ok()
+                .expect(1)
+                .mount()
+                .await;
 
-        assert!(
-            session(&fixture)
-                .await
-                .reply("on my way", "reply-1", "$notified", false,)
-                .await
-        );
+            assert!(
+                session(&fixture)
+                    .await
+                    .reply("on my way", "reply-1", "$notified", false,)
+                    .await,
+                "selected={selected}"
+            );
 
-        tokio::fs::remove_dir_all(&fixture.data_dir).await.unwrap();
+            tokio::fs::remove_dir_all(&fixture.data_dir).await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -2711,10 +2770,11 @@ mod tests {
                 .unwrap();
         let account = &accounts.accounts[0];
         crate::credentials::LoginTokens::new(store_dir)
-            .load(
+            .read(
                 &account.account_id,
                 &account.session.credentials.device_id(),
             )
+            .unwrap()
             .unwrap_or_else(|| account.session.credentials.tokens())
             .refresh_token
             .unwrap()
@@ -2766,6 +2826,51 @@ mod tests {
             })))
             .mount(server.server())
             .await;
+    }
+
+    #[tokio::test]
+    async fn a_cold_push_never_uses_embedded_tokens_when_the_login_file_is_corrupt() {
+        let server = MatrixMockServer::new().await;
+        server.mock_versions().ok().mount().await;
+        let persisted = oauth_session(&server);
+        let (data_dir, store_dir, store) =
+            seeded_cold_store(&persisted, "cold-push-corrupt-tokens").await;
+        let saved = store.load().await.unwrap().unwrap();
+        let logins = crate::credentials::LoginTokens::new(&store_dir);
+        let repaired = matrix_sdk::SessionTokens {
+            access_token: "repaired-access".to_owned(),
+            refresh_token: Some("repaired-refresh".to_owned()),
+        };
+        logins.save("a1", OAUTH_DEVICE, &repaired).unwrap();
+        let path = std::fs::read_dir(store_dir.join("credentials"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        std::fs::write(&path, b"corrupt tokens").unwrap();
+        let requests = server.server().received_requests().await.unwrap().len();
+
+        assert!(
+            restore_push_client(&store_dir, OAUTH_USER, OAUTH_DEVICE)
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            server.server().received_requests().await.unwrap().len(),
+            requests
+        );
+        assert_eq!(store.load().await.unwrap().unwrap(), saved);
+        assert_eq!(std::fs::read(path).unwrap(), b"corrupt tokens");
+
+        logins.save("a1", OAUTH_DEVICE, &repaired).unwrap();
+        let client = restore_push_client(&store_dir, OAUTH_USER, OAUTH_DEVICE)
+            .await
+            .unwrap();
+        assert_eq!(client.session_tokens().unwrap(), repaired);
+        assert_eq!(store.load().await.unwrap().unwrap(), saved);
+        drop(client);
+        tokio::fs::remove_dir_all(data_dir).await.unwrap();
     }
 
     #[tokio::test]

@@ -516,9 +516,9 @@ pub struct SearchMetricsView {
     #[cfg_attr(feature = "typegen", specta(type = specta_typescript::Number))]
     pub memory_budget: usize,
     #[cfg_attr(feature = "typegen", specta(type = specta_typescript::Number))]
-    pub disk_bytes: usize,
+    pub disk_bytes: u64,
     #[cfg_attr(feature = "typegen", specta(type = specta_typescript::Number))]
-    pub disk_budget: usize,
+    pub disk_budget: u64,
     #[cfg_attr(feature = "typegen", specta(type = specta_typescript::Number))]
     pub rooms_joined: usize,
     #[cfg_attr(feature = "typegen", specta(type = specta_typescript::Number))]
@@ -1133,6 +1133,10 @@ pub struct ForwardedView {
     pub room_id: Option<OwnedRoomId>,
     #[cfg_attr(feature = "typegen", specta(type = Option<String>))]
     pub event_id: Option<OwnedEventId>,
+    #[cfg_attr(feature = "typegen", specta(optional, type = Option<String>))]
+    pub sender: Option<OwnedUserId>,
+    #[cfg_attr(feature = "typegen", specta(optional))]
+    pub content_valid: Option<bool>,
 }
 
 /// `Loud` covers `@room` and anything the push rules chose to highlight.

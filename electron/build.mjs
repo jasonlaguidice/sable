@@ -3,25 +3,32 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
+import { browserCsp } from '../scripts/build/csp.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, '..');
 const release = process.argv.includes('--release');
 const out = join(here, 'dist');
 
-execFileSync('cargo', ['build', '-p', 'sable-node', ...(release ? ['--release'] : [])], {
-  cwd: root,
-  stdio: 'inherit',
-});
+execFileSync(
+  'cargo',
+  ['build', '-p', 'sable-node', '-p', 'sable-audiofox', ...(release ? ['--release'] : [])],
+  {
+    cwd: root,
+    stdio: 'inherit',
+  }
+);
 
-const library = {
-  darwin: 'libsable_node.dylib',
-  linux: 'libsable_node.so',
-  win32: 'sable_node.dll',
-}[process.platform];
 const target = process.env.CARGO_TARGET_DIR ?? join(root, 'target');
 mkdirSync(out, { recursive: true });
-copyFileSync(join(target, release ? 'release' : 'debug', library), join(out, 'sable_node.node'));
+for (const name of ['sable_node', 'sable_audiofox']) {
+  const library = {
+    darwin: `lib${name}.dylib`,
+    linux: `lib${name}.so`,
+    win32: `${name}.dll`,
+  }[process.platform];
+  copyFileSync(join(target, release ? 'release' : 'debug', library), join(out, `${name}.node`));
+}
 
 const venmic = join(here, 'node_modules/@vencord/venmic/prebuilds');
 for (const arch of ['x64', 'arm64']) {
@@ -29,24 +36,16 @@ for (const arch of ['x64', 'arm64']) {
   if (existsSync(prebuild)) copyFileSync(prebuild, join(out, `venmic-${arch}.node`));
 }
 
-const tauriOnly = /^(ipc:|http:\/\/ipc\.localhost|sable-tiles:|http:\/\/sable-tiles\.localhost)$/;
 const { csp } = JSON.parse(readFileSync(join(root, 'src-tauri/tauri.conf.json'), 'utf8')).app
   .security;
-const policy = Object.fromEntries(
-  Object.entries(csp).map(([directive, sources]) => [
-    directive,
-    sources
-      .split(' ')
-      .filter((source) => !tauriOnly.test(source))
-      .join(' '),
-  ])
-);
+const policy = browserCsp(csp);
 
 await build({
   entryPoints: {
     main: join(here, 'src/main.ts'),
     preload: join(here, 'src/preload.ts'),
     'core-host': join(here, 'src/core-host.ts'),
+    'audiofox-host': join(here, 'src/audiofox-host.ts'),
   },
   outdir: out,
   outExtension: { '.js': '.cjs' },

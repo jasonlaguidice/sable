@@ -137,6 +137,7 @@ jobs:
       SENTRY_PROJECT: ${{ secrets.SENTRY_PROJECT }}
       VITE_SENTRY_ENVIRONMENT: ${{ needs.setup-release.outputs.nightly == 'true' && 'preview' || 'production' }}
       VITE_APP_VERSION: ${{ needs.setup-release.outputs.version }}
+      SABLE_BUILD_FLAVOR: ${{ needs.setup-release.outputs.nightly == 'true' && 'nightly' || 'stable' }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -151,7 +152,7 @@ jobs:
         if: ${{ runner.os == 'Linux' }}
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y build-essential pkg-config rpm
+          sudo apt-get install --no-install-recommends -y build-essential libclang-dev libpipewire-0.3-dev pkg-config rpm
       - name: Set up app
         uses: ./.github/actions/setup
         with:
@@ -192,7 +193,7 @@ jobs:
           - flavor: electron
             arch: x86_64
             runner: ubuntu-24.04
-            tarball: sable-electron-@VERSION@-x64.tar.gz
+            tarball: sable-@VERSION@-x64.tar.gz
             render-flag: --electron
             manifest: electron/nightly/moe.sable.next.electron.Nightly.yml
     permissions:
@@ -324,7 +325,7 @@ jobs:
             echo 'enabled=false' >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          url="$FORGEJO_URL/$FORGEJO_REPOSITORY/releases/download/$TAG/sable-electron-$VERSION-x64.tar.gz"
+          url="$FORGEJO_URL/$FORGEJO_REPOSITORY/releases/download/$TAG/sable-$VERSION-x64.tar.gz"
           for attempt in $(seq 20); do
             if curl -fsSL -r 0-0 -o /dev/null "$url"; then
               unset url

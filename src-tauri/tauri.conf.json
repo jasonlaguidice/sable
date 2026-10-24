@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Sable",
-  "version": "2.1.1",
+  "version": "2.1.6",
   "identifier": "moe.sable.next",
   "build": {
     "frontendDist": "../dist",
@@ -34,8 +34,9 @@
         "connect-src": "'self' ipc: http://ipc.localhost https: http: wss: ws: blob: data:",
         "worker-src": "'self' blob:",
         "frame-src": "https: http:",
+        "frame-ancestors": "'none'",
         "object-src": "'none'",
-        "base-uri": "'self'",
+        "base-uri": "'none'",
         "form-action": "'self'"
       },
       "dangerousDisableAssetCspModification": [
@@ -84,6 +85,7 @@
       }
     },
     "android": {
+      "versionCode": 20010040,
       "debugApplicationIdSuffix": ".debug"
     },
     "iOS": {
@@ -146,14 +148,23 @@
     "deep-link": {
       "desktop": {
         "schemes": [
-          "moe.sable.next"
+          "moe.sable.next",
+          "matrix"
         ]
       },
       "mobile": [
         {
           "scheme": [
-            "moe.sable.next"
+            "moe.sable.next",
+            "matrix"
           ],
+          "appLink": false
+        },
+        {
+          "scheme": [
+            "https"
+          ],
+          "host": "matrix.to",
           "appLink": false
         }
       ]

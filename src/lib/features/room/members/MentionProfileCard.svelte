@@ -46,6 +46,7 @@
   import { toasts } from '#lib/ui/toasts.svelte.js';
   import { lastSeenBucket, lastSeenMs, usePresenceStore } from '#lib/rooms/presence.svelte.js';
   import { resolveUserStatus } from '#lib/rooms/user-status.js';
+  import { roleColorOnDark, roleColorOnLight } from '#lib/ui/primitives/readable-color.js';
   import { profileOverrides } from '#lib/profile/profile-overrides.svelte.js';
   import ActionMenu from '#lib/ui/primitives/ActionMenu.svelte';
   import Avatar from '#lib/ui/primitives/Avatar.svelte';
@@ -487,26 +488,33 @@
     </ActionMenu>
   {/if}
   {#if !isSelf}
-    <ActionMenu
-      label={mutualLabel}
-      class="profile-mutual-menu"
-      align="start"
-      onOpenChange={onNestedMenuOpenChange}
-    >
-      {#snippet trigger({ props })}
-        <Pill {...props}>
-          <ChatsIcon size={14} />
-          {mutualLabel}
-        </Pill>
-      {/snippet}
-      {#if sharedSpaces.length > 0}
-        {@render mutualRows(sharedSpaces)}
-      {/if}
-      {#if sharedSpaces.length > 0 && sharedRooms.length > 0}
-        <ActionMenuSeparator />
-      {/if}
-      {@render mutualRoomRows()}
-    </ActionMenu>
+    {#if sharedRooms.length > 0 || sharedSpaces.length > 0}
+      <ActionMenu
+        label={mutualLabel}
+        class="profile-mutual-menu"
+        align="start"
+        onOpenChange={onNestedMenuOpenChange}
+      >
+        {#snippet trigger({ props })}
+          <Pill {...props}>
+            <ChatsIcon size={14} />
+            {mutualLabel}
+          </Pill>
+        {/snippet}
+        {#if sharedSpaces.length > 0}
+          {@render mutualRows(sharedSpaces)}
+        {/if}
+        {#if sharedSpaces.length > 0 && sharedRooms.length > 0}
+          <ActionMenuSeparator />
+        {/if}
+        {@render mutualRoomRows()}
+      </ActionMenu>
+    {:else}
+      <Pill>
+        <ChatsIcon size={14} />
+        {mutualLabel}
+      </Pill>
+    {/if}
   {/if}
   <ActionMenu label={i18n.t('timeline.moreActions')} onOpenChange={onNestedMenuOpenChange}>
     {#snippet trigger({ props })}
@@ -810,13 +818,13 @@
       : (overrideColors?.light ??
         cosmetics?.colorOnLight ??
         profileColors?.name_color_light ??
-        roleTag?.color)}
+        roleColorOnLight(roleTag?.color))}
     nameColorDark={overrideColors === null
       ? null
       : (overrideColors?.dark ??
         cosmetics?.colorOnDark ??
         profileColors?.name_color_dark ??
-        roleTag?.color)}
+        roleColorOnDark(roleTag?.color))}
     meta={profileLoading ? metaPlaceholder : hasMeta ? metaRow : undefined}
     below={profileBelow}
     pronouns={pronounRow}

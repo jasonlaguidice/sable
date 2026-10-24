@@ -235,13 +235,12 @@ checksum = "fb5dfbc6d8d2675589ccbe4d0fd61df2419075625f8c1a62325e718e2b0049f9"
 
 [[package]]
 name = "app"
-version = "2.1.1"
+version = "2.1.6"
 dependencies = [
  "base64 0.23.1",
  "block2",
  "cef",
  "enigo",
- "ffmpeg-sidecar",
  "gtk",
  "jni 0.22.4",
  "libc",
@@ -261,7 +260,6 @@ dependencies = [
  "sentry",
  "serde",
  "serde_json",
- "sha2 0.11.1",
  "tauri",
  "tauri-build",
  "tauri-codegen",
@@ -631,6 +629,32 @@ name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
+
+[[package]]
+name = "audiofox"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc43f2863de5b42b963f2f6260ed4909ebe12e4a7198da8202c11b92ef39b0da"
+dependencies = [
+ "anyhow",
+ "block2",
+ "cfg-if 1.0.5",
+ "dispatch2",
+ "hashbrown 0.17.1",
+ "indexmap 2.14.2",
+ "log",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-avf-audio",
+ "objc2-core-audio",
+ "objc2-core-audio-types",
+ "objc2-core-foundation",
+ "objc2-foundation",
+ "pipewire",
+ "uuid",
+ "wasapi 0.24.0",
+ "windows 0.62.2",
+]
 
 [[package]]
 name = "autocfg"
@@ -1407,15 +1431,6 @@ name = "convert_case"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6245d59a3e82a7fc217c5828a6692dbc6dfb63a0c8c90495621f7b9d79704a0e"
-
-[[package]]
-name = "convert_case"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "baaaa0ecca5b51987b9423ccdc971514dd8b0bb7b4060b983d3664dad3f1f89f"
-dependencies = [
- "unicode-segmentation",
-]
 
 [[package]]
 name = "convert_case"
@@ -2515,19 +2530,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ffmpeg-sidecar"
-version = "2.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "187df1a888981457401efeb1b36596aa97f34d0bbb6ab24d70a2226803b3fd52"
-dependencies = [
- "anyhow",
- "tar",
- "ureq",
- "xz2",
- "zip 9.0.5",
-]
-
-[[package]]
 name = "fiat-crypto"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2902,7 +2904,7 @@ dependencies = [
  "libc",
  "log",
  "rustversion",
- "windows-link 0.1.3",
+ "windows-link 0.2.1",
  "windows-result 0.4.1",
 ]
 
@@ -3253,6 +3255,8 @@ version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 dependencies = [
+ "allocator-api2",
+ "equivalent",
  "foldhash 0.2.0",
 ]
 
@@ -3815,15 +3819,6 @@ dependencies = [
 
 [[package]]
 name = "itertools"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b192c782037fadd9cfa75548310488aabdbf3d2da73885b31bd0abd03351285"
-dependencies = [
- "either",
-]
-
-[[package]]
-name = "itertools"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
@@ -4188,26 +4183,25 @@ dependencies = [
 
 [[package]]
 name = "libspa"
-version = "0.9.2"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6b8cfa2a7656627b4c92c6b9ef929433acd673d5ab3708cda1b18478ac00df4"
+checksum = "882f7427e7989dcc9d388b7f05c4630390a1d7696f9ffa469cd4a7a48f0b4c40"
 dependencies = [
  "bitflags 2.13.2",
  "cc",
- "convert_case 0.8.0",
  "cookie-factory",
  "libc",
  "libspa-sys",
- "nix 0.30.1",
  "nom 8.0.0",
+ "rustix",
  "system-deps 7.0.8",
 ]
 
 [[package]]
 name = "libspa-sys"
-version = "0.9.2"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "901049455d2eb6decf9058235d745237952f4804bc584c5fcb41412e6adcc6e0"
+checksum = "3b6e17bdaf63ed0d5e4144022624032b41fd9733112e8c74ac26fc9bf1291924"
 dependencies = [
  "bindgen",
  "cc",
@@ -4309,17 +4303,6 @@ name = "lru-slab"
 version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
-
-[[package]]
-name = "lzma-sys"
-version = "0.1.20"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5fda04ab3764e6cde78b9974eec4f779acaba7c4e84b36eca3cf77c581b85d27"
-dependencies = [
- "cc",
- "libc",
- "pkg-config",
-]
 
 [[package]]
 name = "mac"
@@ -4550,7 +4533,7 @@ dependencies = [
 [[package]]
 name = "matrix-sdk"
 version = "0.19.1"
-source = "git+https://git.sable.moe/SableClient/matrix-rust-sdk?rev=89483c7088a3f92b2a6de163db0da0b1b4cc1e8b#89483c7088a3f92b2a6de163db0da0b1b4cc1e8b"
+source = "git+https://git.sable.moe/SableClient/matrix-rust-sdk?rev=d93cafdbf0e598fa8f5aa5a340675aaa30706f8f#d93cafdbf0e598fa8f5aa5a340675aaa30706f8f"
 dependencies = [
  "anymap3",
  "as_variant",
@@ -4606,7 +4589,7 @@ dependencies = [
 [[package]]
 name = "matrix-sdk-base"
 version = "0.19.1"
-source = "git+https://git.sable.moe/SableClient/matrix-rust-sdk?rev=89483c7088a3f92b2a6de163db0da0b1b4cc1e8b#89483c7088a3f92b2a6de163db0da0b1b4cc1e8b"
+source = "git+https://git.sable.moe/SableClient/matrix-rust-sdk?rev=d93cafdbf0e598fa8f5aa5a340675aaa30706f8f#d93cafdbf0e598fa8f5aa5a340675aaa30706f8f"
 dependencies = [
  "as_variant",
  "assert_matches",
@@ -4638,7 +4621,7 @@ dependencies = [
 [[package]]
 name = "matrix-sdk-common"
 version = "0.19.1"
-source = "git+https://git.sable.moe/SableClient/matrix-rust-sdk?rev=89483c7088a3f92b2a6de163db0da0b1b4cc1e8b#89483c7088a3f92b2a6de163db0da0b1b4cc1e8b"
+source = "git+https://git.sable.moe/SableClient/matrix-rust-sdk?rev=d93cafdbf0e598fa8f5aa5a340675aaa30706f8f#d93cafdbf0e598fa8f5aa5a340675aaa30706f8f"
 dependencies = [
  "eyeball-im",
  "futures-core",
@@ -4661,7 +4644,7 @@ dependencies = [
 [[package]]
 name = "matrix-sdk-crypto"
 version = "0.19.1"
-source = "git+https://git.sable.moe/SableClient/matrix-rust-sdk?rev=89483c7088a3f92b2a6de163db0da0b1b4cc1e8b#89483c7088a3f92b2a6de163db0da0b1b4cc1e8b"
+source = "git+https://git.sable.moe/SableClient/matrix-rust-sdk?rev=d93cafdbf0e598fa8f5aa5a340675aaa30706f8f#d93cafdbf0e598fa8f5aa5a340675aaa30706f8f"
 dependencies = [
  "aes",
  "as_variant",
@@ -4701,7 +4684,7 @@ dependencies = [
 [[package]]
 name = "matrix-sdk-indexeddb"
 version = "0.19.1"
-source = "git+https://git.sable.moe/SableClient/matrix-rust-sdk?rev=89483c7088a3f92b2a6de163db0da0b1b4cc1e8b#89483c7088a3f92b2a6de163db0da0b1b4cc1e8b"
+source = "git+https://git.sable.moe/SableClient/matrix-rust-sdk?rev=d93cafdbf0e598fa8f5aa5a340675aaa30706f8f#d93cafdbf0e598fa8f5aa5a340675aaa30706f8f"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -4734,7 +4717,7 @@ dependencies = [
 [[package]]
 name = "matrix-sdk-qrcode"
 version = "0.19.1"
-source = "git+https://git.sable.moe/SableClient/matrix-rust-sdk?rev=89483c7088a3f92b2a6de163db0da0b1b4cc1e8b#89483c7088a3f92b2a6de163db0da0b1b4cc1e8b"
+source = "git+https://git.sable.moe/SableClient/matrix-rust-sdk?rev=d93cafdbf0e598fa8f5aa5a340675aaa30706f8f#d93cafdbf0e598fa8f5aa5a340675aaa30706f8f"
 dependencies = [
  "byteorder",
  "qrcode",
@@ -4746,7 +4729,7 @@ dependencies = [
 [[package]]
 name = "matrix-sdk-sqlite"
 version = "0.19.1"
-source = "git+https://git.sable.moe/SableClient/matrix-rust-sdk?rev=89483c7088a3f92b2a6de163db0da0b1b4cc1e8b#89483c7088a3f92b2a6de163db0da0b1b4cc1e8b"
+source = "git+https://git.sable.moe/SableClient/matrix-rust-sdk?rev=d93cafdbf0e598fa8f5aa5a340675aaa30706f8f#d93cafdbf0e598fa8f5aa5a340675aaa30706f8f"
 dependencies = [
  "as_variant",
  "async-trait",
@@ -4774,7 +4757,7 @@ dependencies = [
 [[package]]
 name = "matrix-sdk-store-encryption"
 version = "0.19.1"
-source = "git+https://git.sable.moe/SableClient/matrix-rust-sdk?rev=89483c7088a3f92b2a6de163db0da0b1b4cc1e8b#89483c7088a3f92b2a6de163db0da0b1b4cc1e8b"
+source = "git+https://git.sable.moe/SableClient/matrix-rust-sdk?rev=d93cafdbf0e598fa8f5aa5a340675aaa30706f8f#d93cafdbf0e598fa8f5aa5a340675aaa30706f8f"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -4796,7 +4779,7 @@ dependencies = [
 [[package]]
 name = "matrix-sdk-test"
 version = "0.19.1"
-source = "git+https://git.sable.moe/SableClient/matrix-rust-sdk?rev=89483c7088a3f92b2a6de163db0da0b1b4cc1e8b#89483c7088a3f92b2a6de163db0da0b1b4cc1e8b"
+source = "git+https://git.sable.moe/SableClient/matrix-rust-sdk?rev=d93cafdbf0e598fa8f5aa5a340675aaa30706f8f#d93cafdbf0e598fa8f5aa5a340675aaa30706f8f"
 dependencies = [
  "as_variant",
  "ctor",
@@ -4820,7 +4803,7 @@ dependencies = [
 [[package]]
 name = "matrix-sdk-test-macros"
 version = "0.19.1"
-source = "git+https://git.sable.moe/SableClient/matrix-rust-sdk?rev=89483c7088a3f92b2a6de163db0da0b1b4cc1e8b#89483c7088a3f92b2a6de163db0da0b1b4cc1e8b"
+source = "git+https://git.sable.moe/SableClient/matrix-rust-sdk?rev=d93cafdbf0e598fa8f5aa5a340675aaa30706f8f#d93cafdbf0e598fa8f5aa5a340675aaa30706f8f"
 dependencies = [
  "quote",
  "syn 3.0.9",
@@ -4829,7 +4812,7 @@ dependencies = [
 [[package]]
 name = "matrix-sdk-test-utils"
 version = "0.19.1"
-source = "git+https://git.sable.moe/SableClient/matrix-rust-sdk?rev=89483c7088a3f92b2a6de163db0da0b1b4cc1e8b#89483c7088a3f92b2a6de163db0da0b1b4cc1e8b"
+source = "git+https://git.sable.moe/SableClient/matrix-rust-sdk?rev=d93cafdbf0e598fa8f5aa5a340675aaa30706f8f#d93cafdbf0e598fa8f5aa5a340675aaa30706f8f"
 dependencies = [
  "ctor",
  "tracing-subscriber",
@@ -4838,7 +4821,7 @@ dependencies = [
 [[package]]
 name = "matrix-sdk-ui"
 version = "0.19.1"
-source = "git+https://git.sable.moe/SableClient/matrix-rust-sdk?rev=89483c7088a3f92b2a6de163db0da0b1b4cc1e8b#89483c7088a3f92b2a6de163db0da0b1b4cc1e8b"
+source = "git+https://git.sable.moe/SableClient/matrix-rust-sdk?rev=d93cafdbf0e598fa8f5aa5a340675aaa30706f8f#d93cafdbf0e598fa8f5aa5a340675aaa30706f8f"
 dependencies = [
  "as_variant",
  "async-rx",
@@ -5457,6 +5440,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-avf-audio"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13a380031deed8e99db00065c45937da434ca987c034e13b87e4441f9e4090be"
+dependencies = [
+ "block2",
+ "objc2",
+ "objc2-core-audio-types",
+ "objc2-foundation",
+]
+
+[[package]]
 name = "objc2-cloud-kit"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5465,6 +5460,30 @@ dependencies = [
  "bitflags 2.13.2",
  "objc2",
  "objc2-foundation",
+]
+
+[[package]]
+name = "objc2-core-audio"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1eebcea8b0dbff5f7c8504f3107c68fc061a3eb44932051c8cf8a68d969c3b2"
+dependencies = [
+ "block2",
+ "dispatch2",
+ "objc2",
+ "objc2-core-audio-types",
+ "objc2-core-foundation",
+ "objc2-foundation",
+]
+
+[[package]]
+name = "objc2-core-audio-types"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a89f2ec274a0cf4a32642b2991e8b351a404d290da87bb6a9a9d8632490bd1c"
+dependencies = [
+ "bitflags 2.13.2",
+ "objc2",
 ]
 
 [[package]]
@@ -5795,7 +5814,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.45.0",
 ]
 
 [[package]]
@@ -6202,26 +6221,23 @@ dependencies = [
 
 [[package]]
 name = "pipewire"
-version = "0.9.2"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9688b89abf11d756499f7c6190711d6dbe5a3acdb30c8fbf001d6596d06a8d44"
+checksum = "bde71084c4e25959d68f1ea54daa75e5ecdb338e5caf0b5510143b79baa32d5c"
 dependencies = [
- "anyhow",
  "bitflags 2.13.2",
  "libc",
  "libspa",
  "libspa-sys",
- "nix 0.30.1",
- "once_cell",
  "pipewire-sys",
- "thiserror 2.0.21",
+ "rustix",
 ]
 
 [[package]]
 name = "pipewire-sys"
-version = "0.9.2"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb028afee0d6ca17020b090e3b8fa2d7de23305aef975c7e5192a5050246ea36"
+checksum = "9ce653f53e63e5b93853218092ee9a8906a5d082c92f3f1db26316955dd63ce0"
 dependencies = [
  "bindgen",
  "libspa-sys",
@@ -6464,7 +6480,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b570b25f7617e43d59005d0990ccb79e950a423952cea19671b7a876da390adf"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.13.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -7267,9 +7283,9 @@ checksum = "eec689c0bc40ff2458a5977b6619cb718087084a18e02a131c599b62d05e1a5f"
 
 [[package]]
 name = "rustls-webpki"
-version = "0.103.15"
+version = "0.103.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3c3cf1d8b1e7d4927e2d154c3fcb02979afb9939629c62cd9048d4f07b60ac2"
+checksum = "4443b1b6d39d7c663139942cc4558262562d2c84123bb6282ef177009ca8b281"
 dependencies = [
  "aws-lc-rs",
  "ring",
@@ -7288,6 +7304,16 @@ name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
+
+[[package]]
+name = "sable-audiofox"
+version = "0.1.0"
+dependencies = [
+ "napi",
+ "napi-build",
+ "napi-derive",
+ "sable-loopback",
+]
 
 [[package]]
 name = "sable-core"
@@ -7371,11 +7397,13 @@ dependencies = [
 name = "sable-loopback"
 version = "0.1.0"
 dependencies = [
+ "audiofox",
  "log",
+ "pipewire",
  "serde",
  "sysinfo",
  "tauri",
- "wasapi",
+ "wasapi 0.26.0",
 ]
 
 [[package]]
@@ -7387,6 +7415,7 @@ dependencies = [
  "percent-encoding",
  "pulldown-cmark",
  "regex-lite",
+ "ruma-html",
  "serde",
  "serde_json",
  "serde_with",
@@ -7415,6 +7444,7 @@ dependencies = [
  "napi-build",
  "napi-derive",
  "sable-core",
+ "sable-loopback",
  "serde_json",
  "tokio",
  "tracing",
@@ -9000,7 +9030,7 @@ dependencies = [
 [[package]]
 name = "tauri-plugin-livekit-mobile"
 version = "0.2.0"
-source = "git+https://github.com/SableClient/tauri-plugin-livekit-mobile.git?rev=1843c7d5201b91ba11a85b0638d4c08d2baffcb0#1843c7d5201b91ba11a85b0638d4c08d2baffcb0"
+source = "git+https://github.com/SableClient/tauri-plugin-livekit-mobile.git?rev=26f2fcc17550a9358a0c72d54519f767d96fa2ad#26f2fcc17550a9358a0c72d54519f767d96fa2ad"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -9100,14 +9130,15 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-sentry"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24e8963d2a79b6e796599f14c7f2ec0db9b7bc58642ee7d1fa50e243b46547b4"
+checksum = "38e95ef0266d65565a14c02b0d77cacff021a379c484097ab8cb24f200a80c14"
 dependencies = [
  "base64 0.23.1",
  "schemars 0.8.22",
  "sentry",
  "serde",
+ "serde_json",
  "tauri",
  "tauri-plugin",
  "thiserror 2.0.21",
@@ -9182,7 +9213,7 @@ dependencies = [
  "tokio",
  "url",
  "windows-sys 0.61.2",
- "zip 4.6.1",
+ "zip",
 ]
 
 [[package]]
@@ -9356,7 +9387,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -9893,12 +9924,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "typed-path"
-version = "0.12.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e28f89b80c87b8fb0cf04ab448d5dd0dd0ade2f8891bae878de66a75a28600e"
-
-[[package]]
 name = "typeid"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10211,6 +10236,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec4cdd0dd910afe868b7ef477227d8d538b46b3075031afee8a9f2acb0a2ed0b"
 dependencies = [
  "try-lock",
+]
+
+[[package]]
+name = "wasapi"
+version = "0.24.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee144c215d8d31e94c1a599fbaf540ca82a7017e4f1786816b179f334fac751d"
+dependencies = [
+ "log",
+ "num-integer",
+ "thiserror 2.0.21",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
@@ -10599,18 +10637,18 @@ dependencies = [
 
 [[package]]
 name = "webpki-root-certs"
-version = "1.0.9"
+version = "1.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b96554aa2acc8ccdb7e1c9a58a7a68dd5d13bccc69cd124cb09406db612a1c9b"
+checksum = "58ec80e73fd8baf57bf0d9615554c75348bda990d6d5bbeab964dd068319fecb"
 dependencies = [
  "rustls-pki-types",
 ]
 
 [[package]]
 name = "webpki-roots"
-version = "1.0.9"
+version = "1.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7dcd9d09a39985f5344844e66b0c530a33843579125f23e21e9f0f220850f22a"
+checksum = "1c1c8e20c8a38fc7d65abfe74eb7280e4aa667e8eec8bc84996d2874810748d9"
 dependencies = [
  "rustls-pki-types",
 ]
@@ -11654,15 +11692,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "550a2b930b62486a393c52d5c3b84bff264b28aa437ed64694d31e93b1757af7"
 
 [[package]]
-name = "xz2"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "388c44dc09d76f1536602ead6d325eb532f5c122f17782bd57fb47baeeb767e2"
-dependencies = [
- "lzma-sys",
-]
-
-[[package]]
 name = "yoke"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11875,21 +11904,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "zip"
-version = "9.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e04976da629d3b04204ba8105b396a193af8ad2583b2c79bfb3ab8af580a11e"
-dependencies = [
- "crc32fast",
- "flate2",
- "indexmap 2.14.2",
- "memchr",
- "nix 0.31.3",
- "typed-path",
- "zopfli",
-]
-
-[[package]]
 name = "zlib-rs"
 version = "0.6.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11900,18 +11914,6 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[package]]
-name = "zopfli"
-version = "0.8.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aaf7fc5d30c28483d93805c4a5e12b05bbb52407fa67c5f8bd552374cd01fb11"
-dependencies = [
- "bumpalo",
- "crc32fast",
- "log",
- "simd-adler32",
-]
 
 [[package]]
 name = "zune-core"

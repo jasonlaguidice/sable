@@ -44,8 +44,6 @@ mod tray;
 mod v1_migration;
 #[cfg(desktop)]
 pub mod verbose;
-#[cfg(all(feature = "cef", target_os = "linux"))]
-mod video_transcode;
 mod web_resources;
 #[cfg(all(not(feature = "cef"), target_os = "linux"))]
 mod webkit;
@@ -148,46 +146,6 @@ async fn fetch_media(
 #[tauri::command]
 async fn forget_media(state: State<'_, AppState>, source: String) -> Result<(), RpcError> {
     state.core.forget_media(source).await
-}
-
-/// The MIME type [`stream_video`] delivers.
-#[cfg(all(feature = "cef", target_os = "linux"))]
-#[tauri::command]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "the frontend transport expects a Result"
-)]
-async fn video_stream_mime() -> Result<&'static str, RpcError> {
-    Ok(video_transcode::STREAM_MIME)
-}
-
-/// Sends a re-encode over `chunks`, ending with the empty end-of-stream chunk.
-#[cfg(all(feature = "cef", target_os = "linux"))]
-#[tauri::command]
-async fn stream_video(
-    app: AppHandle<BrowserEngine>,
-    state: State<'_, AppState>,
-    source: String,
-    id: u64,
-    chunks: tauri::ipc::Channel<Response>,
-) -> Result<(), RpcError> {
-    tracing::info!(%source, id, "video stream requested");
-    let input = state
-        .core
-        .media_thumbnail(source.clone(), 0, 0)
-        .await
-        .inspect_err(
-            |error| tracing::warn!(%source, ?error, "video stream could not fetch the attachment"),
-        )?;
-    tracing::info!(id, bytes = input.len(), "video stream fetched, encoding");
-    tauri::async_runtime::spawn_blocking(move || {
-        video_transcode::stream_to(&app, &source, &input, &chunks, id)
-    })
-    .await
-    .map_err(|error| {
-        tracing::error!(%error, "video encode task did not finish");
-        RpcError::Unavailable
-    })?
 }
 
 pub(crate) fn decode_header(request: &Request<'_>, name: &str) -> Option<String> {
@@ -482,12 +440,11 @@ fn setup(app: &mut tauri::App<BrowserEngine>) -> Result<(), Box<dyn std::error::
     let data_dir = data_dir.join("files");
     #[cfg(target_os = "ios")]
     let data_dir = {
-        let shared = ios::shared_store_dir().unwrap_or_else(|error| {
-            log::warn!("Shared notification storage unavailable: {error}");
-            data_dir.clone()
-        });
+        let shared = ios::shared_store_dir().map_err(std::io::Error::other)?;
         // Do not silently abandon an older installation's credentials or SDK store.
-        if data_dir.join("session.json").exists() && !shared.join("session.json").exists() {
+        if !shared.join("session.json").try_exists()?
+            && data_dir.join("session.json").try_exists()?
+        {
             log::warn!(
                 "Keeping the existing private iOS session; cold previews require signing in with shared storage"
             );
@@ -529,8 +486,6 @@ fn setup(app: &mut tauri::App<BrowserEngine>) -> Result<(), Box<dyn std::error::
     webkit::configure(app.handle());
 
     map_tiles::cleanup_cache(app.handle());
-    #[cfg(all(feature = "cef", target_os = "linux"))]
-    video_transcode::cleanup_cache(app.handle());
 
     Ok(())
 }
@@ -1049,10 +1004,6 @@ pub fn run() {
             subscribe_events,
             fetch_media,
             forget_media,
-            #[cfg(all(feature = "cef", target_os = "linux"))]
-            stream_video,
-            #[cfg(all(feature = "cef", target_os = "linux"))]
-            video_stream_mime,
             import_persona_avatar,
             send_attachment,
             send_gallery,
@@ -1112,6 +1063,8 @@ pub fn run() {
             has_geolocation,
             #[cfg(target_os = "ios")]
             ios::save_media_to_photos,
+            #[cfg(target_os = "ios")]
+            ios::open_in_app_auth_url,
             #[cfg(target_os = "ios")]
             ios::haptic_feedback,
             #[cfg(target_os = "ios")]

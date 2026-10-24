@@ -199,7 +199,7 @@ pub struct Core {
 struct CallSession {
     room_id: OwnedRoomId,
     state_key: CallMemberStateKey,
-    delay_id: Option<String>,
+    delay_id: Arc<Mutex<calls::DelayState>>,
     postpone: Option<Task>,
     updates: Option<Task>,
     state: Arc<tokio::sync::Mutex<calls::CallRuntimeState>>,
@@ -1132,7 +1132,7 @@ mod tests {
 
         let logins = crate::credentials::LoginTokens::new(base.path());
         assert_eq!(
-            logins.load("a1", "DEVICEID").unwrap().access_token,
+            logins.read("a1", "DEVICEID").unwrap().unwrap().access_token,
             "embedded"
         );
         let rewritten = saved.lock().await.clone().unwrap();

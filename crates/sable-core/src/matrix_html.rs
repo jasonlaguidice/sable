@@ -6,10 +6,12 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use ammonia::{Builder, UrlRelative};
 use linkify::{LinkFinder, LinkKind};
 use matrix_sdk::ruma::html::{
-    ElementAttributesSchemes, Html, ListBehavior, NodeData, NodeRef, PropertiesNames,
-    SanitizerConfig,
+    ElementAttributesSchemes, Html, ListBehavior, PropertiesNames, SanitizerConfig,
 };
 use matrix_sdk::ruma::{MatrixUri, MxcUri};
+use sable_model::html::nests_too_deeply;
+
+pub use sable_model::html::preview_body;
 
 const ALLOWED_TAGS: [&str; 41] = [
     "a",
@@ -61,9 +63,19 @@ const STRIPPED_CONTENT_TAGS: [&str; 6] = [
     "mx-reply", "script", "style", "textarea", "option", "noscript",
 ];
 
-const URL_SCHEMES: [&str; 7] = ["http", "https", "ftp", "mailto", "matrix", "mxc", "tauri"];
+const URL_SCHEMES: [&str; 8] = [
+    "http",
+    "https",
+    "ftp",
+    "mailto",
+    "matrix",
+    "mxc",
+    "tauri",
+    "sable-app",
+];
 
 const DESKTOP_APP_ORIGIN: &str = "tauri://localhost/";
+const ELECTRON_APP_ORIGIN: &str = "sable-app://app/";
 
 fn tag_attributes() -> HashMap<&'static str, HashSet<&'static str>> {
     HashMap::from([
@@ -140,11 +152,11 @@ fn sanitizer() -> Builder<'static> {
             ("a", "href") if has_scheme(value, "tauri:") => {
                 has_scheme(value, DESKTOP_APP_ORIGIN).then(|| value.into())
             }
-            ("a", "href") => (!has_scheme(value, "mxc:")).then(|| value.into()),
-            ("img", "src") => {
-                (is_mxc_uri(value) || has_scheme(value, "https:") || has_scheme(value, "http:"))
-                    .then(|| value.into())
+            ("a", "href") if has_scheme(value, "sable-app:") => {
+                has_scheme(value, ELECTRON_APP_ORIGIN).then(|| value.into())
             }
+            ("a", "href") => (!has_scheme(value, "mxc:")).then(|| value.into()),
+            ("img", "src") => is_mxc_uri(value).then(|| value.into()),
             ("img", "width" | "height") | (_, "start") => value
                 .parse::<u32>()
                 .ok()
@@ -216,14 +228,14 @@ static MATRIX_POLICY: LazyLock<SanitizerConfig> = LazyLock::new(|| {
                     element: "img",
                     attr_schemes: &[PropertiesNames {
                         parent: "src",
-                        properties: &["mxc", "http", "https"],
+                        properties: &["mxc"],
                     }],
                 },
                 ElementAttributesSchemes {
                     element: "a",
                     attr_schemes: &[PropertiesNames {
                         parent: "href",
-                        properties: &["tauri"],
+                        properties: &["tauri", "sable-app"],
                     }],
                 },
             ],
@@ -373,7 +385,8 @@ fn anchor(href: &str, text: &str) -> String {
             .iter()
             .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
     }) && !has_scheme(href, "mxc:")
-        && (!has_scheme(href, "tauri:") || has_scheme(href, DESKTOP_APP_ORIGIN));
+        && (!has_scheme(href, "tauri:") || has_scheme(href, DESKTOP_APP_ORIGIN))
+        && (!has_scheme(href, "sable-app:") || has_scheme(href, ELECTRON_APP_ORIGIN));
     if !allowed {
         return escape_html(text);
     }
@@ -662,159 +675,13 @@ pub fn strip_profile_fallback_body(body: &str, display_name: Option<&str>, known
         .map_or_else(|| body.to_owned(), |(_, rest)| rest.to_owned())
 }
 
-fn nests_too_deeply(formatted: &str) -> bool {
-    const VOID_TAGS: [&str; 3] = ["br", "hr", "img"];
-    const LIMIT: usize = 512;
-
-    let mut open: Vec<&str> = Vec::new();
-    let mut rest = formatted;
-    while let Some(offset) = rest.find('<') {
-        let Some(after) = rest.get(offset + 1..) else {
-            break;
-        };
-        rest = after;
-        if let Some(closing) = rest.strip_prefix('/') {
-            let name = closing
-                .split(['>', ' ', '\t', '\n'])
-                .next()
-                .unwrap_or_default();
-            if open
-                .last()
-                .is_some_and(|top| top.eq_ignore_ascii_case(name))
-            {
-                open.pop();
-            }
-            continue;
-        }
-        let Some(name) = rest.split(['>', ' ', '/', '\t', '\n']).next() else {
-            continue;
-        };
-        if name.starts_with(|c: char| c.is_ascii_alphabetic())
-            && !VOID_TAGS.iter().any(|void| name.eq_ignore_ascii_case(void))
-        {
-            open.push(name);
-            if open.len() > LIMIT {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 fn sanitize(formatted: &str) -> String {
     if nests_too_deeply(formatted) {
         return String::new();
     }
     let html = Html::parse(&rewrite_markup(formatted));
     html.sanitize_with(&MATRIX_POLICY);
-    for node in html.children() {
-        sanitize_emote_sources(&node);
-    }
     SANITIZER.clean(&html.to_string()).to_string()
-}
-
-fn sanitize_emote_sources(node: &NodeRef) {
-    if let NodeData::Element(element) = node.data()
-        && &*element.name.local == "img"
-    {
-        let mut attrs = element.attrs.borrow_mut();
-        if attrs
-            .iter()
-            .any(|attr| &*attr.name.local == "data-mx-emoticon")
-        {
-            attrs.retain(|attr| &*attr.name.local != "src" || is_mxc_uri(&attr.value));
-        }
-    }
-    for child in node.children() {
-        sanitize_emote_sources(&child);
-    }
-}
-
-const SPOILER_ATTRIBUTE: &str = "data-mx-spoiler";
-const SPOILER_PLACEHOLDER: &str = "[Spoiler]";
-
-#[must_use]
-pub fn preview_body(body: &str, formatted: Option<&str>) -> String {
-    let Some(formatted) = formatted else {
-        return body.to_owned();
-    };
-    if nests_too_deeply(formatted) {
-        return if formatted.contains(SPOILER_ATTRIBUTE) {
-            SPOILER_PLACEHOLDER.to_owned()
-        } else {
-            body.to_owned()
-        };
-    }
-    let html = Html::parse(formatted);
-    html.sanitize_with(&MATRIX_POLICY);
-    let mut text = String::new();
-    for node in html.children() {
-        push_preview_text(&node, &mut text);
-    }
-    let text = text.trim_end_matches('\n');
-    if text.is_empty() {
-        body.to_owned()
-    } else {
-        text.to_owned()
-    }
-}
-
-fn push_preview_text(node: &NodeRef, out: &mut String) {
-    match node.data() {
-        NodeData::Text(text) => out.push_str(&text.borrow()),
-        NodeData::Element(element) => {
-            if element
-                .attrs
-                .borrow()
-                .iter()
-                .any(|attribute| &*attribute.name.local == SPOILER_ATTRIBUTE)
-            {
-                out.push_str(SPOILER_PLACEHOLDER);
-                return;
-            }
-            if &*element.name.local == "br" {
-                out.push('\n');
-                return;
-            }
-            if &*element.name.local == "img" {
-                if let Some(alt) = element
-                    .attrs
-                    .borrow()
-                    .iter()
-                    .find(|attr| &*attr.name.local == "alt")
-                {
-                    out.push_str(&alt.value);
-                }
-                return;
-            }
-            let block = matches!(
-                &*element.name.local,
-                "p" | "div"
-                    | "pre"
-                    | "blockquote"
-                    | "h1"
-                    | "h2"
-                    | "h3"
-                    | "h4"
-                    | "h5"
-                    | "h6"
-                    | "li"
-                    | "tr"
-                    | "dt"
-                    | "dd"
-            );
-            if block && !out.is_empty() && !out.ends_with('\n') {
-                out.push('\n');
-            }
-            for child in node.children() {
-                push_preview_text(&child, out);
-            }
-            if block && !out.is_empty() && !out.ends_with('\n') {
-                out.push('\n');
-            }
-        }
-        _ => {}
-    }
 }
 
 /// The HTML the UI renders for a message: the sender's `formatted_body` once
@@ -882,13 +749,6 @@ mod tests {
                 Some("<img data-mx-emoticon src=\"mxc://example.org/wave\" alt=\"wave\">")
             )
             .contains("src=\"mxc://example.org/wave\"")
-        );
-        assert!(
-            display_html(
-                "photo",
-                Some("<img src=\"https://example.org/photo\" alt=\"photo\">")
-            )
-            .contains("src=\"https://example.org/photo\"")
         );
     }
 
@@ -1289,7 +1149,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_mxc_and_web_image_sources_and_drops_every_other_kind() {
+    fn keeps_only_valid_mxc_image_sources() {
         let html = display_html(
             "",
             Some(
@@ -1303,9 +1163,30 @@ mod tests {
         assert!(html.contains("src=\"mxc://example.org/emoji\""));
         assert!(html.contains("data-mx-emoticon"));
         assert!(html.contains("height=\"32\""));
-        assert!(html.contains("src=\"https://example.org/badge.png\""));
+        assert!(!html.contains("src=\"https://example.org/badge.png\""));
         assert!(!html.contains("data:image"));
         assert!(!html.contains("src=\"mxc://example.org\""));
+    }
+
+    #[test]
+    fn rejects_invalid_image_sources() {
+        for source in [
+            "https://tracker.example/pixel",
+            "http://tracker.example/pixel",
+            "//tracker.example/pixel",
+            "/pixel",
+            "data:image/png;base64,AAAA",
+            "blob:https://tracker.example/pixel",
+            "https&#58;//tracker.example/pixel",
+            "mxc://example.org/",
+        ] {
+            let html = display_html(
+                "photo",
+                Some(&format!("<img src=\"{source}\" alt=\"photo\">")),
+            );
+            assert!(!html.contains("src="), "{source}: {html}");
+            assert!(html.contains("alt=\"photo\""), "{source}: {html}");
+        }
     }
 
     #[test]
@@ -1632,6 +1513,41 @@ mod tests {
     }
 
     #[test]
+    fn links_to_the_electron_app_survive() {
+        let href = "sable-app://app/settings/appearance?focus=font-family&moe.sable.client.action=settings";
+        assert_eq!(
+            href.parse::<http::Uri>().unwrap().scheme_str(),
+            Some("sable-app")
+        );
+        let escaped = href.replace('&', "&amp;");
+
+        let markup = format!("<a href=\"{escaped}\">settings</a>");
+        assert!(display_html("", Some(&markup)).contains(&format!("href=\"{escaped}\"")));
+        assert!(display_html(href, None).contains(&format!("href=\"{escaped}\"")));
+        assert!(
+            display_html("", Some(&format!("<p>see {escaped}</p>")))
+                .contains(&format!("href=\"{escaped}\""))
+        );
+
+        for other in [
+            "sable-app://evil.example/settings/timeline",
+            "sable-app://app.evil.example/settings/timeline",
+            "sable-app://app:1234/settings/timeline",
+            "sable-app:app/settings",
+        ] {
+            assert!(
+                !display_html(other, None).contains("<a "),
+                "{other} became a link"
+            );
+            let markup = format!("<a href=\"{other}\">x</a>");
+            assert!(
+                !display_html("", Some(&markup)).contains("sable-app:"),
+                "{other} survived"
+            );
+        }
+    }
+
+    #[test]
     fn links_to_the_android_app_survive() {
         let href = "http://tauri.localhost/settings/notifications?focus=favicon-for-mentions-only&moe.sable.client.action=settings";
         let escaped = href.replace('&', "&amp;");
@@ -1728,7 +1644,8 @@ mod tests {
         let html = display_html("", Some(markup));
 
         assert!(!html.contains("<a "));
-        assert!(html.contains("src=\"https://example.org/b.png\""));
+        assert!(!html.contains("src="));
+        assert!(html.contains("alt=\"https://example.org/c\""));
     }
 
     #[test]

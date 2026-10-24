@@ -128,6 +128,7 @@ test('a reaction on an older message lands in that message room', () => {
     shortcode: null,
     thread_root: null,
     subscription: 7,
+    persona: null,
   });
 });
 
@@ -148,6 +149,7 @@ test('a quick reaction follows the newest message into its own room', async () =
     shortcode: null,
     thread_root: null,
     subscription: 7,
+    persona: null,
   });
 });
 
@@ -163,11 +165,13 @@ test('a poll is voted on and closed in the room that holds it', () => {
     event_id: '$poll',
     answers: ['Soup'],
     thread_root: null,
+    persona: null,
   });
   expect(fixture.rpc.messages.endPoll).toHaveBeenCalledWith({
     room_id: OTHER,
     event_id: '$poll',
     thread_root: null,
+    persona: null,
   });
 });
 
