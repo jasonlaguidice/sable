@@ -26,10 +26,10 @@ extraResources:
 
 npmRebuild: false
 afterPack: ./after-pack.mjs
-# Generate metadata here; CI uploads it to Forgejo.
+# Generate metadata here; CI uploads it to GitHub.
 publish:
   provider: generic
-  url: https://git.sable.moe/SableClient/sable-next/releases/download/${channel}
+  url: https://github.com/jasonlaguidice/sable/releases/download/${channel}
 
 electronLanguages:
   - bg

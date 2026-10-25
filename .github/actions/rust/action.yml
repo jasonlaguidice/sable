@@ -28,31 +28,25 @@ runs:
   using: composite
   steps:
     - name: Set up Rust
-      uses: https://github.com/dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
       with:
         toolchain: 1.99.1
         components: ${{ inputs.components }}
         targets: ${{ inputs.targets }}
 
-    - name: Install sccache
-      uses: https://github.com/taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
-      with:
-        tool: sccache@0.18.0
-
+    # GitHub's own cache service replaces the self-hosted S3 compile cache; one
+    # entry per dependency tree, restored on every run that reuses the key.
     - name: Cache Rust artifacts
-      uses: https://github.com/Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       with:
         shared-key: ${{ inputs.cache-key }}
         cache-on-failure: true
-        cache-targets: false
-        save-if: ${{ github.ref == 'refs/heads/main' }}
 
     - name: Set up mise
       if: ${{ inputs.mise == 'true' }}
-      uses: https://github.com/jdx/mise-action@9b200bcecbfd6303e69a4a261b2e09e3757440a7 # v5.2.0
+      uses: jdx/mise-action@9b200bcecbfd6303e69a4a261b2e09e3757440a7 # v5.2.0
       with:
         version: '2026.10.11'
-        github_token: ''
         cache: true
         env: false
 

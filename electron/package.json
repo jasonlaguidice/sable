@@ -8,7 +8,7 @@
   "homepage": "https://sable.moe",
   "repository": {
     "type": "git",
-    "url": "https://git.sable.moe/SableClient/sable-next.git",
+    "url": "https://github.com/jasonlaguidice/sable.git",
     "directory": "electron"
   },
   "desktopName": "sable-electron",

@@ -28,16 +28,16 @@ Login callback schemes are unchanged by app renames: stable uses `moe.sable.app`
 
 Update feeds:
 
-- Stable: `https://git.sable.moe/SableClient/sable-next/releases/download/latest/`
-- Nightly: `https://git.sable.moe/SableClient/sable-next/releases/download/nightly/`
+- Stable: `https://github.com/jasonlaguidice/sable/releases/download/latest/`
+- Nightly: `https://github.com/jasonlaguidice/sable/releases/download/nightly/`
 
 Packaging generates `latest-mac.yml`, `latest-linux.yml`, `latest-linux-arm64.yml` and `latest.yml` (Windows); versions containing
 `-nightly.` use `nightly` instead of `latest`. `--publish never` disables
 electron-builder uploads but still generates these manifests.
 
 CI runs `node electron/publish-updates.mjs` with `TAG`, `VERSION`, `SHA` and
-`FORGEJO_TOKEN`. The tagged release must exist. `FORGEJO_URL` and
-`FORGEJO_REPOSITORY` default to this repository.
+`GITHUB_TOKEN`. The tagged release must exist. `GITHUB_SERVER_URL` and
+`GITHUB_REPOSITORY` default to this repository.
 
 The script uploads installers and blockmaps to the tagged release, then publishes
 channel manifests with versioned download URLs. Failed uploads leave the channel

@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
-import { repository, server } from '../scripts/lib/forgejo.mjs';
+import { repository, server } from '../scripts/lib/github.mjs';
 
 // Use electron-builder's YAML parser.
 const require = createRequire(import.meta.url);
@@ -48,7 +48,7 @@ for (const name of manifests) {
   writeFileSync(join(directory, name), dump(manifest, { lineWidth: -1, noRefs: true }));
 }
 
-const release = join(import.meta.dirname, '../scripts/ci/forgejo-release.mjs');
+const release = join(import.meta.dirname, '../scripts/ci/github-release.mjs');
 const run = (...args) => execFileSync(process.execPath, [release, ...args], { stdio: 'inherit' });
 
 // Upload installers before publishing their manifests.

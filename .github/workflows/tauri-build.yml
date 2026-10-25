@@ -1,7 +1,8 @@
-name: Build Windows and Linux aarch64 Electron apps
+name: Build Docker image and Electron apps
+
 on:
   schedule:
-    - cron: '0 0,12 * * *'
+    - cron: '0 8 * * *'
   push:
     tags: ['v*']
   workflow_dispatch:
@@ -20,22 +21,23 @@ env:
   CARGO_PROFILE_RELEASE_STRIP: none
   CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO: packed
   CARGO_TERM_COLOR: always
-  FORGEJO_URL: https://git.sable.moe
-  FORGEJO_REPOSITORY: SableClient/sable-next
-  FORGEJO_TOKEN: ${{ secrets.FORGEJO_RELEASE_TOKEN }}
 jobs:
+  # This workflow owns its releases: there is no separate release workflow on
+  # GitHub, so setup-release creates the release that carries the bundles.
   setup-release:
     name: Resolve release target
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
-      contents: read
+      contents: write
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
       ref: ${{ steps.meta.outputs.ref }}
       nightly: ${{ steps.meta.outputs.nightly }}
       skip: ${{ steps.gate.outputs.skip }}
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -46,30 +48,66 @@ jobs:
         uses: ./.github/actions/resolve-release-meta
         with:
           input-tag: ${{ inputs.tag }}
-      - name: Skip scheduled build without new commits
+      # A scheduled run with nothing new since the last nightly would rebuild
+      # the same commit, so skip once the newest nightly release already
+      # targets this commit. The release list is paginated in descending
+      # creation order; six pages of 100 always cover the kept nightlies.
+      - name: Skip scheduled build that repeats the last nightly
         id: gate
         if: ${{ github.event_name == 'schedule' }}
+        shell: bash
         run: |
-          age=$(( $(date +%s) - $(git log -1 --format=%ct) ))
-          if [ "$age" -gt 43200 ]; then echo 'skip=true' >> "$GITHUB_OUTPUT"; fi
-      - name: Wait for release to exist
-        if: ${{ steps.meta.outputs.nightly != 'true' }}
-        env:
-          TAG: ${{ steps.meta.outputs.tag }}
-        run: node scripts/ci/forgejo-release.mjs wait --attempts 60 --interval 15
-      - name: Create nightly prerelease
-        if: ${{ steps.meta.outputs.nightly == 'true' && steps.gate.outputs.skip != 'true' }}
+          set -euo pipefail
+          api="https://api.github.com/repos/$GITHUB_REPOSITORY/releases"
+          releases='[]'
+          for page in 1 2 3 4 5 6; do
+            batch="$(curl --fail --silent --show-error --get \
+              --header "Authorization: Bearer $GITHUB_TOKEN" \
+              --header 'Accept: application/vnd.github+json' \
+              --data-urlencode 'per_page=100' --data-urlencode "page=$page" \
+              "$api")"
+            if [ -z "$batch" ] || [ "$batch" = '[]' ]; then break; fi
+            releases="$(jq -n --argjson a "$releases" --argjson b "$batch" '$a + $b')"
+          done
+          newest="$(printf '%s' "$releases" \
+            | jq -r '[.[] | select((.tag_name | startswith("nightly-")) and .prerelease)] \
+                     | sort_by(.created_at) | last // empty | .tag_name')"
+          if [ -z "$newest" ]; then
+            echo 'No nightly release yet; building one.'
+            exit 0
+          fi
+          target="$(curl --fail --silent --show-error \
+            --header "Authorization: Bearer $GITHUB_TOKEN" \
+            --header 'Accept: application/vnd.github+json' \
+            "$api/tags/$newest" | jq -r '.target_commitish')"
+          if [ "$target" = "$GITHUB_SHA" ]; then
+            echo "Last nightly ($newest) already targets $GITHUB_SHA; skipping."
+            echo 'skip=true' >> "$GITHUB_OUTPUT"
+          fi
+      # No separate release workflow exists on GitHub, so the release that
+      # carries the bundles is created here when it is still missing.
+      - name: Create the release for this build
+        if: ${{ steps.gate.outputs.skip != 'true' }}
         env:
           TAG: ${{ steps.meta.outputs.tag }}
           VERSION: ${{ steps.meta.outputs.version }}
+          NIGHTLY: ${{ steps.meta.outputs.nightly }}
           SHA: ${{ github.sha }}
         run: |
-          node scripts/ci/forgejo-release.mjs ensure \
-            --tag "$TAG" \
-            --sha "$SHA" \
-            --prerelease true \
-            --title "Nightly build $VERSION" \
-            --notes "Nightly build from main at $SHA"
+          if [ "$NIGHTLY" != 'true' ]; then
+            node scripts/ci/github-release.mjs ensure \
+              --tag "$TAG" \
+              --sha "$SHA" \
+              --title "Sable $VERSION" \
+              --notes "Sable $VERSION."
+          else
+            node scripts/ci/github-release.mjs ensure \
+              --tag "$TAG" \
+              --sha "$SHA" \
+              --prerelease true \
+              --title "Nightly build $VERSION" \
+              --notes "Nightly build from main at $SHA"
+          fi
   build-web:
     name: Build web assets
     needs: setup-release
@@ -77,16 +115,21 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
-      contents: read
+      contents: write
     env:
-      # Absent on forks, which builds an app with error reporting switched off.
+      TAG: ${{ needs.setup-release.outputs.tag }}
+      VERSION: ${{ needs.setup-release.outputs.version }}
+      # Absent on forks and on the nightly channel, which build with error
+      # reporting switched off.
+      SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+      SENTRY_ORG: ${{ secrets.SENTRY_ORG }}
+      SENTRY_PROJECT: ${{ secrets.SENTRY_PROJECT }}
       VITE_SENTRY_DSN: ${{ secrets.VITE_SENTRY_DSN }}
       VITE_SENTRY_ENVIRONMENT: ${{ needs.setup-release.outputs.nightly == 'true' && 'preview' || 'production' }}
       VITE_APP_VERSION: ${{ needs.setup-release.outputs.version }}
       SABLE_BUILD_FLAVOR: ${{ needs.setup-release.outputs.nightly == 'true' && 'nightly' || 'stable' }}
-      SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-      SENTRY_ORG: ${{ secrets.SENTRY_ORG }}
-      SENTRY_PROJECT: ${{ secrets.SENTRY_PROJECT }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      SENTRY_ENABLED: ${{ secrets.SENTRY_AUTH_TOKEN != '' && secrets.SENTRY_ORG != '' && secrets.SENTRY_PROJECT != '' && secrets.VITE_SENTRY_DSN != '' && 'true' || 'false' }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -97,6 +140,15 @@ jobs:
         uses: ./.github/actions/setup
         with:
           build: 'true'
+      # Matching the package naming keeps the nightly prune replacing old web
+      # bundles in step with the desktop ones.
+      - name: Attach web bundle to release
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tar --create --gzip --file "sable-${VERSION}-web.tar.gz" --directory dist .
+          node scripts/ci/github-release.mjs upload "sable-${VERSION}-web.tar.gz"
       - name: Upload web assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -107,25 +159,167 @@ jobs:
             src/generated/wasm
           if-no-files-found: error
           retention-days: 7
+  docker:
+    name: Build image (${{ matrix.arch }})
+    needs: [setup-release, build-web]
+    if: ${{ needs.setup-release.outputs.skip != 'true' && needs.build-web.result == 'success' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: [self-hosted, linux, arm64]
+    permissions:
+      contents: read
+      packages: write
+    env:
+      REGISTRY: ghcr.io
+      IMAGE: ghcr.io/${{ github.repository }}
+      ARCH: ${{ matrix.arch }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.setup-release.outputs.ref }}
+          persist-credentials: false
+      # The Dockerfile only copies `dist`, so the image reuses the bundle
+      # build-web already produced for the desktop packages.
+      - name: Download web assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-assets
+          path: .
+      - name: Log in to the container registry
+        shell: bash
+        run: docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$GITHUB_TOKEN"
+      # Each job builds natively on a runner of its own architecture and pushes
+      # an untagged image by digest; `docker-manifest` joins them under the
+      # release tags. The docker-container driver is what registry cache needs.
+      - name: Build and push image by digest
+        shell: bash
+        env:
+          REVISION: ${{ github.sha }}
+          VERSION: ${{ needs.setup-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          # `github.repository` keeps the owner's capitals; an image reference cannot.
+          image="$(tr '[:upper:]' '[:lower:]' <<< "$IMAGE")"
+          docker buildx create --name "ci-$GITHUB_RUN_ID-$ARCH" --driver docker-container --use
+          # A transient registry rejection (an auth or blob upload racing the
+          # other arch's push) is retried; three attempts keep the job inside
+          # its timeout even when every build has to start over.
+          pushed=''
+          for attempt in 1 2 3; do
+            if docker buildx build . \
+              --file packaging/docker/Dockerfile \
+              --platform "linux/$ARCH" \
+              --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+              --label "org.opencontainers.image.revision=$REVISION" \
+              --label "org.opencontainers.image.version=$VERSION" \
+              --cache-from "type=registry,ref=$image:buildcache-$ARCH" \
+              --cache-to "type=registry,ref=$image:buildcache-$ARCH,mode=max,ignore-error=true" \
+              --output "type=image,name=$image,push-by-digest=true,name-canonical=true,push=true" \
+              --metadata-file "$RUNNER_TEMP/build-metadata.json"; then
+              pushed='true'
+              break
+            fi
+            [ "$attempt" -lt 3 ] || exit 1
+            sleep $((attempt * 10))
+          done
+          [ -n "$pushed" ]
+          mkdir digests
+          node -p "require(process.env.RUNNER_TEMP + '/build-metadata.json')['containerimage.digest']" > "digests/$ARCH"
+      - name: Remove the builder
+        if: ${{ always() }}
+        shell: bash
+        run: docker buildx rm --force "ci-$GITHUB_RUN_ID-$ARCH" || true
+      - name: Upload digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-digest-${{ matrix.arch }}
+          path: digests/${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 1
+  docker-manifest:
+    name: Publish image manifest
+    needs: [setup-release, docker]
+    if: ${{ needs.setup-release.outputs.skip != 'true' && needs.docker.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    env:
+      REGISTRY: ghcr.io
+      IMAGE: ghcr.io/${{ github.repository }}
+      NIGHTLY: ${{ needs.setup-release.outputs.nightly }}
+      VERSION: ${{ needs.setup-release.outputs.version }}
+      SHA: ${{ github.sha }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Download the digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-digest-*
+          path: digests
+          merge-multiple: true
+      - name: Log in to the container registry
+        shell: bash
+        run: docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$GITHUB_TOKEN"
+      - name: Create and push the multi-arch manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="$(tr '[:upper:]' '[:lower:]' <<< "$IMAGE")"
+          # download-artifact keeps the archive's layout, so locate the digest
+          # files wherever they landed under digests/.
+          digest() { find "$PWD/digests" -type f -name "$1" -print -quit; }
+          amd64_digest="$(digest amd64)"
+          arm64_digest="$(digest arm64)"
+          if [ -z "$amd64_digest" ] || [ -z "$arm64_digest" ]; then
+            echo 'A per-arch image digest is missing.' >&2
+            exit 1
+          fi
+          if [ "$NIGHTLY" = 'true' ]; then
+            tags=(dev "${SHA::7}")
+          else
+            tags=(latest "$VERSION" "${VERSION%.*}")
+          fi
+          tag_args=()
+          for tag in "${tags[@]}"; do tag_args+=(--tag "$image:$tag"); done
+          docker buildx imagetools create "${tag_args[@]}" \
+            "$image@$(cat "$amd64_digest")" \
+            "$image@$(cat "$arm64_digest")"
+          docker buildx imagetools inspect "$image:${tags[0]}"
+  # No apt-get on the self-hosted ARM runner: passwordless sudo cannot be
+  # assumed there, so it must ship build-essential, libclang-dev,
+  # libpipewire-0.3-dev, pkg-config and rpm (or equivalents) itself.
   electron:
     name: ${{ matrix.name }} (Electron)
     needs: [setup-release, build-web]
+    if: ${{ needs.setup-release.outputs.skip != 'true' && needs.build-web.result == 'success' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     permissions:
-      contents: read
-      id-token: write
-      attestations: write
+      contents: write
     strategy:
       fail-fast: false
       matrix:
         include:
+          - name: Linux x86_64
+            runner: ubuntu-24.04
+            platform: --linux
+          - name: Linux aarch64
+            runner: [self-hosted, linux, arm64]
+            platform: --linux
           - name: Windows x86_64
             runner: windows-latest
             platform: --win
-          - name: Linux aarch64
-            runner: ubuntu-24.04-arm
-            platform: --linux
     env:
       VERSION: ${{ needs.setup-release.outputs.version }}
       TAG: ${{ needs.setup-release.outputs.tag }}
@@ -138,6 +332,8 @@ jobs:
       VITE_SENTRY_ENVIRONMENT: ${{ needs.setup-release.outputs.nightly == 'true' && 'preview' || 'production' }}
       VITE_APP_VERSION: ${{ needs.setup-release.outputs.version }}
       SABLE_BUILD_FLAVOR: ${{ needs.setup-release.outputs.nightly == 'true' && 'nightly' || 'stable' }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      SENTRY_ENABLED: ${{ secrets.SENTRY_AUTH_TOKEN != '' && secrets.SENTRY_ORG != '' && secrets.SENTRY_PROJECT != '' && secrets.VITE_SENTRY_DSN != '' && 'true' || 'false' }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -148,8 +344,10 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: web-assets
+          path: .
       - name: Install Linux build dependencies
-        if: ${{ runner.os == 'Linux' }}
+        if: ${{ matrix.runner == 'ubuntu-24.04' }}
+        shell: bash
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y build-essential libclang-dev libpipewire-0.3-dev pkg-config rpm
@@ -165,283 +363,326 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
         run: pnpm --dir electron package "$PLATFORM"
       - name: Upload main process source maps
+        if: ${{ env.SENTRY_ENABLED == 'true' }}
         shell: bash
         run: node scripts/ci/upload-sentry-sourcemaps.mjs electron/dist app:///dist
-      - name: Attest bundles
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: |
-            electron/release/*.exe
-            electron/release/*.msi
-            electron/release/*.deb
-            electron/release/*.rpm
-            electron/release/*.AppImage
-            electron/release/*.tar.gz
       - name: Publish Electron bundles and update metadata
         shell: bash
         run: node electron/publish-updates.mjs
-  build-nightly-flatpak:
-    name: Build nightly ${{ matrix.flavor }} Flatpak ${{ matrix.arch }}
-    needs: setup-release
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
-    if: ${{ needs.setup-release.outputs.nightly == 'true' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - flavor: electron
-            arch: x86_64
-            runner: ubuntu-24.04
-            tarball: sable-@VERSION@-x64.tar.gz
-            render-flag: --electron
-            manifest: electron/nightly/moe.sable.next.electron.Nightly.yml
-    permissions:
-      contents: read
-    env:
-      ARCH: ${{ matrix.arch }}
-      TARBALL: ${{ matrix.tarball }}
-      RENDER_FLAG: ${{ matrix.render-flag }}
-      MANIFEST: packaging/flatpak/${{ matrix.manifest }}
-      TAG: ${{ needs.setup-release.outputs.tag }}
-      VERSION: ${{ needs.setup-release.outputs.version }}
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.setup-release.outputs.ref }}
-          persist-credentials: false
-      # x86_64 is built on Forgejo, so its tarball can lag this run or never
-      # arrive. That arch is skipped rather than failing the nightly.
-      - name: Measure the release tarball
-        id: tarball
-        shell: bash
-        run: |
-          tarball="${TARBALL//@VERSION@/$VERSION}"
-          if ! node scripts/ci/forgejo-release.mjs wait-assets \
-                 --names "$tarball" --attempts 140 --interval 30; then
-            echo "::warning::$tarball never appeared; skipping the $ARCH Flatpak."
-            exit 0
-          fi
-          mkdir -p tarball
-          node scripts/ci/forgejo-release.mjs download --pattern "$tarball" --dir tarball
-          {
-            echo "SHA256=$(sha256sum "tarball/$tarball" | awk '{print $1}')"
-            echo "SIZE=$(stat -c %s "tarball/$tarball")"
-          } >> "$GITHUB_ENV"
-          echo 'built=true' >> "$GITHUB_OUTPUT"
-      - name: Install flatpak-builder
-        if: ${{ steps.tarball.outputs.built == 'true' }}
-        shell: bash
-        run: |
-          sudo apt-get update
-          # elfutils supplies eu-strip, which flatpak-builder needs.
-          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder elfutils
-          flatpak remote-add --user --if-not-exists flathub \
-            https://dl.flathub.org/repo/flathub.flatpakrepo
-      - name: Render the manifest
-        if: ${{ steps.tarball.outputs.built == 'true' }}
-        shell: bash
-        run: |
-          if [ "$ARCH" = 'x86_64' ]; then
-            node scripts/ci/render-flatpak-nightly.mjs $RENDER_FLAG "$VERSION" "$TAG" "$SHA256:$SIZE" -
-          else
-            node scripts/ci/render-flatpak-nightly.mjs $RENDER_FLAG "$VERSION" "$TAG" - "$SHA256:$SIZE"
-          fi
-      - name: Build the Flatpak
-        if: ${{ steps.tarball.outputs.built == 'true' }}
-        shell: bash
-        run: |
-          # rofiles-fuse is unavailable on hosted runners.
-          flatpak-builder \
-            --user \
-            --install-deps-from=flathub \
-            --force-clean \
-            --disable-rofiles-fuse \
-            --default-branch=master \
-            --repo=repo \
-            builddir "$MANIFEST"
-      - name: Confirm the release tarball was not replaced
-        if: ${{ steps.tarball.outputs.built == 'true' }}
-        shell: bash
-        run: |
-          tarball="${TARBALL//@VERSION@/$VERSION}"
-          url="$FORGEJO_URL/$FORGEJO_REPOSITORY/releases/download/$TAG/$tarball"
-          live="$(curl -fsSLI "$url" | tr -d '\r' | awk 'tolower($1) == "content-length:" {size = $2} END {print size}')"
-          if [ "$live" != "$SIZE" ]; then
-            echo "::error::$tarball is $live bytes on the release but the manifest recorded $SIZE."
-            exit 1
-          fi
-      - name: Upload the exported repo
-        if: ${{ steps.tarball.outputs.built == 'true' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: flatpak-nightly-repo-${{ matrix.flavor == 'electron' && 'electron-' || '' }}${{ matrix.arch }}
-          path: repo
-          if-no-files-found: error
-          retention-days: 1
-          include-hidden-files: true
-  publish-nightly-flatpak:
-    name: Publish the nightly Flatpak repo
-    needs: [setup-release, build-nightly-flatpak]
+  # One universal release APK per run: the per-ABI splits and the Play Store
+  # bundle stay out of CI, since neither an F-Droid-style catalog nor Play is
+  # fed from here. Nightlies carry aarch64 only, so the scheduled build stays
+  # cheap; a stable release ships all four ABIs in the single universal APK.
+  android:
+    name: Build Android
+    needs: [setup-release, build-web]
+    if: ${{ needs.setup-release.outputs.skip != 'true' && needs.build-web.result == 'success' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    if: ${{ !cancelled() && needs.setup-release.outputs.nightly == 'true' && needs.setup-release.outputs.skip != 'true' }}
+    timeout-minutes: 120
     permissions:
-      actions: read
-      contents: read
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+      contents: write
     env:
-      TAG: ${{ needs.setup-release.outputs.tag }}
       VERSION: ${{ needs.setup-release.outputs.version }}
+      TAG: ${{ needs.setup-release.outputs.tag }}
+      # Space-separated lists: nightlies ship aarch64 only.
+      RUST_TARGETS: ${{ needs.setup-release.outputs.nightly == 'true' && 'aarch64-linux-android' || 'aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android' }}
+      # The same ABIs under the names `tauri android build --target` takes.
+      ANDROID_TARGETS: ${{ needs.setup-release.outputs.nightly == 'true' && 'aarch64' || 'aarch64 armv7 i686 x86_64' }}
+      # Read by src-tauri/build.rs, which bakes them into the binary.
+      VITE_SENTRY_DSN: ${{ secrets.VITE_SENTRY_DSN }}
+      SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+      SENTRY_ORG: ${{ secrets.SENTRY_ORG }}
+      SENTRY_PROJECT: ${{ secrets.SENTRY_PROJECT }}
+      VITE_SENTRY_ENVIRONMENT: ${{ needs.setup-release.outputs.nightly == 'true' && 'preview' || 'production' }}
+      VITE_APP_VERSION: ${{ needs.setup-release.outputs.version }}
+      SABLE_BUILD_FLAVOR: ${{ needs.setup-release.outputs.nightly == 'true' && 'nightly' || 'stable' }}
+      # Nightlies read their update manifest from the release that carries
+      # them, so the endpoint is absent for a stable build.
+      UPDATER_ENDPOINT: ${{ needs.setup-release.outputs.nightly == 'true' && 'https://github.com/jasonlaguidice/sable/releases/download/nightly/latest.json' || '' }}
+      GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      SENTRY_ENABLED: ${{ secrets.SENTRY_AUTH_TOKEN != '' && secrets.SENTRY_ORG != '' && secrets.SENTRY_PROJECT != '' && secrets.VITE_SENTRY_DSN != '' && 'true' || 'false' }}
+      # Both SDK components come from the mise profile rather than from the
+      # runner image, so Gradle and the Rust linker cannot disagree.
+      MISE_ENV: tauri
+      CARGO_BUILD_JOBS: '2'
+      IS_NIGHTLY: ${{ needs.setup-release.outputs.nightly }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.setup-release.outputs.ref }}
           persist-credentials: false
-      - name: Check for the signing key and the built repos
-        id: gate
-        shell: bash
-        env:
-          FLATPAK_GPG_KEY: ${{ secrets.FLATPAK_GPG_KEY }}
-          FLATPAK_GPG_KEY_ID: ${{ secrets.FLATPAK_GPG_KEY_ID }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if [ -z "${FLATPAK_GPG_KEY:-}" ] || [ -z "${FLATPAK_GPG_KEY_ID:-}" ]; then
-            echo "::notice::FLATPAK_GPG_KEY/FLATPAK_GPG_KEY_ID are not set; skipping the Flatpak publish."
-            echo 'enabled=false' >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          # The repo is rebuilt from scratch, so publishing one arch delists the other.
-          built="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
-                     --paginate --jq '.artifacts[].name')"
-          if ! printf '%s\n' "$built" | grep -qx 'flatpak-nightly-repo-electron-x86_64'; then
-            echo '::notice::No x86_64 Flatpak repo; skipping the publish.'
-            echo 'enabled=false' >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          url="$FORGEJO_URL/$FORGEJO_REPOSITORY/releases/download/$TAG/sable-$VERSION-x64.tar.gz"
-          for attempt in $(seq 20); do
-            if curl -fsSL -r 0-0 -o /dev/null "$url"; then
-              unset url
-              break
-            fi
-            echo "Waiting for $url ($attempt/20)…"
-            sleep 30
-          done
-          if [ -n "${url:-}" ]; then
-            echo "::notice::$url is not public yet; skipping the publish."
-            echo 'enabled=false' >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo 'enabled=true' >> "$GITHUB_OUTPUT"
-      - name: Install flatpak
-        if: ${{ steps.gate.outputs.enabled == 'true' }}
-        shell: bash
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends flatpak ostree
-      - name: Download the exported repos
-        if: ${{ steps.gate.outputs.enabled == 'true' }}
+      - name: Download web assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: flatpak-nightly-repo-*
-          path: arch-repos
-      - name: Import the signing key
-        if: ${{ steps.gate.outputs.enabled == 'true' }}
+          name: web-assets
+          path: .
+      - name: Drop assets the native app never loads
         shell: bash
-        env:
-          FLATPAK_GPG_KEY: ${{ secrets.FLATPAK_GPG_KEY }}
-        run: |
-          export GNUPGHOME="$RUNNER_TEMP/gnupg"
-          mkdir -p "$GNUPGHOME"
-          chmod 700 "$GNUPGHOME"
-          printf '%s\n' "$FLATPAK_GPG_KEY" | gpg --batch --import
-          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
-      - name: Assemble and sign the repo
-        if: ${{ steps.gate.outputs.enabled == 'true' }}
-        shell: bash
-        env:
-          FLATPAK_GPG_KEY_ID: ${{ secrets.FLATPAK_GPG_KEY_ID }}
-        run: |
-          # A fresh repo each night: older commits point at pruned assets.
-          mkdir -p site/repo
-          ostree --repo=site/repo init --mode=archive-z2
-          # download-artifact extracts a solo pattern match directly into the
-          # path; multiple matches land in per-artifact subdirectories.
-          if [ -e arch-repos/config ]; then
-            repos=(arch-repos/)
-          else
-            repos=(arch-repos/*/)
-          fi
-          for src in "${repos[@]}"; do
-            # Zip artifacts drop empty directories; ostree needs refs/remotes
-            # to exist when listing the source repo's refs.
-            mkdir -p "$src/refs/remotes"
-            echo "Pulling $src"
-            ostree --repo=site/repo pull-local "$src"
-          done
-          # build-update-repo signs the summary, not the commits under it.
-          ostree --repo=site/repo refs | while read -r ref; do
-            commit="$(ostree --repo=site/repo rev-parse "$ref")"
-            ostree --repo=site/repo gpg-sign \
-              --gpg-homedir="$GNUPGHOME" "$commit" "$FLATPAK_GPG_KEY_ID"
-          done
-          flatpak build-update-repo \
-            --title='Sable Nightly' \
-            --default-branch=master \
-            --gpg-sign="$FLATPAK_GPG_KEY_ID" \
-            --gpg-homedir="$GNUPGHOME" \
-            site/repo
-          ostree --repo=site/repo refs
-      - name: Write the .flatpakrepo and landing page
-        if: ${{ steps.gate.outputs.enabled == 'true' }}
-        shell: bash
-        env:
-          FLATPAK_GPG_KEY_ID: ${{ secrets.FLATPAK_GPG_KEY_ID }}
-        run: |
-          owner="${GITHUB_REPOSITORY%%/*}"
-          name="${GITHUB_REPOSITORY##*/}"
-          base="https://$(printf '%s' "$owner" | tr '[:upper:]' '[:lower:]').github.io/$name"
-          gpgkey="$(gpg --homedir "$GNUPGHOME" --export "$FLATPAK_GPG_KEY_ID" | base64 -w0)"
-
-          sed -e "s|@REPO_URL@|$base/repo/|" -e "s|@GPGKEY@|$gpgkey|" \
-            packaging/flatpak/nightly/sable-next-nightly.flatpakrepo.in \
-            > site/sable-next-nightly.flatpakrepo
-
-          sed -e "s|@BASE_URL@|$base|g" -e "s|@VERSION@|$VERSION|g" \
-            packaging/flatpak/nightly/index.html.in > site/index.html
-      - name: Upload the Pages artifact
-        if: ${{ steps.gate.outputs.enabled == 'true' }}
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        run: rm -rf dist/deepfilternet3 dist/_app/immutable/workers
+      - name: Set up app
+        uses: ./.github/actions/setup
         with:
-          path: site
-      - name: Deploy to GitHub Pages
-        id: deploy
-        if: ${{ steps.gate.outputs.enabled == 'true' }}
-        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
-  handoff:
-    name: Publish handoff manifest
+          rust: 'true'
+          rust-cache-key: tauri-android
+          install-mise-tools: 'false'
+      # The runner image ships neither the SDK nor the NDK, and the Gradle
+      # plugin would refuse an NDK newer than the one the Rust crates link
+      # against, so both are installed from the mise profile.
+      - name: Set up Android SDK and NDK
+        shell: bash
+        run: mise run tauri:setup:android
+      - name: Add Rust targets
+        shell: bash
+        run: |
+          # shellcheck disable=SC2086 # RUST_TARGETS is a space-separated list.
+          rustup target add $RUST_TARGETS
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6.4.0
+        with:
+          cache-provider: basic
+          cache-read-only: false
+      - name: Limit Gradle memory
+        shell: bash
+        run: |
+          printf '\n%s\n' \
+            'org.gradle.workers.max=1' \
+            'org.gradle.jvmargs=-Xmx4096m -Dfile.encoding=UTF-8' \
+            'kotlin.daemon.jvmargs=-Xmx512m' \
+            >> src-tauri/gen/android/gradle.properties
+      - name: Stamp release version into tauri.conf.json
+        shell: bash
+        run: |
+          args=''
+          [ -n "$UPDATER_ENDPOINT" ] && args="--updater-endpoint=$UPDATER_ENDPOINT"
+          node scripts/ci/set-tauri-version.mjs "$VERSION" $args
+      - name: Prepare nightly Android package
+        if: ${{ needs.setup-release.outputs.nightly == 'true' }}
+        shell: bash
+        run: |
+          app_dir=src-tauri/gen/android/app
+          build_src_dir=src-tauri/gen/android/buildSrc
+          nightly_package_dir=moe/sable/next/nightly
+          nightly_source_dir="$RUNNER_TEMP/android-nightly-package"
+
+          # Tauri resolves sources from the active identifier's package path.
+          mkdir -p "$nightly_source_dir"
+          cp -a "$app_dir/src/main/java/moe/sable/next" "$nightly_source_dir/app"
+          cp -a "$build_src_dir/src/main/java/moe/sable/next" "$nightly_source_dir/buildSrc"
+          find "$nightly_source_dir" -type f -exec sed -i \
+            's/moe\.sable\.next/moe.sable.next.nightly/g' {} +
+          rm -rf "$app_dir/src/main/java/moe/sable/next" "$build_src_dir/src/main/java/moe/sable/next"
+          mkdir -p "$app_dir/src/main/java/moe/sable/next" "$build_src_dir/src/main/java/moe/sable/next"
+          mv "$nightly_source_dir/app" "$app_dir/src/main/java/$nightly_package_dir"
+          mv "$nightly_source_dir/buildSrc" "$build_src_dir/src/main/java/$nightly_package_dir"
+          sed -i 's/moe\.sable\.next/moe.sable.next.nightly/g' \
+            "$app_dir/build.gradle.kts" "$app_dir/src/main/AndroidManifest.xml" \
+            "$app_dir/src/main/res/xml/shortcuts.xml"
+          sed -i \
+            -e 's/Java_moe_sable_next_MainActivity/Java_moe_sable_next_nightly_MainActivity/g' \
+            -e 's#moe/sable/next/MainActivity#moe/sable/next/nightly/MainActivity#g' \
+            src-tauri/src/mobile.rs
+      - name: Write Firebase config
+        shell: bash
+        run: |
+          if [ -n "${GOOGLE_SERVICES_JSON:-}" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON" > src-tauri/gen/android/app/google-services.json
+            expected='moe.sable.next'
+            [ "$IS_NIGHTLY" = 'true' ] && expected='moe.sable.next.nightly'
+            if ! jq -e --arg id "$expected" \
+              'any(.client[]; .client_info.android_client_info.package_name == $id)' \
+              src-tauri/gen/android/app/google-services.json > /dev/null; then
+              echo "::error::GOOGLE_SERVICES_JSON has no Firebase Android app for $expected."
+              exit 1
+            fi
+          else
+            echo '::warning::GOOGLE_SERVICES_JSON is not set; push notifications will not work in this build.'
+          fi
+      - name: Set up Android signing
+        if: ${{ env.ANDROID_KEYSTORE_BASE64 != '' }}
+        shell: bash
+        run: |
+          cd src-tauri/gen/android
+          umask 077
+          {
+            printf 'keyAlias=%s\n' "$ANDROID_KEY_ALIAS"
+            printf 'password=%s\n' "$ANDROID_KEY_PASSWORD"
+            printf 'storePassword=%s\n' "$ANDROID_KEYSTORE_PASSWORD"
+            printf 'storeFile=%s\n' "$RUNNER_TEMP/keystore.jks"
+          } > keystore.properties
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/keystore.jks"
+      - name: Warn about the missing signing key
+        if: ${{ env.ANDROID_KEYSTORE_BASE64 == '' }}
+        shell: bash
+        run: echo '::warning::Android signing secrets are missing; the APK is not signed with a release key.'
+      - name: Build Android APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          config_args=(--config src-tauri/tauri.ci.conf.json)
+          [ "$IS_NIGHTLY" = 'true' ] && config_args+=(--config src-tauri/tauri.nightly.conf.json)
+          # shellcheck disable=SC2086 # ANDROID_TARGETS is a space-separated list.
+          pnpm tauri android build "${config_args[@]}" --apk --target $ANDROID_TARGETS
+          if [ "$SENTRY_ENABLED" = 'true' ]; then
+            symbol_dirs=()
+            # shellcheck disable=SC2086 # RUST_TARGETS is a space-separated list.
+            for target in $RUST_TARGETS; do symbol_dirs+=("target/$target/release"); done
+            node scripts/ci/upload-sentry-symbols.mjs "${symbol_dirs[@]}"
+          fi
+          out='src-tauri/gen/android/app/build/outputs'
+          apk="$(find "$out/apk/universal/release" -name '*.apk' -type f | head -n 1)"
+          [ -n "$apk" ] || { echo 'APK not found' >&2; exit 1; }
+          mv "$apk" "$(dirname "$apk")/sable-${VERSION}-android-universal.apk"
+      - name: Verify the APK is signed
+        if: ${{ env.ANDROID_KEYSTORE_BASE64 != '' }}
+        shell: bash
+        run: |
+          apk="src-tauri/gen/android/app/build/outputs/apk/universal/release/sable-${VERSION}-android-universal.apk"
+          sdk="$(mise exec -- printenv ANDROID_HOME)"
+          apksigner="$(find "$sdk/build-tools" -name apksigner -type f | sort | tail -n 1)"
+          [ -n "$apksigner" ] || { echo 'apksigner not found' >&2; exit 1; }
+          mise exec -- "$apksigner" verify --print-certs "$apk"
+      - name: Remove the signing keystore
+        if: ${{ always() }}
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/keystore.jks" src-tauri/gen/android/keystore.properties
+      - name: Attach Android bundles to release
+        shell: bash
+        run: |
+          mapfile -d '' bundles < <(find src-tauri/gen/android/app/build/outputs -type f \
+            -name 'sable-*.apk' -print0)
+          [ "${#bundles[@]}" -gt 0 ] || { echo 'No Android bundles found' >&2; exit 1; }
+          node scripts/ci/github-release.mjs upload "${bundles[@]}"
+  # Disabled: a private repository pays for every macOS runner minute, so this
+  # job would drain the billing quota without ever shipping a signed app.
+  electron-macos:
+    name: macOS arm64 (Electron)
+    if: ${{ false }}
+    needs: [setup-release, build-web]
+    runs-on: macos-latest
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.setup-release.outputs.version }}
+      TAG: ${{ needs.setup-release.outputs.tag }}
+      SHA: ${{ github.sha }}
+      # Baked into the main process by electron/build.mjs.
+      VITE_SENTRY_DSN: ${{ secrets.VITE_SENTRY_DSN }}
+      SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+      SENTRY_ORG: ${{ secrets.SENTRY_ORG }}
+      SENTRY_PROJECT: ${{ secrets.SENTRY_PROJECT }}
+      VITE_SENTRY_ENVIRONMENT: ${{ needs.setup-release.outputs.nightly == 'true' && 'preview' || 'production' }}
+      VITE_APP_VERSION: ${{ needs.setup-release.outputs.version }}
+      SABLE_BUILD_FLAVOR: ${{ needs.setup-release.outputs.nightly == 'true' && 'nightly' || 'stable' }}
+      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      SENTRY_ENABLED: ${{ secrets.SENTRY_AUTH_TOKEN != '' && secrets.SENTRY_ORG != '' && secrets.SENTRY_PROJECT != '' && secrets.VITE_SENTRY_DSN != '' && 'true' || 'false' }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.setup-release.outputs.ref }}
+          persist-credentials: false
+      - name: Download web assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-assets
+          path: .
+      - name: Set up app
+        uses: ./.github/actions/setup
+        with:
+          rust: 'true'
+          rust-cache-key: electron-macos
+          install-mise-tools: 'false'
+      - name: Write the App Store Connect API key
+        env:
+          APP_STORE_API_KEY_BASE64: ${{ secrets.APP_STORE_API_KEY_BASE64 }}
+          APP_STORE_API_ISSUER_ID: ${{ secrets.APP_STORE_API_ISSUER_ID }}
+          APP_STORE_API_KEY_ID: ${{ secrets.APP_STORE_API_KEY_ID }}
+        run: |
+          if [ -n "${APP_STORE_API_KEY_BASE64:-}" ]; then
+            key_dir="$HOME/.appstoreconnect/private_keys"
+            mkdir -p "$key_dir"
+            printf '%s' "$APP_STORE_API_KEY_BASE64" \
+              | base64 --decode > "$key_dir/AuthKey_${APP_STORE_API_KEY_ID}.p8"
+            echo "APPLE_API_KEY=$key_dir/AuthKey_${APP_STORE_API_KEY_ID}.p8" >> "$GITHUB_ENV"
+            echo "APPLE_API_ISSUER=$APP_STORE_API_ISSUER_ID" >> "$GITHUB_ENV"
+          fi
+      - name: Import the signing identity
+        if: ${{ env.APPLE_CERTIFICATE != '' }}
+        env:
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password="$(uuidgen)"
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security list-keychains -d user -s "$keychain"
+          echo "CSC_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+      # Signing stays optional: without APPLE_CERTIFICATE the app is built
+      # unsigned (and the update manifests stay unverifiable), which is the
+      # expected configuration while no Apple developer identity is configured.
+      - name: Package
+        run: pnpm --dir electron package --mac
+      - name: Remove the signing keychain
+        if: ${{ always() && env.APPLE_CERTIFICATE != '' }}
+        run: security delete-keychain "$CSC_KEYCHAIN" || true
+      - name: Upload main process source maps
+        if: ${{ env.SENTRY_ENABLED == 'true' }}
+        run: node scripts/ci/upload-sentry-sourcemaps.mjs electron/dist app:///dist
+      - name: Publish Electron bundles and update metadata
+        run: node electron/publish-updates.mjs
+  # Only nightly builds prune: a stable release must never drop a nightly that
+  # an update manifest still points at.
+  prune-nightlies:
+    name: Prune old nightly releases
     needs: [setup-release, electron]
+    if: ${{ needs.setup-release.outputs.nightly == 'true' && needs.setup-release.outputs.skip != 'true' && needs.electron.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
-      contents: read
+      contents: write
     env:
       TAG: ${{ needs.setup-release.outputs.tag }}
-      VERSION: ${{ needs.setup-release.outputs.version }}
+      NIGHTLY_KEEP: 20
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.setup-release.outputs.ref }}
           persist-credentials: false
-      - name: Build and upload handoff manifest
+      # A manifest names every nightly whose bundles it still serves, so
+      # pruning a named tag would leave the older manifests pointing at a
+      # deleted release. The tags the current manifests name are protected;
+      # the keep count bounds how many older nightlies stay attached.
+      - name: Collect the referenced nightly releases
+        id: used
+        shell: bash
         run: |
-          jq -n --arg version "$VERSION" '{version: $version}' > github-bundles.json
-          node scripts/ci/forgejo-release.mjs upload github-bundles.json
+          set -euo pipefail
+          mkdir -p channel
+          # The channel release is absent on the very first nightly, which
+          # then leaves only this release's own manifests to read.
+          node scripts/ci/github-release.mjs download --tag nightly --pattern '*.yml' --dir channel || true
+          node scripts/ci/github-release.mjs download --tag "$TAG" --pattern '*.yml' --dir channel || true
+          mapped="$(grep -ohE 'releases/download/nightly-[^"]+' channel/* 2>/dev/null \
+            | cut -d/ -f3 | cut -d? -f1 | sort -u || true)"
+          protect=
+          for tag in $mapped; do protect="$protect,$tag"; done
+          echo "protect=$protect" >> "$GITHUB_OUTPUT"
+      - name: Prune
+        shell: bash
+        run: node scripts/ci/github-release.mjs prune --tag "$TAG" --keep "$NIGHTLY_KEEP" --protect "${{ steps.used.outputs.protect }}"

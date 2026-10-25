@@ -8,7 +8,6 @@ import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
@@ -58,16 +57,13 @@ for (const version of ['2.0.3', '2.0.3-nightly.261015175835.07839ca83887']) {
             send({ error: 'Artifact upload failed' }, 500);
             return;
           }
-          const form = await new Request(url, {
-            method: 'POST',
-            headers: request.headers,
-            body: Readable.toWeb(request),
-            duplex: 'half',
-          }).formData();
+          // GitHub takes the raw application/octet-stream body, not a form.
+          const chunks = [];
+          for await (const chunk of request) chunks.push(chunk);
           uploads.push({
             release: Number(url.pathname.match(/\/releases\/(\d+)/)[1]),
             name: url.searchParams.get('name'),
-            body: await form.get('attachment').text(),
+            body: Buffer.concat(chunks).toString(),
           });
           send({}, 201);
         } else {
@@ -101,7 +97,7 @@ for (const version of ['2.0.3', '2.0.3-nightly.261015175835.07839ca83887']) {
       assert.equal(config.provider, 'generic');
       assert.equal(
         config.url,
-        `https://git.sable.moe/SableClient/sable-next/releases/download/${channel}`
+        `https://github.com/jasonlaguidice/sable/releases/download/${channel}`
       );
       const extensions = platform === 'mac' ? ['dmg', 'zip'] : ['AppImage'];
       for (const ext of extensions) {
@@ -126,13 +122,13 @@ for (const version of ['2.0.3', '2.0.3-nightly.261015175835.07839ca83887']) {
         run(process.execPath, [join(electronDir, 'publish-updates.mjs'), directory], {
           env: {
             ...process.env,
-            FORGEJO_URL: baseUrl,
-            FORGEJO_REPOSITORY: 'SableClient/sable-next',
-            FORGEJO_TOKEN: 'test-token',
+            GITHUB_API_URL: `${baseUrl}/api`,
+            GITHUB_UPLOADS_URL: baseUrl,
+            GITHUB_REPOSITORY: 'jasonlaguidice/sable',
+            GITHUB_TOKEN: 'test-token',
             TAG: tag,
             VERSION: version,
             SHA: 'test-revision',
-            GITHUB_TOKEN: 'test-token',
           },
         });
       const channelUploads = uploads.filter((upload) => upload.release === 2).length;
@@ -147,7 +143,7 @@ for (const version of ['2.0.3', '2.0.3-nightly.261015175835.07839ca83887']) {
       assert.equal(manifest.version, version);
       for (const file of manifest.files) {
         const url = new URL(file.url);
-        assert.ok(url.pathname.startsWith(`/SableClient/sable-next/releases/download/${tag}/`));
+        assert.ok(url.pathname.startsWith(`/jasonlaguidice/sable/releases/download/${tag}/`));
         const artifact = decodeURIComponent(url.pathname.split('/').at(-1));
         const uploaded = uploads.find((upload) => upload.release === 1 && upload.name === artifact);
         assert.ok(uploads.indexOf(uploaded) < uploads.indexOf(published));

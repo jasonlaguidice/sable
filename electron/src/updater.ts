@@ -11,8 +11,8 @@ function notesOf({ releaseNotes }: UpdateInfo): string | undefined {
 }
 
 const FEEDS = {
-  stable: 'https://git.sable.moe/SableClient/sable-next/releases/download/latest/',
-  nightly: 'https://git.sable.moe/SableClient/sable-next/releases/download/nightly/',
+  stable: 'https://github.com/jasonlaguidice/sable/releases/download/latest/',
+  nightly: 'https://github.com/jasonlaguidice/sable/releases/download/nightly/',
 };
 const builtChannel = app.getVersion().includes('-nightly.') ? 'nightly' : 'stable';
 

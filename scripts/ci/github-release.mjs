@@ -1,10 +1,11 @@
-import { createWriteStream, openAsBlob } from 'node:fs';
+import { createWriteStream } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
-import { forgejo as request } from '../lib/forgejo.mjs';
+import { github as request, uploadsUrl } from '../lib/github.mjs';
 
 const getRelease = (tag) =>
   request('GET', `/releases/tags/${encodeURIComponent(tag)}`, { allow404: true });
@@ -55,17 +56,18 @@ async function waitForRelease(tag, attempts, intervalMs) {
   throw new Error(`Release ${tag} was not found.`);
 }
 
+// GitHub reads an asset as raw application/octet-stream, not as a multipart form.
 async function uploadAssets(tag, files) {
   const release = await requireRelease(tag);
   for (const file of files) {
     const name = basename(file);
     const stale = release.assets?.find((asset) => asset.name === name);
-    if (stale) await request('DELETE', `/releases/${release.id}/assets/${stale.id}`);
+    if (stale) await request('DELETE', `/releases/assets/${stale.id}`);
 
-    const form = new FormData();
-    form.append('attachment', await openAsBlob(file), name);
-    await request('POST', `/releases/${release.id}/assets?name=${encodeURIComponent(name)}`, {
-      body: form,
+    const assetPath = `/releases/${release.id}/assets?name=${encodeURIComponent(name)}`;
+    await request('POST', uploadsUrl(assetPath), {
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: await readFile(file),
     });
     console.log(`Uploaded ${name}`);
   }
@@ -76,14 +78,19 @@ async function listAssets(tag) {
   return release?.assets ?? [];
 }
 
+const downloadUrl = (asset) => `/releases/assets/${asset.id}`;
+
 async function downloadAssets(tag, pattern, directory) {
   const matcher = new RegExp(
     `^${pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`
   );
   const assets = (await listAssets(tag)).filter((asset) => matcher.test(asset.name));
   for (const asset of assets) {
-    const response = await fetch(asset.browser_download_url, {
-      headers: { Authorization: `token ${process.env.FORGEJO_TOKEN}` },
+    // Account-protected assets only answer with their metadata unless asked for the
+    // raw bytes, and GitHub redirects the download to a signed bucket URL.
+    const response = await request('GET', downloadUrl(asset), {
+      headers: { Accept: 'application/octet-stream' },
+      raw: true,
     });
     if (!response.ok) throw new Error(`Downloading ${asset.name} failed: ${response.status}`);
     await pipeline(Readable.fromWeb(response.body), createWriteStream(join(directory, asset.name)));
@@ -92,8 +99,7 @@ async function downloadAssets(tag, pattern, directory) {
 }
 
 async function findPrevious(assetName, excludeTag) {
-  const releases = await request('GET', '/releases?limit=100');
-  for (const release of releases ?? []) {
+  for (const release of await listReleases()) {
     if (release.draft || release.prerelease) continue;
     if (release.tag_name === excludeTag) continue;
     if (release.assets?.some((asset) => asset.name === assetName)) return release.tag_name;
@@ -104,14 +110,14 @@ async function findPrevious(assetName, excludeTag) {
 async function listReleases() {
   const releases = [];
   for (let page = 1; ; page += 1) {
-    const batch = await request('GET', `/releases?limit=50&page=${page}`);
+    const batch = await request('GET', `/releases?per_page=100&page=${page}`);
     if (!batch?.length) return releases;
     releases.push(...batch);
   }
 }
 
-// Deleting a release drops its attachments but leaves a tag-only entry behind,
-// which then has to go through the tags endpoint.
+// GitHub clears an asset the moment its release goes, but the tag stays behind,
+// which would lock the tag out of any later release.
 async function pruneNightlies(keep, currentTag, protectedTags) {
   const nightlies = (await listReleases())
     .filter((release) => release.prerelease && release.tag_name.startsWith('nightly-'))
@@ -119,7 +125,9 @@ async function pruneNightlies(keep, currentTag, protectedTags) {
   for (const release of nightlies.slice(keep)) {
     if (release.tag_name === currentTag || protectedTags.includes(release.tag_name)) continue;
     await request('DELETE', `/releases/${release.id}`);
-    await request('DELETE', `/tags/${encodeURIComponent(release.tag_name)}`, { allow404: true });
+    await request('DELETE', `/git/refs/tags/${encodeURIComponent(release.tag_name)}`, {
+      allow404: true,
+    });
     console.log(`Pruned ${release.tag_name}`);
   }
 }
@@ -220,7 +228,7 @@ switch (command) {
     break;
   default:
     console.error(
-      'Usage: forgejo-release.mjs <ensure|wait|wait-assets|upload|download|find-previous|prune|edit|body> [flags]'
+      'Usage: github-release.mjs <ensure|wait|wait-assets|upload|download|find-previous|prune|edit|body> [flags]'
     );
     process.exit(1);
 }
