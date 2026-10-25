@@ -55,6 +55,7 @@ mod room_list_rows;
 mod room_settings;
 mod room_widgets;
 mod rooms;
+mod schedule_encryption;
 mod scheduled;
 mod sealed_account_data;
 pub mod search;

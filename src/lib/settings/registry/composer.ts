@@ -4,7 +4,6 @@ import CodeIcon from 'phosphor-svelte/lib/CodeIcon';
 import GifIcon from 'phosphor-svelte/lib/GifIcon';
 import KeyReturnIcon from 'phosphor-svelte/lib/KeyReturnIcon';
 import MapPinIcon from 'phosphor-svelte/lib/MapPinIcon';
-import LockIcon from 'phosphor-svelte/lib/LockIcon';
 import MicrophoneIcon from 'phosphor-svelte/lib/MicrophoneIcon';
 import SquaresFourIcon from 'phosphor-svelte/lib/SquaresFourIcon';
 import PencilSimpleIcon from 'phosphor-svelte/lib/PencilSimpleIcon';
@@ -135,14 +134,6 @@ export const composerCategory: SettingsCategory = {
       section: 'sending',
       icon: BellIcon,
       name: 'settings.mentionInReplies',
-      type: 'boolean',
-    },
-    {
-      key: 'scheduleInEncryptedRooms',
-      section: 'sending',
-      icon: LockIcon,
-      name: 'settings.scheduleInEncryptedRooms',
-      description: 'settings.scheduleInEncryptedRoomsHint',
       type: 'boolean',
     },
     {

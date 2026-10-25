@@ -2152,8 +2152,6 @@
     "composerStickerButton": "Sticker button",
     "composerEmoteButton": "Emote button",
     "composerVoiceButton": "Voice message button",
-    "scheduleInEncryptedRooms": "Allow scheduling in encrypted rooms",
-    "scheduleInEncryptedRoomsHint": "Scheduled messages stay unencrypted until sent.",
     "sendAttachmentAsCaption": "Use message text as attachment caption",
     "sendAttachmentsAsGallery": "Combine attachments into a gallery",
     "imageMetadata": "Image metadata",
@@ -3121,10 +3119,9 @@
       }
     },
     "scheduleTitle": "Schedule this message",
-    "scheduleExplain": "Unencrypted rooms hand the message to the homeserver, which sends it whether or not Sable is running. In an encrypted room it is held on your devices and goes out from whichever one is open at the time.",
+    "scheduleExplain": "Scheduling is handled by the homeserver, which sends the message at the chosen time whether or not Sable is running, in encrypted rooms too (the message is encrypted when you schedule it).",
     "scheduleEmpty": "Write the message first, then pick a time.",
-    "scheduleEncryptedNote": "This room is encrypted, so the message waits in your account data as plain text and goes out from whichever device of yours is open at the time.",
-    "scheduleEncryptedBlocked": "Scheduling in encrypted rooms is off. Turn it on in Settings, Composer.",
+    "scheduleEncryptedNote": "This room is encrypted. The message is encrypted now with the room’s current key, and the server sends it at the chosen time even if every device is closed. People who join the room before then can’t read it.",
     "scheduleIn30Minutes": "In 30 minutes",
     "schedulePast": "Pick a time in the future.",
     "scheduleConfirm": "Schedule",
@@ -3144,6 +3141,7 @@
     "scheduledSendFailed": "That scheduled message could not be sent now. It is still scheduled.",
     "scheduledFor": "Sends {{when}}",
     "scheduledPending": "Waiting for a device to be open",
+    "scheduledEncrypted": "Encrypted message. Cancel it and schedule it again to change it.",
     "textColor": "Text colour",
     "highlightColor": "Highlight colour",
     "colorPresets": "Colours",
@@ -3163,7 +3161,9 @@
     "colorRemove": "Remove colour",
     "colorClose": "Close colours",
     "scheduleIn1Hour": "In an hour",
-    "scheduleTomorrow9am": "Tomorrow, 9am"
+    "scheduleTomorrow9am": "Tomorrow, 9am",
+    "scheduledQueueDiscarded_one": "{{count, number}} scheduled message that was waiting on this device was discarded. Scheduling is now handled by the homeserver.",
+    "scheduledQueueDiscarded_other": "{{count, number}} scheduled messages that were waiting on this device were discarded. Scheduling is now handled by the homeserver."
   },
   "search": {
     "resize": "Resize search",

@@ -9,7 +9,6 @@
   import TrashIcon from 'phosphor-svelte/lib/TrashIcon';
 
   import type { ScheduledMessageView } from '#src/generated/protocol';
-  import { sendMessage } from '#lib/core/api/messages.svelte.js';
   import { useCoreClient } from '#lib/core/context.js';
   import { i18n } from '#lib/i18n.js';
   import ActionMenu from '#lib/ui/primitives/ActionMenu.svelte';
@@ -20,19 +19,12 @@
 
   import type { ScheduledTarget } from '#lib/composer/composer-context.js';
   import { scheduledTimeLabel } from './schedule-time.js';
-  import {
-    dequeue,
-    enqueue,
-    queueFor,
-    type QueuedMessage,
-  } from '#lib/composer/scheduled-queue.svelte.js';
 
   interface Props {
     roomId: string;
     /** Every child room of a merged conversation. When set, scheduled sends
-     *  are fetched account-wide and filtered to these rooms, and the
-     *  client-side queue is read across all of them, rather than tracking
-     *  only the currently targeted child. */
+     *  are fetched account-wide and filtered to these rooms rather than
+     *  tracking only the currently targeted child. */
     roomIds?: readonly string[];
     revision?: number;
     editing?: string | null;
@@ -50,13 +42,7 @@
   let remote = $derived(
     fetched.filter((message) => message.delay_id !== editing && !pending.includes(message.delay_id))
   );
-  let local = $derived(
-    (roomIds
-      ? roomIds.flatMap((id) => queueFor(id, core.session?.account_id ?? ''))
-      : queueFor(roomId, core.session?.account_id ?? '')
-    ).filter((message) => message.id !== editing)
-  );
-  let total = $derived(remote.length + local.length);
+  let total = $derived(remote.length);
 
   $effect(() => {
     const merged = roomIds;
@@ -88,9 +74,16 @@
     return i18n.t('composer.scheduledFor', { when: scheduledTimeLabel(ts, Date.now()) });
   }
 
-  function actionsLabel(body: string): string {
+  /** Encrypted entries keep their plaintext on the sending device, so the row
+   *  names what the message is instead of previewing it. */
+  function previewText(message: ScheduledMessageView): string {
+    if (message.encrypted) return i18n.t('composer.scheduledEncrypted');
+    return message.body;
+  }
+
+  function actionsLabel(text: string): string {
     const preview =
-      body.length > PREVIEW_LABEL_LENGTH ? `${body.slice(0, PREVIEW_LABEL_LENGTH)}…` : body;
+      text.length > PREVIEW_LABEL_LENGTH ? `${text.slice(0, PREVIEW_LABEL_LENGTH)}…` : text;
     return i18n.t('composer.scheduledActions', { preview });
   }
 
@@ -140,37 +133,11 @@
       settle(delayId);
     }
   }
-
-  async function sendLocal(message: QueuedMessage): Promise<void> {
-    failure = null;
-    const accountId = core.session?.account_id ?? '';
-    dequeue(message.id, accountId);
-    try {
-      await sendMessage(core.rpc, message.roomId, message.body, {
-        formatted: message.formatted,
-      });
-    } catch (error) {
-      console.warn('[sable composer] sending a queued message failed', error);
-      enqueue(message, accountId);
-      failure = i18n.t('composer.scheduledSendFailed');
-    }
-  }
-
-  function deleteLocal(message: QueuedMessage): void {
-    failure = null;
-    const accountId = core.session?.account_id ?? '';
-    dequeue(message.id, accountId);
-    toasts.undoable(i18n.t('composer.scheduledDeleted'), {
-      label: i18n.t('common.undo'),
-      onUndo: () => {
-        enqueue(message, accountId);
-      },
-    });
-  }
 </script>
 
 {#snippet row(
-  body: string,
+  text: string,
+  encrypted: boolean,
   sends: string,
   onEditMessage: (() => void) | null,
   onSendNow: () => void,
@@ -178,12 +145,12 @@
 )}
   <li>
     <div class="text">
-      <span class="preview">{body}</span>
+      <span class={encrypted ? 'preview muted' : 'preview'}>{text}</span>
       <span class="when">{sends}</span>
     </div>
-    <ActionMenu label={actionsLabel(body)}>
+    <ActionMenu label={actionsLabel(text)}>
       {#snippet trigger({ props })}
-        <IconButton {...props} variant="ghost" size="small" label={actionsLabel(body)}>
+        <IconButton {...props} variant="ghost" size="small" label={actionsLabel(text)}>
           <DotsThreeVerticalIcon />
         </IconButton>
       {/snippet}
@@ -234,9 +201,10 @@
       <ul>
         {#each remote as message (message.delay_id)}
           {@render row(
-            message.body,
+            previewText(message),
+            message.encrypted,
             when(message.delivery_ts),
-            onEdit
+            onEdit && !message.encrypted
               ? () => {
                   onEdit(message.delay_id, message.body, message.formatted, {
                     source: 'server',
@@ -247,24 +215,6 @@
             () => void sendRemote(message.delay_id),
             () => {
               deleteRemote(message.delay_id);
-            }
-          )}
-        {/each}
-        {#each local as message (message.id)}
-          {@render row(
-            message.body,
-            when(message.dueTs),
-            onEdit
-              ? () => {
-                  onEdit(message.id, message.body, message.formatted, {
-                    source: 'queue',
-                    dueTs: message.dueTs,
-                  });
-                }
-              : null,
-            () => void sendLocal(message),
-            () => {
-              deleteLocal(message);
             }
           )}
         {/each}
@@ -336,6 +286,10 @@
     line-height: var(--line-height-small);
     overflow: hidden;
     overflow-wrap: anywhere;
+  }
+
+  .preview.muted {
+    color: var(--surface-var-on-container);
   }
 
   .when {

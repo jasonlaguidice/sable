@@ -45,7 +45,6 @@
   import { rememberAfterLogin } from '#lib/auth/after-login.js';
   import { hasPendingSetup } from '#lib/features/auth/setup/setup-record.js';
   import { readText } from '#lib/platform/local-json.js';
-  import { watchScheduledQueue } from '#lib/features/composer/scheduled-sender.js';
   import {
     alertsNatively,
     forgetLeftNativeConversations,
@@ -78,10 +77,11 @@
     draftsDocumentFor,
     mergedRoomsDocument,
     recentEmojiDocument,
-    scheduledDocumentFor,
     settingsDocument,
     workspaceDocument,
   } from '#lib/settings/sync-documents.js';
+  import { clearLegacyScheduledQueue } from '#lib/settings/legacy-scheduled-cleanup.js';
+  import { toasts } from '#lib/ui/toasts.svelte.js';
   import {
     registerNativePush,
     retryNativePushNow,
@@ -336,18 +336,35 @@
     workspaceDocument(spaceSidebar),
     draftsDocumentFor(core.session?.account_id ?? ''),
     recentEmojiDocument,
-    scheduledDocumentFor(core.session?.account_id ?? ''),
     mergedRoomsDocument,
   ]);
 
   $effect(() => {
     void core.accountRevision;
-    // Merges, scheduled messages and drafts sync even when the settings-sync
-    // preference is unset, so the gate moved into each document's own
-    // `enabled` check (see sync-documents.ts) instead of gating them all.
+    // Merges and drafts sync even when the settings-sync preference is unset,
+    // so the gate moved into each document's own `enabled` check (see
+    // sync-documents.ts) instead of gating them all.
     if (core.status !== 'ready') return;
 
     return accountSync.start(core, syncDocuments);
+  });
+
+  let clearedLegacyQueue: string | null = null;
+
+  $effect(() => {
+    void core.accountRevision;
+    if (core.status !== 'ready' || core.session === null) return;
+    if (clearedLegacyQueue === core.session.account_id) return;
+
+    clearedLegacyQueue = core.session.account_id;
+    void clearLegacyScheduledQueue(core.rpc)
+      .then((cleared) => {
+        if (cleared === 0) return;
+        toasts.info(i18n.t('composer.scheduledQueueDiscarded', { count: cleared }));
+      })
+      .catch((error: unknown) => {
+        console.warn('[sable composer] legacy scheduled queue not cleared', error);
+      });
   });
 
   $effect(() => {
@@ -770,12 +787,6 @@
     void opened.catch((error: unknown) => {
       console.warn('[sable notifications] notification not opened', error);
     });
-  });
-
-  $effect(() => {
-    void core.accountRevision;
-    if (core.status !== 'ready') return;
-    return watchScheduledQueue(core);
   });
 
   $effect(() => {

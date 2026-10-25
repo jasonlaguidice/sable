@@ -1,0 +1,5 @@
+features/search/SearchView.svelte.test.ts:6:35  Cannot find module '#lib/core/commands.svelte.js' or its corresponding type declarations.
+features/search/SearchView.svelte.test.ts:7:15  Module '\"#src/generated/protocol\"' has no exported member 'RoomSummary'.
+features/search/SearchView.svelte.test.ts:115:3  Type '{ room_id: string; event_id: string; body: string; sender: string; origin_server_ts: number; score: number; context_before?: SearchContextView[] | undefined; context_after?: SearchContextView[] | undefined; }' is not assignable to type 'SearchHitView'.\n  Types of property 'context_before' are incompatible.\n    Type 'SearchContextView[] | undefined' is not assig
+features/room/RoomView.svelte.test.ts:6:15  Module '\"#src/generated/protocol\"' has no exported member 'RoomSummary'.
+features/room/RoomView.svelte.test.ts:7:15  Module '\"#lib/rooms/spaces.js\"' declares 'UnreadCount' locally, but it is not exported.

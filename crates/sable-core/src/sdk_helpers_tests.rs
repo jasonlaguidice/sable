@@ -669,21 +669,37 @@ async fn scheduled_listing_refreshes_credentials_and_omits_finalized_events() {
     let mut finalized = pending.clone();
     finalized["delay_id"] = json!("done");
     finalized["finalised_ts"] = json!(6000);
+    let sealed = json!({"delay_id": "sealed", "room_id": "!room:example.org", "type": "m.room.encrypted", "content": {"algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "AwgA", "sender_key": "key", "session_id": "session", "device_id": "DEVICE"}, "delay": 9000, "running_since": 2000});
+    let mut sealed_done = sealed.clone();
+    sealed_done["delay_id"] = json!("sealed-done");
+    sealed_done["finalised_ts"] = json!(11000);
+    let mut other = pending.clone();
+    other["delay_id"] = json!("other");
+    other["type"] = json!("m.reaction");
     Mock::given(method("GET"))
         .and(path(endpoint))
         .and(header("authorization", "Bearer fresh"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(json!({"delayed_events": [pending, finalized]})),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"delayed_events": [pending, finalized, sealed, sealed_done, other]}),
+        ))
         .expect(1)
         .mount(server.server())
         .await;
     let core = core(&server, client).await;
     let messages = core.scheduled_messages(None).await.unwrap();
-    assert_eq!(messages.len(), 1);
+    assert_eq!(messages.len(), 2);
     assert_eq!(messages[0].delay_id, "pending");
     assert_eq!(messages[0].body, "later");
+    assert_eq!(messages[0].formatted.as_deref(), Some("<b>later</b>"));
+    assert!(!messages[0].encrypted);
+    assert_eq!(messages[0].delivery_ts, Some(6000));
+    assert_eq!(messages[1].delay_id, "sealed");
+    assert!(messages[1].encrypted);
+    assert_eq!(messages[1].body, "");
+    assert_eq!(messages[1].formatted, None);
+    assert_eq!(messages[1].delay_ms, 9000);
+    assert_eq!(messages[1].delivery_ts, Some(11000));
+    assert_eq!(messages[1].room_id, "!room:example.org");
 }
 
 #[tokio::test]

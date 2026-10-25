@@ -16,7 +16,6 @@ import {
   parseUngroupedFavourites,
   ungroupedFavourites,
 } from '#lib/rooms/favourite-grouping.svelte.js';
-import { adoptQueue, parseQueue, scheduledQueue } from '#lib/composer/scheduled-queue.svelte.js';
 import { mergedRooms, parseMerges } from '#lib/rooms/merged-rooms.svelte.js';
 import { adoptQuietRooms, parseQuietRooms, quietRooms } from '#lib/rooms/quiet-rooms.svelte.js';
 import { parseShortcodes, readRecent, writeRecent } from '#lib/emoji/recent-packs.svelte.js';
@@ -41,7 +40,6 @@ import { v1SettingsFallback, v1WorkspaceFallback } from '#lib/migrations/v1/docu
 export const WORKSPACE_ACCOUNT_DATA_TYPE = 'moe.sable.next.workspace';
 export const DRAFTS_ACCOUNT_DATA_TYPE = 'moe.sable.next.drafts';
 export const RECENT_EMOJI_ACCOUNT_DATA_TYPE = 'm.recent_emoji';
-export const SCHEDULED_ACCOUNT_DATA_TYPE = 'moe.sable.next.scheduled';
 export const MERGED_ROOMS_ACCOUNT_DATA_TYPE = 'org.shadowdrake.merged_rooms';
 
 const DOCUMENT_VERSION = 1;
@@ -144,23 +142,6 @@ export function draftsDocumentFor(accountId: string): SyncedDocument {
       if (drafts === null || typeof drafts !== 'object' || Array.isArray(drafts)) return false;
 
       adoptDraftDocuments(drafts as Record<string, unknown>, accountId);
-      return true;
-    },
-  };
-}
-
-export function scheduledDocumentFor(accountId: string): SyncedDocument {
-  return {
-    eventType: SCHEDULED_ACCOUNT_DATA_TYPE,
-    // Not gated on settingsSync: queued messages sync across clients by default.
-
-    snapshot: () => ({ content: { v: DOCUMENT_VERSION, scheduled: scheduledQueue(accountId) } }),
-
-    adopt(content) {
-      const body = versioned(content);
-      if (body === null) return scheduledQueue(accountId).length === 0;
-
-      adoptQueue(parseQueue(body.scheduled), accountId);
       return true;
     },
   };

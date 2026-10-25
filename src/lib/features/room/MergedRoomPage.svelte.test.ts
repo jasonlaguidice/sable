@@ -76,8 +76,8 @@ const coreStub = (() => {
         can_change_settings: false,
       })
     ),
-    roomMembers: vi.fn(
-      (_roomId: string, ..._rest: unknown[]): Promise<MemberView[]> => Promise.resolve([])
+    roomMembers: vi.fn((_roomId: string, ..._rest: unknown[]): Promise<MemberView[]> =>
+      Promise.resolve([])
     ),
     urlPreview: vi.fn((_url: string): Promise<UrlPreviewView | null> => Promise.resolve(null)),
     sendMessage: vi.fn(() => Promise.resolve()),
@@ -148,9 +148,7 @@ const coreStub = (() => {
     markRead: vi.fn((p: Params) =>
       coreStub.markRead(text(p.room_id), orNull(p.event_id), p.private_receipt)
     ),
-    markUnread: vi.fn((p: Params) =>
-      coreStub.markUnread(text(p.room_id), orNull(p.read_marker))
-    ),
+    markUnread: vi.fn((p: Params) => coreStub.markUnread(text(p.room_id), orNull(p.read_marker))),
     pinnedEvents: vi.fn((p: Params) => coreStub.pinnedEvents(text(p.room_id))),
     fetchEventDetails: vi.fn((p: Params) =>
       coreStub.fetchEventDetails(text(p.room_id), text(p.event_id), orNull(p.thread_root))
@@ -394,27 +392,27 @@ beforeEach(() => {
       playState: 'finished',
     }) as unknown as Animation;
   animationFrames = [];
-  vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(
-    function (this: HTMLElement) {
-      const viewport = document.querySelector<HTMLElement>('.viewport');
-      const content = document.querySelector<HTMLElement>('.window-rows');
-      const rows = Array.from(content?.children ?? []) as HTMLElement[];
-      const heights = rows.map((row) => row.offsetHeight || 72);
-      const total = heights.reduce((sum, height) => sum + height, 0);
-      if (this === content) return new DOMRect(0, 0, 300, total);
-      const index = rows.indexOf(this);
-      if (index >= 0) {
-        const top =
-          Number.parseFloat((content?.parentElement as HTMLElement | null)?.style.height ?? '0') -
-          Number.parseFloat(content?.style.bottom ?? '0') -
-          total +
-          heights.slice(0, index).reduce((sum, value) => sum + value, 0) -
-          (viewport?.scrollTop ?? 0);
-        return new DOMRect(0, top, 300, heights[index]);
-      }
-      return new DOMRect(0, 0, 300, viewport?.clientHeight ?? 100);
+  vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (
+    this: HTMLElement
+  ) {
+    const viewport = document.querySelector<HTMLElement>('.viewport');
+    const content = document.querySelector<HTMLElement>('.window-rows');
+    const rows = Array.from(content?.children ?? []) as HTMLElement[];
+    const heights = rows.map((row) => row.offsetHeight || 72);
+    const total = heights.reduce((sum, height) => sum + height, 0);
+    if (this === content) return new DOMRect(0, 0, 300, total);
+    const index = rows.indexOf(this);
+    if (index >= 0) {
+      const top =
+        Number.parseFloat((content?.parentElement as HTMLElement | null)?.style.height ?? '0') -
+        Number.parseFloat(content?.style.bottom ?? '0') -
+        total +
+        heights.slice(0, index).reduce((sum, value) => sum + value, 0) -
+        (viewport?.scrollTop ?? 0);
+      return new DOMRect(0, top, 300, heights[index]);
     }
-  );
+    return new DOMRect(0, 0, 300, viewport?.clientHeight ?? 100);
+  });
   vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
     animationFrames.push(callback);
     return animationFrames.length;
@@ -1258,7 +1256,7 @@ test('a notification tap focuses its event in the merged feed and clears the pag
 
   const [state, replace] = setPageStateSpy.mock.calls[0] ?? [];
   expect(setPageStateSpy).toHaveBeenCalledTimes(1);
-  expect(state?.notified).toBeUndefined();
+  expect(state.notified).toBeUndefined();
   expect(replace).toBe(true);
 
   await unmount(instance);
@@ -1461,7 +1459,8 @@ test("the composer's encryption follows the active target room", async () => {
   await tick();
   await runAnimationFrames();
 
-  const encryptedNote = 'This room is encrypted, so the message waits in your account data';
+  const encryptedNote =
+    'This room is encrypted. The message is encrypted now with the room’s current key';
   expect(document.body.textContent).toContain('Schedule this message');
   expect(document.body.textContent).not.toContain(encryptedNote);
 
@@ -1623,7 +1622,9 @@ test('clicking the second image of a gallery opens the viewer on that image', as
   await tick();
   await runAnimationFrames();
 
-  const tiles = document.querySelectorAll<HTMLButtonElement>('.gallery button.media-image-activation');
+  const tiles = document.querySelectorAll<HTMLButtonElement>(
+    '.gallery button.media-image-activation'
+  );
   expect(tiles).toHaveLength(2);
   tiles[1].click();
   await tick();
@@ -1739,10 +1740,9 @@ test("names mentions and senders from every child room's members", async () => {
   await runAnimationFrames();
 
   // The composer and the page may each load a room's members, so compare the set.
-  expect([...new Set(coreStub.roomMembers.mock.calls.map(([roomId]) => roomId))].toSorted()).toEqual([
-    '!a:example.org',
-    '!b:example.org',
-  ]);
+  expect(
+    [...new Set(coreStub.roomMembers.mock.calls.map(([roomId]) => roomId))].toSorted()
+  ).toEqual(['!a:example.org', '!b:example.org']);
   const rows = document.querySelectorAll('.message');
   expect(rows[0].textContent).toContain('Jane on Discord');
   expect(rows[1].textContent).toContain('Jane on Telegram');

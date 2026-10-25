@@ -1943,6 +1943,7 @@ pub struct ScheduledMessageView {
     pub room_id: OwnedRoomId,
     pub body: String,
     pub formatted: Option<String>,
+    pub encrypted: bool,
     #[cfg_attr(feature = "typegen", specta(type = specta_typescript::Number))]
     pub delay_ms: u64,
     #[cfg_attr(feature = "typegen", specta(type = Option<specta_typescript::Number>))]

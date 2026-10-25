@@ -25,14 +25,12 @@ import {
   draftsDocumentFor,
   mergedRoomsDocument,
   recentEmojiDocument,
-  scheduledDocumentFor,
   settingsDocument,
   workspaceDocument,
 } from './sync-documents';
 import { preferences } from './preferences.svelte.js';
 
 const draftsDocument = draftsDocumentFor('');
-const scheduledDocument = scheduledDocumentFor('');
 
 const gif = {
   id: 'abc',
@@ -231,10 +229,9 @@ describe('per-document sync gating', () => {
     expect(recentEmojiDocument.enabled?.()).toBe(true);
   });
 
-  it('never gates scheduled messages or merges on settingsSync, since they have no other home', () => {
+  it('never gates merges on settingsSync, since a merge has no other home', () => {
     preferences.settingsSync = false;
 
-    expect(scheduledDocument.enabled?.() ?? true).toBe(true);
     expect(mergedRoomsDocument.enabled?.() ?? true).toBe(true);
   });
 

@@ -288,7 +288,6 @@ export interface Preferences {
   composerEmoteButton: boolean;
   composerVoiceButton: boolean;
   composerButtonOrder: ComposerButton[];
-  scheduleInEncryptedRooms: boolean;
   sendAttachmentAsCaption: boolean;
   sendAttachmentsAsGallery: boolean;
   imageMetadata: ImageMetadata;
@@ -638,7 +637,6 @@ const DEFAULTS: Preferences = {
   composerEmoteButton: true,
   composerVoiceButton: true,
   composerButtonOrder: [...COMPOSER_BUTTONS],
-  scheduleInEncryptedRooms: true,
   sendAttachmentAsCaption: true,
   sendAttachmentsAsGallery: false,
   imageMetadata: 'location',

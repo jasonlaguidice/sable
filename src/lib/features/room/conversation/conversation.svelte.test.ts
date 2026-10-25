@@ -9,7 +9,6 @@ import type { PersonaStore } from '#lib/personas/personas.svelte.js';
 import type { RoomTimeline } from '#lib/rooms/timeline.svelte.js';
 
 import { clearDrafts } from '#lib/composer/composer-drafts.svelte.js';
-import { adoptQueue, scheduledQueue } from '#lib/composer/scheduled-queue.svelte.js';
 import { ScheduledOriginalKept } from '#lib/features/composer/send-failure.js';
 import { setPreference } from '#lib/settings/preferences.svelte.js';
 import { composerSchema } from '#lib/features/composer/editor/schema.js';
@@ -729,12 +728,6 @@ test('a pending edit follows its stable timeline ID after sync drops the transac
   );
 });
 
-function encryptedScheduleFailure(): Error {
-  const error = new Error('encrypted');
-  Object.assign(error, { detail: { code: 'encrypted_schedule_unsupported' } });
-  return error;
-}
-
 test('an edit that changes nothing sends no event', async () => {
   const { conversation, editMessage } = setup(
     [item('$original', '@kris:example.org')],
@@ -848,8 +841,17 @@ test('personas off in a room ignore the selection and proxy triggers', async () 
   expect(select).not.toHaveBeenCalled();
 });
 
-function scheduling() {
-  const scheduleMessage = vi.fn(() => Promise.reject(encryptedScheduleFailure()));
+function refusingSchedule(encrypted: boolean) {
+  const scheduleMessage = vi.fn(() =>
+    Promise.reject(
+      Object.assign(
+        new Error(encrypted ? 'encrypted' : 'delayed'),
+        encrypted
+          ? { detail: { code: 'encrypted_schedule_unsupported' } }
+          : { detail: { code: 'delayed_events_unsupported' } }
+      )
+    )
+  );
   const core = {
     session: { user_id: '@kris:example.org', device_id: 'DEV' },
     rpc: { messages: { schedule: scheduleMessage } },
@@ -864,31 +866,26 @@ function scheduling() {
     } as unknown as PersonaStore,
     timeline: { items: [] },
     roomId: () => ROOM,
-    encrypted: () => true,
+    encrypted: () => encrypted,
   });
 }
 
 afterEach(() => {
   vi.restoreAllMocks();
-  adoptQueue([]);
   clearDrafts();
-  setPreference('scheduleInEncryptedRooms', true);
   setPreference('personaProxying', false);
 });
 
-test('an encrypted room falls back to the local queue while the preference allows it', async () => {
-  await scheduling().schedule(ROOM, 'later', null, Date.now() + 60_000);
-
-  expect(scheduledQueue()).toHaveLength(1);
+test('an encrypted room without delayed-event support rejects the schedule', async () => {
+  await expect(
+    refusingSchedule(true).schedule(ROOM, 'later', null, Date.now() + 60_000)
+  ).rejects.toThrow('encrypted');
 });
 
-test('with the preference off an encrypted room refuses the schedule instead of queueing it', async () => {
-  setPreference('scheduleInEncryptedRooms', false);
-
-  await expect(scheduling().schedule(ROOM, 'later', null, Date.now() + 60_000)).rejects.toThrow(
-    'encrypted'
-  );
-  expect(scheduledQueue()).toHaveLength(0);
+test('an unencrypted room without delayed-event support rejects the schedule', async () => {
+  await expect(
+    refusingSchedule(false).schedule(ROOM, 'later', null, Date.now() + 60_000)
+  ).rejects.toThrow('delayed');
 });
 
 function rescheduling(
@@ -960,20 +957,6 @@ test('an original that cannot be cancelled is reported, not dropped silently', a
   expect(schedule).toHaveBeenCalledOnce();
   expect(conversation.context).toBeNull();
   expect(conversation.scheduledRevision).toBe(1);
-});
-
-test('saving an edited queued message replaces its queue entry', async () => {
-  const conversation = scheduling();
-  const dueTs = Date.now() + 60_000;
-  adoptQueue([{ id: 'old', roomId: ROOM, body: 'typo', formatted: null, dueTs, owner: 'DEV' }]);
-  conversation.editScheduled('old', 'typo', null, { source: 'queue', dueTs });
-
-  await conversation.schedule(ROOM, 'fixed', '<b>fixed</b>', dueTs + 60_000);
-
-  expect(scheduledQueue()).toEqual([
-    expect.objectContaining({ body: 'fixed', formatted: '<b>fixed</b>', dueTs: dueTs + 60_000 }),
-  ]);
-  expect(conversation.context).toBeNull();
 });
 
 test('a reply the SDK has not filled asks the core for its details once', async () => {

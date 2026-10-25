@@ -10,7 +10,6 @@ vi.mock('#lib/core/context.js');
 import { core } from '#lib/core/__mocks__/context.js';
 import { toasts } from '#lib/ui/toasts.svelte.js';
 
-import { adoptQueue, scheduledQueue } from '#lib/composer/scheduled-queue.svelte.js';
 import ScheduledMessages from './ScheduledMessages.svelte';
 
 const ROOM = '!room:example.org';
@@ -26,21 +25,36 @@ Object.assign(core.rpc.messages, {
 
 afterEach(() => {
   for (const toast of toasts.items) toasts.dismiss(toast.id);
-  adoptQueue([]);
   scheduledMessages.mockReset();
   cancelScheduledMessage.mockReset();
   sendScheduledMessage.mockReset();
 });
 
-function serverMessage(delayId: string, body: string) {
-  return { delay_id: delayId, body, formatted: null, delivery_ts: Date.now() + 60_000 };
+function serverMessage(delayId: string, body: string, encrypted = false) {
+  return {
+    delay_id: delayId,
+    body,
+    formatted: null,
+    encrypted,
+    delivery_ts: Date.now() + 60_000,
+  };
 }
 
 function scheduledIn(roomId: string, delayId: string, body: string) {
   return { ...serverMessage(delayId, body), room_id: roomId };
 }
 
+const ENCRYPTED = 'Encrypted message. Cancel it and schedule it again to change it.';
+
 const user = userEvent.setup();
+
+function shorten(preview: string): string {
+  return preview.length > 40 ? `${preview.slice(0, 40)}…` : preview;
+}
+
+function label(preview: string): string {
+  return `Actions for the scheduled message “${shorten(preview)}”`;
+}
 
 async function expand(): Promise<void> {
   await user.click(await screen.findByRole('button', { name: /scheduled$/ }));
@@ -51,14 +65,24 @@ async function setup(): Promise<void> {
   await expand();
 }
 
-function bodies(): string[] {
+function bodies(): (string | null)[] {
   return [...document.querySelectorAll('li .preview')].map((node) => node.textContent);
 }
 
-async function choose(body: string, action: string): Promise<void> {
-  await user.click(
-    screen.getByRole('button', { name: `Actions for the scheduled message “${body}”` })
+async function actionsOf(preview: string): Promise<(string | undefined)[]> {
+  await user.click(screen.getByRole('button', { name: label(preview) }));
+  const actions = (await screen.findAllByRole('menuitem')).map((action) =>
+    action.textContent.trim()
   );
+  await user.keyboard('{Escape}');
+  await vi.waitFor(() => {
+    expect(screen.queryByRole('menuitem')).not.toBeInTheDocument();
+  });
+  return actions;
+}
+
+async function choose(preview: string, action: string): Promise<void> {
+  await user.click(screen.getByRole('button', { name: label(preview) }));
   await user.click(await screen.findByRole('menuitem', { name: action }));
   await vi.waitFor(() => {
     expect(screen.queryByRole('menuitem')).not.toBeInTheDocument();
@@ -118,51 +142,6 @@ test('a failed send-now puts the message back and says so', async () => {
   expect(bodies()).toEqual(['hello later']);
 });
 
-test('sending a queued message now takes it off the queue, and a failure puts it back', async () => {
-  scheduledMessages.mockResolvedValue([]);
-  const sendMessage = vi.fn().mockRejectedValue(new Error('offline'));
-  Object.assign(core.rpc.messages, { send: sendMessage });
-  const queued = {
-    id: 'q1',
-    roomId: ROOM,
-    body: 'queued',
-    formatted: null,
-    dueTs: Date.now() + 60_000,
-    owner: 'DEV',
-  };
-  adoptQueue([queued]);
-  await setup();
-
-  await choose('queued', 'Send now');
-
-  expect(await screen.findByRole('alert')).toBeInTheDocument();
-  expect(sendMessage).toHaveBeenCalledWith(
-    expect.objectContaining({ room_id: ROOM, body: 'queued', formatted: null })
-  );
-  expect(scheduledQueue()).toEqual([queued]);
-});
-
-test('deleting a queued message can be undone', async () => {
-  scheduledMessages.mockResolvedValue([]);
-  const queued = {
-    id: 'q1',
-    roomId: ROOM,
-    body: 'queued',
-    formatted: null,
-    dueTs: Date.now() + 60_000,
-    owner: 'DEV',
-  };
-  adoptQueue([queued]);
-  await setup();
-
-  await choose('queued', 'Delete');
-  expect(scheduledQueue()).toEqual([]);
-
-  toasts.items.at(-1)?.action?.run();
-  flushSync();
-  expect(scheduledQueue()).toEqual([queued]);
-});
-
 test('roomIds aggregates the scheduled sends of every listed room, filtering out others', async () => {
   scheduledMessages.mockResolvedValue([
     scheduledIn(ROOM, 'd1', 'in the targeted child'),
@@ -177,29 +156,21 @@ test('roomIds aggregates the scheduled sends of every listed room, filtering out
   expect(bodies()).toEqual(['in the targeted child', 'in another child']);
 });
 
-test('roomIds also merges the client-side queue of every listed room', async () => {
-  scheduledMessages.mockResolvedValue([]);
-  adoptQueue([
-    { id: 'q1', roomId: ROOM, body: 'queued here', formatted: null, dueTs: 0, owner: 'd' },
-    {
-      id: 'q2',
-      roomId: '!b:example.org',
-      body: 'queued in the other child',
-      formatted: null,
-      dueTs: 0,
-      owner: 'd',
-    },
-    {
-      id: 'q3',
-      roomId: '!unrelated:example.org',
-      body: 'queued outside the merge',
-      formatted: null,
-      dueTs: 0,
-      owner: 'd',
-    },
-  ]);
-  render(ScheduledMessages, { roomId: ROOM, roomIds: [ROOM, '!b:example.org'] });
+test('an encrypted entry shows the encrypted notice instead of a body and cannot be edited', async () => {
+  scheduledMessages.mockResolvedValue([{ ...serverMessage('d1', '', true), room_id: ROOM }]);
+  render(ScheduledMessages, { roomId: ROOM, onEdit: vi.fn() });
+  expect(await screen.findByRole('button', { name: /^1 scheduled$/ })).toBeInTheDocument();
   await expand();
 
-  expect(bodies()).toEqual(['queued here', 'queued in the other child']);
+  expect(bodies()).toEqual([ENCRYPTED]);
+  expect(await actionsOf(ENCRYPTED)).toEqual(['Send now', 'Delete']);
+});
+
+test('a plain entry shows its body and offers the edit action', async () => {
+  scheduledMessages.mockResolvedValue([serverMessage('d1', 'hello later')]);
+  render(ScheduledMessages, { roomId: ROOM, onEdit: vi.fn() });
+  await expand();
+
+  expect(bodies()).toEqual(['hello later']);
+  expect(await actionsOf('hello later')).toContain('Edit');
 });

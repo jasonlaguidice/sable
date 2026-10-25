@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use matrix_sdk::ruma::api::client::delayed_events::get_all_delayed_events;
 use matrix_sdk::ruma::api::client::delayed_events::update_delayed_event::UpdateAction;
-use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+use matrix_sdk::ruma::events::TimelineEventType;
+use matrix_sdk::ruma::events::room::message::{MessageType, RoomMessageEventContent};
 use matrix_sdk::ruma::{OwnedMxcUri, OwnedRoomId};
 use mime::Mime;
 use serde::Serialize;
@@ -89,6 +90,14 @@ fn attachment_content(
     }
 }
 
+/// What is being put on the delayed queue, which decides whether an encrypted
+/// room can accept it at all.
+#[derive(Clone, Copy)]
+enum ScheduleKind {
+    Text,
+    Attachment,
+}
+
 impl Core {
     pub(crate) async fn delayed_events_support(&self) -> Result<DelayedEventsSupport, RpcError> {
         delayed_events::support(&self.client().await?)
@@ -114,13 +123,15 @@ impl Core {
         }
         let content =
             serde_json::value::to_raw_value(&content).or_failed(self, "schedule_message")?;
-        self.schedule_room_message(room_id, content, delay_ms).await
+        self.schedule_room_message(room_id, content, ScheduleKind::Text, delay_ms)
+            .await
     }
 
     async fn schedule_room_message(
         &self,
         room_id: &OwnedRoomId,
         content: Box<serde_json::value::RawValue>,
+        kind: ScheduleKind,
         delay_ms: u64,
     ) -> Result<String, RpcError> {
         let support = self.delayed_events_support().await?;
@@ -128,13 +139,26 @@ impl Core {
             return Err(RpcError::DelayedEventsUnsupported);
         }
         let room = self.room(room_id).await?;
-        if self.room_is_encrypted(&room).await? {
-            return Err(RpcError::EncryptedScheduleUnsupported);
-        }
+
+        // The homeserver forwards a delayed event as it is stored, so an
+        // encrypted room needs the ciphertext here and now.
+        let mut event_type = "m.room.message".to_owned();
+        let content = if self.room_is_encrypted(&room).await? {
+            match kind {
+                ScheduleKind::Text => {
+                    event_type = "m.room.encrypted".to_owned();
+                    self.encrypt_for_schedule(&room, &content).await?
+                }
+                // The file was uploaded unencrypted, so ciphertext is not an option.
+                ScheduleKind::Attachment => return Err(RpcError::EncryptedScheduleUnsupported),
+            }
+        } else {
+            content
+        };
 
         let event = DelayedEvent {
             room_id: room_id.clone(),
-            event_type: "m.room.message".to_owned(),
+            event_type,
             state_key: None,
             content,
             delay: Duration::from_millis(delay_ms),
@@ -177,7 +201,8 @@ impl Core {
         }
         let content =
             serde_json::value::to_raw_value(&content).or_failed(self, "schedule_attachment")?;
-        self.schedule_room_message(room_id, content, delay_ms).await
+        self.schedule_room_message(room_id, content, ScheduleKind::Attachment, delay_ms)
+            .await
     }
 
     pub(crate) async fn cancel_scheduled_message(
@@ -214,36 +239,43 @@ impl Core {
         Ok(response
             .delayed_events
             .into_iter()
-            .filter(|item| {
-                item.event_type == matrix_sdk::ruma::events::TimelineEventType::RoomMessage
-            })
             .filter(|item| item.finalized_ts.is_none())
             .filter(|item| room_id.is_none_or(|wanted| &item.room_id == wanted))
             .filter_map(|item| {
-                let content = item
-                    .content
-                    .deserialize_as_unchecked::<RoomMessageEventContent>()
-                    .ok()?;
                 let delay_ms = u64::try_from(item.delay.as_millis()).unwrap_or(u64::MAX);
-                let formatted = match &content.msgtype {
-                    matrix_sdk::ruma::events::room::message::MessageType::Text(text) => text
-                        .formatted
-                        .as_ref()
-                        .map(|formatted| formatted.body.clone()),
-                    matrix_sdk::ruma::events::room::message::MessageType::Notice(notice) => notice
-                        .formatted
-                        .as_ref()
-                        .map(|formatted| formatted.body.clone()),
-                    matrix_sdk::ruma::events::room::message::MessageType::Emote(emote) => emote
-                        .formatted
-                        .as_ref()
-                        .map(|formatted| formatted.body.clone()),
-                    _ => None,
+                let delivery_ts =
+                    Some(u64::from(item.running_since.get()).saturating_add(delay_ms));
+                let (body, formatted, encrypted) = match item.event_type {
+                    TimelineEventType::RoomMessage => {
+                        let content = item
+                            .content
+                            .deserialize_as_unchecked::<RoomMessageEventContent>()
+                            .ok()?;
+                        let formatted = match &content.msgtype {
+                            MessageType::Text(text) => text
+                                .formatted
+                                .as_ref()
+                                .map(|formatted| formatted.body.clone()),
+                            MessageType::Notice(notice) => notice
+                                .formatted
+                                .as_ref()
+                                .map(|formatted| formatted.body.clone()),
+                            MessageType::Emote(emote) => emote
+                                .formatted
+                                .as_ref()
+                                .map(|formatted| formatted.body.clone()),
+                            _ => None,
+                        };
+                        (content.body().to_owned(), formatted, false)
+                    }
+                    TimelineEventType::RoomEncrypted => (String::new(), None, true),
+                    _ => return None,
                 };
                 Some(ScheduledMessageView {
-                    delivery_ts: Some(u64::from(item.running_since.get()).saturating_add(delay_ms)),
-                    body: content.body().to_owned(),
+                    delivery_ts,
+                    body,
                     formatted,
+                    encrypted,
                     delay_id: item.delay_id,
                     room_id: item.room_id,
                     delay_ms,

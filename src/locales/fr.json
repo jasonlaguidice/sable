@@ -1394,8 +1394,6 @@
     "composerStickerButton": "Bouton autocollant",
     "composerEmoteButton": "Bouton émote",
     "composerVoiceButton": "Bouton de message vocal",
-    "scheduleInEncryptedRooms": "Programmer dans les salons chiffrés",
-    "scheduleInEncryptedRoomsHint": "Votre serveur d’accueil ne peut pas conserver un message chiffré ; un message programmé est donc gardé en clair dans vos données de compte jusqu’à ce qu’un de vos appareils l’envoie. Désactivé, la programmation dans les salons chiffrés est refusée.",
     "sendAttachmentAsCaption": "Envoyer le texte en légende",
     "sendAttachmentsAsGallery": "Envoyer les pièces jointes en galerie",
     "formattingToolbar": "Barre de mise en forme",
@@ -2050,10 +2048,9 @@
       }
     },
     "scheduleTitle": "Programmer ce message",
-    "scheduleExplain": "Dans un salon non chiffré, le message est confié au serveur d’accueil, qui l’envoie même si Sable n’est pas ouvert. Dans un salon chiffré, il reste sur vos appareils et part depuis celui qui est ouvert à ce moment-là.",
+    "scheduleExplain": "La programmation est assurée par le serveur d’accueil, qui envoie le message à l’heure choisie que Sable soit ouvert ou non, y compris dans les salons chiffrés (le message est chiffré au moment où vous le programmez).",
     "scheduleEmpty": "Rédigez d’abord le message, puis choisissez une heure.",
-    "scheduleEncryptedNote": "Ce salon est chiffré : le message attend en clair dans les données de votre compte et part depuis l’un de vos appareils ouverts.",
-    "scheduleEncryptedBlocked": "La programmation dans les salons chiffrés est désactivée. Activez-la dans Paramètres, Composition.",
+    "scheduleEncryptedNote": "Ce salon est chiffré : le message est chiffré dès maintenant avec la clé actuelle du salon, et le serveur l’envoie à l’heure choisie même si tous vos appareils sont fermés. Les personnes qui rejoignent le salon avant ce moment-là ne peuvent pas le lire.",
     "scheduleIn30Minutes": "Dans 30 minutes",
     "scheduleIn1Hour": "Dans une heure",
     "scheduleTomorrow9am": "Demain à 9 h",
@@ -2066,6 +2063,7 @@
     "scheduledSendNow": "Envoyer maintenant",
     "scheduledFor": "Envoi prévu {{when}}",
     "scheduledPending": "En attente d’un appareil ouvert",
+    "scheduledEncrypted": "Message chiffré. Annulez-le et reprogrammez-le pour le modifier.",
     "textColor": "Couleur du texte",
     "highlightColor": "Couleur de surlignage",
     "colorPresets": "Couleurs",
@@ -2074,7 +2072,9 @@
     "colorClose": "Fermer les couleurs",
     "locationLabel": "Libellé (facultatif)",
     "locationExplain": "Envoyée sous forme de coordonnées. La carte n’est dessinée que lorsqu’un lecteur la demande ; rien n’est donc envoyé à un fournisseur de tuiles de lui-même.",
-    "locationShowMap": "Choisir sur une carte"
+    "locationShowMap": "Choisir sur une carte",
+    "scheduledQueueDiscarded_one": "{{count, number}} message programmé attendait sur cet appareil et a été supprimé. La programmation est désormais assurée par le serveur d’accueil.",
+    "scheduledQueueDiscarded_other": "{{count, number}} messages programmés attendaient sur cet appareil et ont été supprimés. La programmation est désormais assurée par le serveur d’accueil."
   },
   "search": {
     "close": "Fermer la recherche",

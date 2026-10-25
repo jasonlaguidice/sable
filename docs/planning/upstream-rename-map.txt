@@ -1,0 +1,233 @@
+R058	src/lib/features/composer/composer-context.ts	src/lib/composer/composer-context.ts
+R066	src/lib/features/composer/composer-files.test.ts	src/lib/composer/composer-files.test.ts
+R046	src/lib/features/composer/composer-files.ts	src/lib/composer/composer-files.ts
+R050	src/lib/features/composer/scheduled-queue.svelte.ts	src/lib/composer/scheduled-queue.svelte.ts
+D	src/lib/core/commands.svelte.ts
+D	src/lib/core/limits.ts
+D	src/lib/features/auth/login/DeviceVerificationCard.svelte
+R054	src/lib/features/room/MessageReactionsHarness.test.svelte	src/lib/features/call/ActiveCallBarHarness.test.svelte
+D	src/lib/features/call/CallDevicePreview.svelte
+D	src/lib/features/call/ringtone.ts
+D	src/lib/features/composer/composer-drafts.svelte.ts
+D	src/lib/features/emotes/emote-rooms.test.ts
+D	src/lib/features/emotes/emote-rooms.ts
+D	src/lib/features/emotes/zip.test.ts
+D	src/lib/features/emotes/zip.ts
+D	src/lib/features/forum/ForumThreadLayout.test.ts
+D	src/lib/features/forum/forum-detection.ts
+D	src/lib/features/inbox/InboxPanel.svelte
+D	src/lib/features/notifications/push-payload.ts
+D	src/lib/features/room/JoinBeforeNavigate.svelte
+D	src/lib/features/room/LinkPreviewCard.svelte.test.ts
+D	src/lib/features/room/MediaViewer.svelte.test.ts
+D	src/lib/features/room/MentionProfileCard.svelte.test.ts
+D	src/lib/features/room/MessageBody.svelte.test.ts
+D	src/lib/features/room/MessageReactions.layout.test.ts
+D	src/lib/features/room/MessageReactions.svelte.test.ts
+D	src/lib/features/room/MutualRoomsPanel.svelte
+D	src/lib/features/room/PersonaCard.svelte
+D	src/lib/features/room/PersonaProfile.svelte
+D	src/lib/features/room/ReadReceiptStack.svelte
+D	src/lib/features/room/ReadReceiptStack.svelte.test.ts
+D	src/lib/features/room/ReceiptsDialog.svelte.test.ts
+D	src/lib/features/room/RoomReadReceipts.svelte.test.ts
+D	src/lib/features/room/RoomSettingsDialog.svelte.test.ts
+D	src/lib/features/room/SenderName.svelte.test.ts
+D	src/lib/features/room/StateEventText.svelte
+D	src/lib/features/room/ThreadPanel.svelte
+D	src/lib/features/room/ThreadPanel.svelte.test.ts
+D	src/lib/features/room/TimelineGallery.svelte
+D	src/lib/features/room/TimelineItem.layout.test.ts
+D	src/lib/features/room/TimelineItemHarness.test.svelte
+D	src/lib/features/room/TimelineNotice.svelte.test.ts
+D	src/lib/features/room/TypingIndicator.svelte
+D	src/lib/features/room/conversation.svelte.test.ts
+R073	src/lib/features/room/ConversationComposer.svelte	src/lib/features/room/conversation/ConversationComposer.svelte
+R051	src/lib/features/room/ThreadPanelHarness.test.svelte	src/lib/features/room/conversation/ThreadViewHarness.test.svelte
+R035	src/lib/features/room/conversation.svelte.ts	src/lib/features/room/conversation/conversation.svelte.ts
+R100	src/lib/features/room/thread-panel-width.test.ts	src/lib/features/room/conversation/thread-panel-width.test.ts
+R100	src/lib/features/room/thread-panel-width.ts	src/lib/features/room/conversation/thread-panel-width.ts
+R074	src/lib/features/room/CreateRoomForm.svelte	src/lib/features/room/discovery/CreateRoomForm.svelte
+R070	src/lib/features/room/JoinAddressForm.svelte	src/lib/features/room/discovery/JoinAddressForm.svelte
+R051	src/lib/features/room/RoomDirectory.svelte	src/lib/features/room/discovery/RoomDirectory.svelte
+R100	src/lib/features/room/room-alias-localpart.test.ts	src/lib/features/room/discovery/room-alias-localpart.test.ts
+R100	src/lib/features/room/room-alias-localpart.ts	src/lib/features/room/discovery/room-alias-localpart.ts
+R074	src/lib/features/room/room-directory.svelte.test.ts	src/lib/features/room/discovery/room-directory.svelte.test.ts
+R064	src/lib/features/room/room-directory.svelte.ts	src/lib/features/room/discovery/room-directory.svelte.ts
+D	src/lib/features/room/embeds/YoutubeEmbed.svelte.test.ts
+D	src/lib/features/room/join-address.ts
+D	src/lib/features/room/link-preview-cache.ts
+D	src/lib/features/room/link-preview.ts
+D	src/lib/features/room/matrix-link.ts
+R091	src/lib/features/room/LocationMap.svelte	src/lib/features/room/media/LocationMap.svelte
+R045	src/lib/features/room/MediaViewer.svelte	src/lib/features/room/media/MediaViewer.svelte
+R039	src/lib/features/room/LinkPreviewCard.svelte	src/lib/features/room/media/YoutubeLinkPreview.svelte
+R092	src/lib/features/room/embeds/LinkEmbed.svelte	src/lib/features/room/media/embeds/LinkEmbed.svelte
+R072	src/lib/features/room/embeds/YoutubeEmbed.svelte	src/lib/features/room/media/embeds/YoutubeEmbed.svelte
+R059	src/lib/features/room/embeds/providers.test.ts	src/lib/features/room/media/embeds/providers.test.ts
+R049	src/lib/features/room/embeds/providers.ts	src/lib/features/room/media/embeds/providers.ts
+R100	src/lib/features/room/embeds/youtube.test.ts	src/lib/features/room/media/embeds/youtube.test.ts
+R031	src/lib/features/room/embeds/youtube.ts	src/lib/features/room/media/embeds/youtube.ts
+R034	src/lib/features/room/link-preview-cache.test.ts	src/lib/features/room/media/link-preview-cache.test.ts
+R040	src/lib/features/room/link-preview.test.ts	src/lib/features/room/media/link-preview.test.ts
+R030	src/lib/features/room/media-items.ts	src/lib/features/room/media/media-items.ts
+R066	src/lib/features/room/MemberIdentityRow.svelte	src/lib/features/room/members/MemberIdentityRow.svelte
+R051	src/lib/features/room/MemberIdentityRow.svelte.test.ts	src/lib/features/room/members/MemberIdentityRow.svelte.test.ts
+R078	src/lib/features/room/MemberUserList.svelte	src/lib/features/room/members/MemberUserList.svelte
+R057	src/lib/features/room/MemberUserList.svelte.test.ts	src/lib/features/room/members/MemberUserList.svelte.test.ts
+R071	src/lib/features/room/MembersDrawer.svelte	src/lib/features/room/members/MembersDrawer.svelte
+R052	src/lib/features/room/MembersDrawer.svelte.test.ts	src/lib/features/room/members/MembersDrawer.svelte.test.ts
+R067	src/lib/features/room/MentionProfile.svelte	src/lib/features/room/members/MentionProfile.svelte
+R038	src/lib/features/room/MentionProfileCard.svelte	src/lib/features/room/members/MentionProfileCard.svelte
+R060	src/lib/features/room/SenderName.svelte	src/lib/features/room/members/SenderName.svelte
+R050	src/lib/features/room/StateEventSubjectName.svelte	src/lib/features/room/members/StateEventSubjectName.svelte
+R053	src/lib/features/room/TabbedMemberListDialog.svelte	src/lib/features/room/members/TabbedMemberListDialog.svelte
+R057	src/lib/features/room/avatar-button.css	src/lib/features/room/members/avatar-button.css
+R069	src/lib/features/room/members.test.ts	src/lib/features/room/members/members.test.ts
+R051	src/lib/features/room/members.ts	src/lib/features/room/members/members.ts
+R040	src/lib/features/room/power-tags.test.ts	src/lib/features/room/members/power-tags.test.ts
+R056	src/lib/features/room/power-tags.ts	src/lib/features/room/members/power-tags.ts
+R066	src/lib/features/room/profile-field-map.test.ts	src/lib/features/room/members/profile-field-map.test.ts
+R051	src/lib/features/room/profile-field-map.ts	src/lib/features/room/members/profile-field-map.ts
+R100	src/lib/features/room/room-member-names.ts	src/lib/features/room/members/room-member-names.ts
+R032	src/lib/features/room/sender-identity.css	src/lib/features/room/members/sender-identity.css
+R072	src/lib/features/room/DeleteMessageDialog.svelte	src/lib/features/room/messages/DeleteMessageDialog.svelte
+R055	src/lib/features/room/FormattedBody.svelte	src/lib/features/room/messages/FormattedBody.svelte
+R035	src/lib/features/room/FormattedBody.svelte.test.ts	src/lib/features/room/messages/FormattedBody.svelte.test.ts
+R054	src/lib/features/room/FormattedBodyHarness.test.svelte	src/lib/features/room/messages/FormattedBodyHarness.test.svelte
+R085	src/lib/features/room/MessageActionSheet.svelte	src/lib/features/room/messages/MessageActionSheet.svelte
+R089	src/lib/features/room/MessageActions.svelte	src/lib/features/room/messages/MessageActions.svelte
+R033	src/lib/features/room/MessageBody.svelte	src/lib/features/room/messages/MessageBody.svelte
+R038	src/lib/features/room/MessageContextMenu.svelte	src/lib/features/room/messages/MessageContextMenu.svelte
+R047	src/lib/features/room/MessageForwardDialog.svelte	src/lib/features/room/messages/MessageForwardDialog.svelte
+R071	src/lib/features/room/MessageQuickReactions.svelte	src/lib/features/room/messages/MessageQuickReactions.svelte
+R057	src/lib/features/room/MessageQuickReactions.svelte.test.ts	src/lib/features/room/messages/MessageQuickReactions.svelte.test.ts
+R100	src/lib/features/room/MessageQuickReactionsHarness.test.svelte	src/lib/features/room/messages/MessageQuickReactionsHarness.test.svelte
+R056	src/lib/features/room/MessageReactions.svelte	src/lib/features/room/messages/MessageReactions.svelte
+R069	src/lib/features/room/MessageReportDialog.svelte	src/lib/features/room/messages/MessageReportDialog.svelte
+R057	src/lib/features/room/MessageReproxyDialog.svelte	src/lib/features/room/messages/MessageReproxyDialog.svelte
+R049	src/lib/features/room/MessageSourceDialog.svelte	src/lib/features/room/messages/MessageSourceDialog.svelte
+R086	src/lib/features/room/PollVotersDialog.svelte	src/lib/features/room/messages/PollVotersDialog.svelte
+R072	src/lib/features/room/ReactionPicker.svelte	src/lib/features/room/messages/ReactionPicker.svelte
+R062	src/lib/features/room/ReactionSheet.svelte	src/lib/features/room/messages/ReactionSheet.svelte
+R033	src/lib/features/room/ReactionsDialog.svelte	src/lib/features/room/messages/ReactionsDialog.svelte
+R049	src/lib/features/room/message-menu-items.test.ts	src/lib/features/room/messages/message-menu-items.test.ts
+R080	src/lib/features/room/message-menu-items.ts	src/lib/features/room/messages/message-menu-items.ts
+R081	src/lib/features/room/message-menu-open.svelte.ts	src/lib/features/room/messages/message-menu-open.svelte.ts
+R079	src/lib/features/room/message-menu-open.test.ts	src/lib/features/room/messages/message-menu-open.test.ts
+R094	src/lib/ui/message-menu.stories.svelte	src/lib/features/room/messages/message-menu.stories.svelte
+R100	src/lib/features/room/message-swipe.svelte.test.ts	src/lib/features/room/messages/message-swipe.svelte.test.ts
+R100	src/lib/features/room/message-swipe.svelte.ts	src/lib/features/room/messages/message-swipe.svelte.ts
+R100	src/lib/features/room/message-swipe.test.ts	src/lib/features/room/messages/message-swipe.test.ts
+R100	src/lib/features/room/message-swipe.ts	src/lib/features/room/messages/message-swipe.ts
+R035	src/lib/features/room/reaction-emote-label.test.ts	src/lib/features/room/messages/reaction-emote-label.test.ts
+R100	src/lib/features/room/reaction-summary.test.ts	src/lib/features/room/messages/reaction-summary.test.ts
+R094	src/lib/features/room/reaction-summary.ts	src/lib/features/room/messages/reaction-summary.ts
+R034	src/lib/features/room/reply-preview.test.ts	src/lib/features/room/messages/reply-preview.test.ts
+D	src/lib/features/room/pin-marker.test.ts
+D	src/lib/features/room/pin-marker.ts
+D	src/lib/features/room/reaction-emote-label.ts
+D	src/lib/features/room/reply-preview.ts
+D	src/lib/features/room/room-banner.test.ts
+R042	src/lib/features/room/RoomSettingsDialog.svelte	src/lib/features/room/settings/RoomSettingsDialog.svelte
+D	src/lib/features/room/settings/RoomSettingsShell.svelte
+R038	src/lib/features/room/settings-link-label.ts	src/lib/features/room/settings/settings-link-label.ts
+R051	src/lib/features/room/settings-link.test.ts	src/lib/features/room/settings/settings-link.test.ts
+R070	src/lib/features/room/settings-link.ts	src/lib/features/room/settings/settings-link.ts
+R096	src/lib/features/room/LobbyRoomPlaceholder.svelte	src/lib/features/room/spaces/LobbyRoomPlaceholder.svelte
+R035	src/lib/features/room/SpaceLobby.svelte	src/lib/features/room/spaces/SpaceLobby.svelte
+R051	src/lib/features/room/SpaceLobbySection.svelte	src/lib/features/room/spaces/SpaceLobbySection.svelte
+R070	src/lib/features/room/space-hierarchy.test.ts	src/lib/features/room/spaces/space-hierarchy.test.ts
+R039	src/lib/features/room/space-hierarchy.ts	src/lib/features/room/spaces/space-hierarchy.ts
+R067	src/lib/features/room/space-leave-order.test.ts	src/lib/features/room/spaces/space-leave-order.test.ts
+R083	src/lib/features/room/space-leave-order.ts	src/lib/features/room/spaces/space-leave-order.ts
+R100	src/lib/features/room/space-order.test.ts	src/lib/features/room/spaces/space-order.test.ts
+R100	src/lib/features/room/space-order.ts	src/lib/features/room/spaces/space-order.ts
+R059	src/lib/features/room/JumpToTimeDialog.svelte	src/lib/features/room/timeline/JumpToTimeDialog.svelte
+R039	src/lib/features/room/ReceiptsDialog.svelte	src/lib/features/room/timeline/ReceiptsDialog.svelte
+R073	src/lib/features/room/RoomReadReceipts.svelte	src/lib/features/room/timeline/RoomReadReceipts.svelte
+R063	src/lib/features/room/StateEventText.svelte.test.ts	src/lib/features/room/timeline/StateEventText.svelte.test.ts
+R094	src/lib/features/room/TimelineAnnouncements.svelte	src/lib/features/room/timeline/TimelineAnnouncements.svelte
+R042	src/lib/features/room/TimelineItem.svelte	src/lib/features/room/timeline/TimelineItem.svelte
+R048	src/lib/features/room/TimelineItem.svelte.test.ts	src/lib/features/room/timeline/TimelineItem.svelte.test.ts
+R037	src/lib/features/room/TimelineList.svelte	src/lib/features/room/timeline/TimelineList.svelte
+R046	src/lib/features/room/TimelineList.svelte.test.ts	src/lib/features/room/timeline/TimelineList.svelte.test.ts
+R092	src/lib/features/room/TimelineListHarness.test.svelte	src/lib/features/room/timeline/TimelineListHarness.test.svelte
+R080	src/lib/features/room/TimelineLiveLocation.svelte	src/lib/features/room/timeline/TimelineLiveLocation.svelte
+R089	src/lib/features/room/TimelineLocation.svelte	src/lib/features/room/timeline/TimelineLocation.svelte
+R039	src/lib/features/room/TimelineNotice.svelte	src/lib/features/room/timeline/TimelineNotice.svelte
+R086	src/lib/features/room/TimelinePoll.svelte	src/lib/features/room/timeline/TimelinePoll.svelte
+R048	src/lib/features/room/TimelinePoll.svelte.test.ts	src/lib/features/room/timeline/TimelinePoll.svelte.test.ts
+R048	src/lib/features/room/TimelineReadReceipt.svelte	src/lib/features/room/timeline/TimelineReadReceipt.svelte
+R059	src/lib/features/room/TimelineReadReceipt.svelte.test.ts	src/lib/features/room/timeline/TimelineReadReceipt.svelte.test.ts
+R079	src/lib/features/room/TimelineSkeleton.svelte	src/lib/features/room/timeline/TimelineSkeleton.svelte
+R055	src/lib/features/room/UndecryptableNotice.svelte	src/lib/features/room/timeline/UndecryptableNotice.svelte
+R080	src/lib/features/room/pinned-events.svelte.test.ts	src/lib/features/room/timeline/pinned-events.svelte.test.ts
+R068	src/lib/features/room/pinned-events.svelte.ts	src/lib/features/room/timeline/pinned-events.svelte.ts
+R049	src/lib/features/room/state-event-icon.svelte.test.ts	src/lib/features/room/timeline/state-event-icon.svelte.test.ts
+R081	src/lib/features/room/state-event-icon.test.ts	src/lib/features/room/timeline/state-event-icon.test.ts
+R074	src/lib/features/room/state-event-icon.ts	src/lib/features/room/timeline/state-event-icon.ts
+R080	src/lib/features/room/state-event-text.ts	src/lib/features/room/timeline/state-event-text.ts
+R062	src/lib/features/room/timeline-format.test.ts	src/lib/features/room/timeline/timeline-format.test.ts
+R049	src/lib/features/room/timeline-format.ts	src/lib/features/room/timeline/timeline-format.ts
+R100	src/lib/features/room/timeline-history.test.ts	src/lib/features/room/timeline/timeline-history.test.ts
+R099	src/lib/features/room/timeline-history.ts	src/lib/features/room/timeline/timeline-history.ts
+R084	src/lib/features/room/timeline-identity.test.ts	src/lib/features/room/timeline/timeline-identity.test.ts
+R100	src/lib/features/room/timeline-identity.ts	src/lib/features/room/timeline/timeline-identity.ts
+R076	src/lib/features/room/timeline-layout.test.ts	src/lib/features/room/timeline/timeline-layout.test.ts
+R064	src/lib/features/room/timeline-layout.ts	src/lib/features/room/timeline/timeline-layout.ts
+R100	src/lib/features/room/utd-cause.test.ts	src/lib/features/room/timeline/utd-cause.test.ts
+R100	src/lib/features/room/utd-cause.ts	src/lib/features/room/timeline/utd-cause.ts
+R100	src/lib/features/room/utd-grace.test.ts	src/lib/features/room/timeline/utd-grace.test.ts
+R100	src/lib/features/room/utd-grace.ts	src/lib/features/room/timeline/utd-grace.ts
+D	src/lib/features/settings/AboutSettings.layout.test.ts
+D	src/lib/features/settings/ColorSetting.svelte.test.ts
+D	src/lib/features/settings/ComposerButtonOrder.svelte
+D	src/lib/features/settings/SettingsSheet.svelte
+R072	src/lib/ui/AppShell.svelte	src/lib/features/sidebar/AppShell.svelte
+R055	src/lib/ui/MobileNavDrawer.svelte	src/lib/features/sidebar/MobileNavDrawer.svelte
+R030	src/lib/ui/RecoveryIncompleteBanner.svelte	src/lib/features/sidebar/RecoveryIncompleteAlert.svelte
+R032	src/lib/ui/UnverifiedDeviceBanner.svelte	src/lib/features/sidebar/UnverifiedDeviceAlert.svelte
+R073	src/lib/features/gif/GifGrid.svelte	src/lib/gif/GifGrid.svelte
+R085	src/lib/features/gif/favorites.svelte.ts	src/lib/gif/favorites.svelte.ts
+R100	src/lib/features/gif/favorites.test.ts	src/lib/gif/favorites.test.ts
+R100	src/lib/features/gif/gif-search.svelte.test.ts	src/lib/gif/gif-search.svelte.test.ts
+R087	src/lib/features/gif/gif-search.svelte.ts	src/lib/gif/gif-search.svelte.ts
+R072	src/lib/features/gif/providers.test.ts	src/lib/gif/providers.test.ts
+R084	src/lib/features/gif/providers.ts	src/lib/gif/providers.ts
+R100	src/lib/features/notifications/push-config.test.ts	src/lib/notifications/push-config.test.ts
+R100	src/lib/features/notifications/push-config.ts	src/lib/notifications/push-config.ts
+R049	src/lib/features/notifications/push-payload.test.ts	src/lib/notifications/push-payload.test.ts
+R100	src/lib/features/notifications/room-names.test.ts	src/lib/notifications/room-names.test.ts
+R038	src/lib/features/notifications/room-names.ts	src/lib/notifications/room-names.ts
+R094	src/lib/features/room/bookmarks.svelte.test.ts	src/lib/rooms/bookmarks.svelte.test.ts
+R085	src/lib/features/room/bookmarks.svelte.ts	src/lib/rooms/bookmarks.svelte.ts
+R080	src/lib/features/room/join-address.test.ts	src/lib/rooms/join-address.test.ts
+R073	src/lib/features/room/matrix-link.test.ts	src/lib/rooms/matrix-link.test.ts
+R062	src/lib/features/room/member-listing.test.ts	src/lib/rooms/member-listing.test.ts
+R078	src/lib/features/room/member-listing.ts	src/lib/rooms/member-listing.ts
+R100	src/lib/features/room/settings/room-appearance.svelte.test.ts	src/lib/rooms/room-appearance.svelte.test.ts
+R100	src/lib/features/room/settings/room-appearance.svelte.ts	src/lib/rooms/room-appearance.svelte.ts
+R100	src/lib/features/settings/app-icons/agender.svg	src/lib/supporter/app-icons/agender.svg
+R100	src/lib/features/settings/app-icons/bisexual.svg	src/lib/supporter/app-icons/bisexual.svg
+R100	src/lib/features/settings/app-icons/default.png	src/lib/supporter/app-icons/default.png
+R100	src/lib/features/settings/app-icons/intersex.svg	src/lib/supporter/app-icons/intersex.svg
+R100	src/lib/features/settings/app-icons/lesbian.svg	src/lib/supporter/app-icons/lesbian.svg
+R100	src/lib/features/settings/app-icons/mlm.svg	src/lib/supporter/app-icons/mlm.svg
+R100	src/lib/features/settings/app-icons/pride.svg	src/lib/supporter/app-icons/pride.svg
+R100	src/lib/features/settings/app-icons/propeller.png	src/lib/supporter/app-icons/propeller.png
+R100	src/lib/features/settings/app-icons/trans.png	src/lib/supporter/app-icons/trans.png
+R100	src/lib/features/settings/app-icons/transgradient.svg	src/lib/supporter/app-icons/transgradient.svg
+D	src/lib/ui/BannerDock.svelte
+R071	src/lib/features/settings/ColorSetting.svelte	src/lib/ui/ColorSetting.svelte
+D	src/lib/ui/DesktopUpdateBanner.svelte
+D	src/lib/ui/TelemetryConsentBanner.svelte
+D	src/lib/ui/WebUpdateBanner.svelte
+D	src/lib/ui/WebUpdateBanner.svelte.test.ts
+R087	src/lib/features/room/code-highlight.ts	src/lib/ui/code-highlight.ts
+D	src/lib/ui/media-query.svelte.ts
+D	src/lib/ui/primitives/radius.test.ts
+D	src/routes/(auth)/register/recovery/+page.svelte
+R100	src/routes/(auth)/login/verify/+page.svelte	src/routes/(auth)/setup/+page.svelte
+R100	src/routes/(auth)/register/profile/+page.svelte	src/routes/(auth)/setup/[step]/+page.svelte
+D	src/routes/+page.svelte

@@ -1341,6 +1341,7 @@ export type ScheduledMessageView = {
 	room_id: string,
 	body: string,
 	formatted: string | null,
+	encrypted: boolean,
 	delay_ms: number,
 	delivery_ts: number | null,
 };

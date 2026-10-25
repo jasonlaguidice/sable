@@ -1,0 +1,9 @@
+rooms/merge-actions.ts:9:15  Module '\"./spaces.js\"' declares 'UnreadCount' locally, but it is not exported.
+rooms/merge-navigation.test.ts:79:36  Tuple type '[]' of length '0' has no element at index '0'.
+rooms/merge-navigation.test.ts:79:48  'params' is possibly 'undefined'.
+rooms/merge-navigation.test.ts:90:36  Tuple type '[]' of length '0' has no element at index '0'.
+rooms/merge-navigation.test.ts:90:48  'params' is possibly 'undefined'.
+rooms/merge-target.svelte.test.ts:3:15  Module '\"#src/generated/protocol\"' has no exported member 'RoomSummary'.
+rooms/merge-target.svelte.test.ts:62:5  Type '{ kind: \"message\"; body: string; html: string; emote: false; notice: false; edited: false; }' is not assignable to type 'TimelineItemContentView'.\n  Property 'jumbo' is missing in type '{ kind: \"message\"; body: string; html: string; emote: false; notice: false; edited: false; }' but required in type '{ kind: \"message\"; body: string; html: string; emote: boolean; no
+rooms/merged-timeline.svelte.test.ts:254:3  Type '(_roomId: string) => Promise<{ subscription: number; items: TimelineItemView[]; aggregations: TimelineItemView[]; }>' is not assignable to type '(roomId: string, focus: TimelineFocusView, hiddenEvents?: boolean) => Promise<{ subscription: number; items: TimelineItemView[]; aggregations: never[]; }>'.\n  Type 'Promise<{ subscription: number; items: TimelineItemView[]; 
+rooms/merged-timeline.svelte.test.ts:405:3  Type '(_roomId: string) => Promise<{ subscription: number; items: TimelineItemView[]; aggregations: TimelineItemView[]; }>' is not assignable to type '(roomId: string, focus: TimelineFocusView, hiddenEvents?: boolean) => Promise<{ subscription: number; items: TimelineItemView[]; aggregations: never[]; }>'.\n  Type 'Promise<{ subscription: number; items: TimelineItemView[]; 
