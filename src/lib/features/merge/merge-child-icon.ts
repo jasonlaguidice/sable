@@ -21,10 +21,7 @@ export function resolveMergeChildIcon(
 // RoomListItemView only lists its own children, not the parent's id, so this
 // has to search every space's own space_children. First match wins if more
 // than one space claims the same room.
-function findParentSpaceAvatar(
-  roomId: string,
-  rooms: readonly RoomListItemView[]
-): string | null {
+function findParentSpaceAvatar(roomId: string, rooms: readonly RoomListItemView[]): string | null {
   for (const room of rooms) {
     if (!isActiveSpace(room)) continue;
     if (room.space_children.some((child: SpaceChildEdge) => child.room_id === roomId)) {

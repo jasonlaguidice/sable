@@ -1039,9 +1039,7 @@
 {#snippet timelineItem(item: TimelineItemView, collapsed = false, unreadCount = 0)}
   {@const edited = editEventId !== null && item.event_id === editEventId}
   {@const effectiveRoomId = resolveItemRoomId(item)}
-  {@const sourceBadge = itemRoomIds
-    ? (sourceBadges?.get(effectiveRoomId ?? '') ?? null)
-    : null}
+  {@const sourceBadge = itemRoomIds ? (sourceBadges?.get(effectiveRoomId ?? '') ?? null) : null}
   <TimelineItem
     {item}
     {collapsed}

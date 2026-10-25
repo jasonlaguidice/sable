@@ -86,9 +86,7 @@ import { withCounts } from '#lib/rooms/summary-fixtures.js';
 
 import RoomOptionsMenu from './RoomOptionsMenu.svelte';
 
-function room(
-  overrides: Partial<RoomListItemView> & { room_id: string }
-): RoomListItemView {
+function room(overrides: Partial<RoomListItemView> & { room_id: string }): RoomListItemView {
   return withCounts({
     canonical_alias: null,
     name: null,
@@ -249,8 +247,14 @@ test('a merged row marks itself read through each of its child rooms', async () 
 
 test('a merged row without unread marks its newest child unread', async () => {
   const rooms = [
-    room({ room_id: '!a:example.org', latest_event: { timestamp: 1 } as RoomListItemView['latest_event'] }),
-    room({ room_id: '!b:example.org', latest_event: { timestamp: 9 } as RoomListItemView['latest_event'] }),
+    room({
+      room_id: '!a:example.org',
+      latest_event: { timestamp: 1 } as RoomListItemView['latest_event'],
+    }),
+    room({
+      room_id: '!b:example.org',
+      latest_event: { timestamp: 9 } as RoomListItemView['latest_event'],
+    }),
   ];
   roomsFixture.rooms = rooms;
   const merge = makeMerge('Team Chat', ['!a:example.org', '!b:example.org'], '!a:example.org');

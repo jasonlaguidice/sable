@@ -599,10 +599,7 @@
     {@const peerStatus = peerId ? resolveUserStatus(peerProfiles.get(peerId), peerPresence) : null}
     {@const closed =
       sectionClosed &&
-      !(
-        (item.merge !== undefined || room !== undefined) &&
-        (active || hasUnread(counts))
-      )}
+      !((item.merge !== undefined || room !== undefined) && (active || hasUnread(counts)))}
     <div class={['room-row-wrap', { 'closed-row': closed, merged: !!merge }]}>
       {@render threadLines(item.threads)}
       {#snippet roomTrigger({ props }: { props: Record<string, unknown> })}
@@ -649,8 +646,7 @@
             WARM_DWELL_MS
           )}
         >
-          {#if merge || (room?.is_direct ?? false) ||
-            showsRoomAvatar(iconMode, collapsed, Boolean(avatarUrl))}
+          {#if merge || (room?.is_direct ?? false) || showsRoomAvatar(iconMode, collapsed, Boolean(avatarUrl))}
             {#snippet glyph()}
               <RoomIcon
                 roomKind={room?.room_kind ?? null}
@@ -846,14 +842,7 @@
               <stop offset="0%" style:stop-color="var(--merge-ring-start)" />
               <stop offset="100%" style:stop-color="var(--merge-ring-end)" />
             </linearGradient>
-            <mask
-              id={maskId}
-              maskUnits="userSpaceOnUse"
-              x="0"
-              y="0"
-              width="100%"
-              height="100%"
-            >
+            <mask id={maskId} maskUnits="userSpaceOnUse" x="0" y="0" width="100%" height="100%">
               <!-- style: The 0.5px inset keeps the stroke inside
                    .room-row-wrap's own box. -->
               <rect

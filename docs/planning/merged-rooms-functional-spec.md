@@ -7,7 +7,7 @@ codebase, independent of that branch's actual commits or file layout. It capture
 decisions and behavior, not code structure — a reimplementation is free to organize
 files differently as long as the behavior described here matches.
 
-Companion reading, not required to act on this spec but useful for *why* certain
+Companion reading, not required to act on this spec but useful for _why_ certain
 architectural choices were made: `merged-rooms.md` (the full decision log this spec was
 distilled from) and `README.md` (this codebase's general command-bus/account-data
 conventions, referenced throughout §4).
@@ -31,6 +31,7 @@ every other Matrix client the account is logged into).
 ## 2. Goals and non-goals
 
 **Goals (v1):**
+
 - Manually select 2+ existing **direct-message** rooms and merge them into one
   client-side conversation.
 - A genuinely interleaved, live timeline across all merged rooms — not a lighter
@@ -47,6 +48,7 @@ every other Matrix client the account is logged into).
   storage design in §4.
 
 **Explicit non-goals for v1** (see §8 for the full deferred list):
+
 - Group rooms / non-DM rooms.
 - Server-side or protocol-level merging of any kind — this is a display/routing trick,
   never a new kind of Matrix room.
@@ -56,13 +58,13 @@ every other Matrix client the account is logged into).
 
 ## 3. Terminology
 
-| Term | Meaning |
-|---|---|
-| **Child room** | A real, ordinary Matrix room that's a member of a merge. Unmodified; looks identical to any other client. |
-| **Merge** / **merged room** | The client-side-only virtual conversation representing a group of child rooms. Has no Matrix `room_id` — never create one on the homeserver. |
-| **Primary child** | One designated child room per merge; source of the merge's displayed avatar. Explicit field, not "whichever child is first in the list" (see §4 for why). |
-| **Send target** | Which child room an outgoing message in the merged composer will actually be sent to right now. |
-| **Auto-follow** | The mode where the send target recomputes automatically based on recent activity (see §6.1). The alternative is **pinned** mode. |
+| Term                        | Meaning                                                                                                                                                   |
+| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Child room**              | A real, ordinary Matrix room that's a member of a merge. Unmodified; looks identical to any other client.                                                 |
+| **Merge** / **merged room** | The client-side-only virtual conversation representing a group of child rooms. Has no Matrix `room_id` — never create one on the homeserver.              |
+| **Primary child**           | One designated child room per merge; source of the merge's displayed avatar. Explicit field, not "whichever child is first in the list" (see §4 for why). |
+| **Send target**             | Which child room an outgoing message in the merged composer will actually be sent to right now.                                                           |
+| **Auto-follow**             | The mode where the send target recomputes automatically based on recent activity (see §6.1). The alternative is **pinned** mode.                          |
 
 ## 4. Data model
 
@@ -74,13 +76,14 @@ mechanism that already carries push rules, direct-message mappings, etc.
 
 This single decision satisfies several requirements at once, which is why it's the
 foundation of everything else in this spec:
+
 - **No server/protocol changes of any kind.** Account data of a type a client doesn't
   recognize is simply ignored by that client — it's never specially rendered. This
   gives "zero footprint on other clients" (§2) for free, with no extra design work.
 - **Cross-device sync is free.** Account data already syncs automatically; no bespoke
   sync protocol needs building.
-- **No new persistent storage for timeline content.** Only the merge *configuration*
-  (which rooms, names, flags) needs a durable store. The merged *timeline* itself needs
+- **No new persistent storage for timeline content.** Only the merge _configuration_
+  (which rooms, names, flags) needs a durable store. The merged _timeline_ itself needs
   none — every child room's messages are already durable via the client's normal
   per-room sync/cache; the merge is a live, in-memory computation performed fresh each
   time the merged view is opened (detail in §6.2).
@@ -122,30 +125,31 @@ an MSC candidate).
     // but it is NEVER a syntactically valid Matrix room id and must never be sent to
     // the homeserver as one.
     "<synthetic-id>": {
-      "name": "Jane Doe",                 // stored directly, never derived from a child room's name at read time
-      "primary": "!abc123:example.org",   // MUST be one of children[].roomId. Source of the merge's displayed avatar
-                                           // and the initial send-target default for a merge with no activity yet.
+      "name": "Jane Doe", // stored directly, never derived from a child room's name at read time
+      "primary": "!abc123:example.org", // MUST be one of children[].roomId. Source of the merge's displayed avatar
+      // and the initial send-target default for a merge with no activity yet.
       "children": [
         { "roomId": "!abc123:example.org", "icon": null },
-        { "roomId": "!def456:example.org", "icon": null }
+        { "roomId": "!def456:example.org", "icon": null },
         // icon: an uploaded-media URI, or null to fall through the icon-resolution
         // chain described in §6.5.
       ],
-      "autoFollow": true,                 // true = send target follows recent activity, computed live (§6.1).
-                                           // false = send target pinned to lastManualTarget.
+      "autoFollow": true, // true = send target follows recent activity, computed live (§6.1).
+      // false = send target pinned to lastManualTarget.
       "lastManualTarget": "!abc123:example.org",
-                                           // The last child the user *deliberately* selected — a direct picker
-                                           // tap, or a reply/edit lock (§6.1). Seeded to `primary` at creation.
-                                           // Only an explicit user action ever writes this field; auto-follow's
-                                           // own live computation never does.
-      "notifications": "all"              // "all" | "mentions" | "mute" — independent of every child's own
-                                           // individual notification/mute setting (§6.4).
-    }
-  }
+      // The last child the user *deliberately* selected — a direct picker
+      // tap, or a reply/edit lock (§6.1). Seeded to `primary` at creation.
+      // Only an explicit user action ever writes this field; auto-follow's
+      // own live computation never does.
+      "notifications": "all", // "all" | "mentions" | "mute" — independent of every child's own
+      // individual notification/mute setting (§6.4).
+    },
+  },
 }
 ```
 
 **Field design notes that matter for correctness, not just style:**
+
 - `primary` is a **discrete field**, not "whichever child is first in the array."
   Editing (adding/removing children) is a hard v1 requirement (§7.1); if primary were
   implicit array position, removing a room from the middle of the list would silently
@@ -154,7 +158,7 @@ an MSC candidate).
   case (reassign to another remaining child) rather than an implicit reindex.
 - `lastManualTarget` is **separate from** whatever auto-follow's live computation
   currently shows. Auto-follow mode computes its displayed target live and never writes
-  it back into this field; only this document's state when the mode is *not*
+  it back into this field; only this document's state when the mode is _not_
   auto-follow reads `lastManualTarget` directly. See §6.1 for the full state machine.
 - A merge document is dropped if it fails to parse (e.g. `primary` not among
   `children`, fewer than 2 children, an unrecognized `notifications` value) — drop that
@@ -184,7 +188,7 @@ an MSC candidate).
 These constraints come from how Sable-next's existing room/timeline layer is built, and
 apply to any Matrix client with a similar architecture (a real-room-keyed timeline
 cache, a room list streamed from the SDK's own live sliding-sync state). A
-reimplementer working against a *different* client architecture should treat this
+reimplementer working against a _different_ client architecture should treat this
 section as "why a merge can't just be injected into the normal room list/timeline" and
 re-derive the equivalent constraint for their own codebase rather than assuming none
 exists.
@@ -201,7 +205,7 @@ exists.
   interleaving N separate room timelines into one. This is genuinely new work, not a
   small extension of the existing single-room timeline code — budget for it as such.
   The correct design is: subscribe concurrently to each child room's own
-  *already-existing*, unmodified per-room timeline subscription mechanism, and
+  _already-existing_, unmodified per-room timeline subscription mechanism, and
   interleave the results into a new, separate, synthetic ordered view — never touching
   or special-casing the real per-room timeline machinery itself.
 - **No new backend/protocol work should be needed at all**, assuming the host
@@ -226,15 +230,16 @@ conversation. Two modes control how it's set: `autoFollow: true/false` (§4.3).
 
 **While `autoFollow` is `true`,** the target is recomputed **only** at two specific
 moments — never continuously, never on every render:
+
 1. **Opening the conversation.** This includes every time the user navigates into it —
    not just a cold app launch. Navigating away and back within the same session
    re-triggers this too.
 2. **A new inbound message arriving while the conversation is already open.**
 
 Each trigger computes the same rule: **whichever child room has the single most recent
-message, sent or received, full stop.** This is a real nuance — it is *not* "whichever
+message, sent or received, full stop.** This is a real nuance — it is _not_ "whichever
 child most recently received an inbound message," because your own sent messages count
-too, *at trigger time*. Concrete example that pins this down: a conversation opens with
+too, _at trigger time_. Concrete example that pins this down: a conversation opens with
 child A having the most recent activity (A is selected). The user manually switches to
 child B and sends a message there, then closes the app without a reply arriving. On
 reopening later — no new inbound message has happened — triggering "open" recomputes
@@ -262,7 +267,7 @@ on whatever `lastManualTarget` currently holds.
 
 **Reply-to-lock and edit-lock are the exact same mechanism as a manual pick, not a
 separate concept.** Initiating a reply (or an edit) to an older message from a
-*different* child than the one currently targeted must re-target the send to that
+_different_ child than the one currently targeted must re-target the send to that
 specific message's own child room — unavoidable, since a reply cannot cross rooms in
 Matrix. This re-target uses the identical "manual pick" code path (writes
 `lastManualTarget`, becomes the active target, sticks the same way afterward) — do not
@@ -388,7 +393,7 @@ specific message/child come from") than "what does the merge as a whole look lik
 - A notification for any child room's message must **identify as the merge** (its
   name, its own icon per the primary-child rule above) — never reveal the real hidden
   child room's name/identity in a foreground/in-app notification.
-- **Grouping**: messages arriving from *different* children of the same merge must
+- **Grouping**: messages arriving from _different_ children of the same merge must
   coalesce into **one** shared in-app notification/preview, not one per child.
 - **Gating**: respect the merge's own `notifications` mode (§4.3) — `mute` suppresses
   entirely; `mentions` requires the message to actually be a mention (reuse whatever
@@ -397,7 +402,7 @@ specific message/child come from") than "what does the merge as a whole look lik
   notification bookkeeping, so a filtered message behaves exactly as if it had never
   arrived, from the merge's notification perspective.
 - **Retirement/dismissal**: a merge's shared notification/preview must not clear just
-  because *one* child's unread count reaches zero — check every sibling child's own
+  because _one_ child's unread count reaches zero — check every sibling child's own
   unread state before retiring the merge's shared notification, and only retire once
   **all** children have caught up.
 - **Click-through**: clicking a notification must open the **merge**, never the real
@@ -513,7 +518,7 @@ specific message/child come from") than "what does the merge as a whole look lik
   the minimum, §4.4) must land the user somewhere sensible, not on a broken "this
   conversation no longer exists" error page. A self-triggered dissolve (the user
   dissolving the merge they're currently viewing) should navigate back to the DM list.
-  An auto-dissolve triggered by removing a child while *not* currently viewing that
+  An auto-dissolve triggered by removing a child while _not_ currently viewing that
   merge needs no special navigation.
 
 ### 7.3 Opening a hidden child room directly
@@ -553,10 +558,10 @@ v1 re-implementation without separately deciding to:
 - **Folder/Space nesting of a merge.** A merge only needs correct placement in the flat
   DM list; it does not need to be placeable inside a folder/Space alongside real rooms.
 - **A focused/event-anchored deep link into a merge.** If a link or search result wants
-  to jump to one *specific* historical message inside a merge (as opposed to just
+  to jump to one _specific_ historical message inside a merge (as opposed to just
   opening the merge live), this is unsupported — the merge opens live, not scrolled to
   that message. This has a real, not-yet-resolved design question behind it (while one
-  child is focused on an old moment, what do the *other* children show? A merged view's
+  child is focused on an old moment, what do the _other_ children show? A merged view's
   whole premise is "everyone, live, now" — a focused single-child historical moment
   doesn't have an obvious multi-child analog) and deserves a real design pass before
   being built, not just an engineering pass.

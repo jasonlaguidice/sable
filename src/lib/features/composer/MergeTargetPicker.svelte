@@ -129,11 +129,7 @@
       <ArrowsMergeIcon />
     </Avatar>
   </IconButton>
-  <BottomSheet
-    bind:open
-    label={i18n.t('mergeTarget.heading')}
-    closeLabel={i18n.t('common.cancel')}
-  >
+  <BottomSheet bind:open label={i18n.t('mergeTarget.heading')} closeLabel={i18n.t('common.cancel')}>
     <MergeTargetMenu
       {children}
       {rooms}

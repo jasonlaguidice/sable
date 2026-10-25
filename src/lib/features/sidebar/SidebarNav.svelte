@@ -150,9 +150,7 @@
   let openRoomId = $derived(findRoomByPathId(roomList.rooms, roomId)?.room_id);
   let directEntries = $derived<DirectEntry[]>([
     ...allDirectRooms
-      .filter(
-        (room) => room.room_id !== openRoomId && !hiddenByMerge.has(room.room_id)
-      )
+      .filter((room) => room.room_id !== openRoomId && !hiddenByMerge.has(room.room_id))
       .map((room) => ({
         room,
         counts: roomList.badgeUnreadFor(room),

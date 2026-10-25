@@ -35,7 +35,11 @@
   import { useCoreClient } from '#lib/core/context.js';
   import { joinRoom } from '#lib/core/api/rooms.js';
   import { i18n } from '#lib/i18n.js';
-  import { markMergeRead, markMergeUnread, mergeHasUnread } from '#lib/features/merge/merge-actions.js';
+  import {
+    markMergeRead,
+    markMergeUnread,
+    mergeHasUnread,
+  } from '#lib/features/merge/merge-actions.js';
   import { mergePath } from '#lib/features/merge/merge-navigation.js';
   import { copyRoomLink } from '#lib/rooms/permalink.js';
   import { mergedRooms, type MergedRoom } from '#lib/rooms/merged-rooms.svelte.js';
@@ -123,9 +127,7 @@
   // tree, or just itself.
   let readable = $derived.by((): RoomListItemView[] => {
     if (!room) return [];
-    return room.room_kind === 'space'
-      ? spaceDescendantRooms(roomList.rooms, room.room_id)
-      : [room];
+    return room.room_kind === 'space' ? spaceDescendantRooms(roomList.rooms, room.room_id) : [room];
   });
   let unread = $derived(
     merge
@@ -495,7 +497,7 @@
           <ArrowDownIcon />
           {i18n.t('room.menuMoveDown')}
         </ActionMenuItem>
-        {/if}
+      {/if}
       {#if onUnpin}
         <ActionMenuItem onSelect={onUnpin}>
           <PushPinSlashIcon />

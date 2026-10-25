@@ -12,15 +12,14 @@ process is underway to fill in the remaining details (see "Open questions" at th
 bottom, which is now the live/working section of this doc). Treat everything in this
 section as confirmed intent; do not re-litigate it without the user raising it again.
 
-
 **Terminology note**: this feature was originally described and discussed with the
 maintainers as "phantom rooms." The user's own reasoning for that name, given directly
-(2026-09-11): *"they aren't REAL matrix rooms that get created. they are 'Merged
+(2026-09-11): _"they aren't REAL matrix rooms that get created. they are 'Merged
 Rooms' by concept. They are phantoms in that they don't exist for real. Since we are
 talking about MERGING existing matrix rooms with this process I chose 'phantom' to
-describe the fake rooms created, because the word 'phantom' does not overlap."* —
-i.e. "phantom" was deliberately chosen to avoid ambiguity between the *process*
-(merging real rooms) and the *result* (a fake room that was never actually created on
+describe the fake rooms created, because the word 'phantom' does not overlap."_ —
+i.e. "phantom" was deliberately chosen to avoid ambiguity between the _process_
+(merging real rooms) and the _result_ (a fake room that was never actually created on
 the homeserver). After discussion (see Round 9 below), the user is fine adopting
 **"merged room(s)"** as the technical term anyway, event type
 `org.shadowdrake.merged_rooms`, aware of this original distinction. The quote
@@ -48,8 +47,8 @@ said/searched at the time — everything else in this document uses "merged room
 > there works unmodified. This is a display/routing layer on top of ordinary rooms, not
 > a new kind of room.
 >
-> Default send target auto-follows the child room the last message was *received*
-> from; a toggle disables that and pins the target to the last *manually* selected
+> Default send target auto-follows the child room the last message was _received_
+> from; a toggle disables that and pins the target to the last _manually_ selected
 > child room instead.
 >
 > **Hard requirement**: on a non-Sable Matrix client using the same account, there
@@ -61,13 +60,14 @@ said/searched at the time — everything else in this document uses "merged room
 > (acknowledged as visible/worse; only a fallback).
 
 **Architecturally validating finding**: the account-data plan is sound specifically
-*because* of how Matrix account data works — a global account-data event of a type a
+_because_ of how Matrix account data works — a global account-data event of a type a
 client doesn't recognize is simply ignored by that client, never specially rendered.
 So `org.shadowdrake.merged_rooms` (Pattern B below) satisfies the "no discernible
 difference on other clients" requirement for free, with no extra design work — Element
 et al. will just never look at it and show every room normally.
 
 **Confirmed, not speculative, from this description**:
+
 - Merge membership is **manual**, user-initiated (not auto-detected).
 - Child rooms are **N-to-1** (plural — "all of the designated child rooms" — no
   indication of a 2-room cap).
@@ -89,10 +89,10 @@ et al. will just never look at it and show every room normally.
 - **Old Sable is a fork of [Cinny](https://github.com/cinnyapp/cinny)**, confirmed via
   its README and docs.sable.moe — worth knowing if hunting for prior art further
   upstream.
-- **Closest real prior art in old Sable: duplicate-DM *prevention*, not merging.**
+- **Closest real prior art in old Sable: duplicate-DM _prevention_, not merging.**
   [PR #1810](https://github.com/SableClient/Sable/pull/1810) `fix(direct): reuse the
   existing chat when messaging a user` fixed `getDMRoom` to match against `m.direct`
-  account data at *creation* time, avoiding a new duplicate DM room. This establishes
+  account data at _creation_ time, avoiding a new duplicate DM room. This establishes
   that "two rooms for the same person" is a known problem class in this codebase's
   lineage — but the shipped fix only prevents new duplicates going forward; it does
   nothing for DM pairs that already have two+ separate rooms today, which is presumably
@@ -104,7 +104,7 @@ et al. will just never look at it and show every room normally.
     a 2017 proposal for a server-side `m.room.redirect` mechanism (IRC-netsplit
     motivated). Never became an MSC, still open/unimplemented.
   - `m.room.tombstone` + `predecessor`/`successor` (room version upgrades) — the one
-    merge-*adjacent* mechanism that actually shipped in the spec. Clients render a
+    merge-_adjacent_ mechanism that actually shipped in the spec. Clients render a
     continuous timeline across the old/new room pair. Built for room-version upgrades
     specifically, not for merging two independently-created DM histories — but it's the
     closest real precedent for "make two rooms feel like one continuous conversation,"
@@ -117,7 +117,7 @@ et al. will just never look at it and show every room normally.
 This matches the confirmed design closely: a client-side virtual room, no real
 `room_id`, aggregating real rooms, mapping stored in account data under
 `moe.sable.next.*`. The old Sable PR #1810 (`getDMRoom` dedup) and the "duplicate DMs"
-framing are still useful context for *why* someone ends up with multiple rooms for one
+framing are still useful context for _why_ someone ends up with multiple rooms for one
 conversation, even though the user's actual scenario is bridge-network fragmentation
 (one contact reachable over several bridged networks, e.g. WhatsApp + Signal + a
 native Matrix DM), not literal accidental duplicates.
@@ -132,6 +132,7 @@ but kept here as-is since it remains accurate background reading.
 
 **Pattern A — bespoke Rust module** (`bookmarks.rs`, `image_packs.rs`, `personas.rs`,
 and `spaces.rs` for reactivity):
+
 - Read: `client.account().fetch_account_data(GlobalAccountDataEventType::from(...))` →
   `Raw` → typed serde struct or `Value` (`image_packs.rs:22-64`, `personas.rs:413-431`).
 - Write: build `Raw::<AnyGlobalAccountDataEventContent>::from_json_string(...)`, then
@@ -145,10 +146,11 @@ and `spaces.rs` for reactivity):
   `Core::start_session` (`accounts.rs:586`), and a dedicated `CoreEvent`.
 
 **Pattern B — generic raw account-data channel** (recommended, lowest effort):
+
 - `Command::AccountData{event_type}` / `Command::SetAccountData{event_type, content}`
-  (`protocol.rs:338-345`, generic `dispatch.rs:1093-1122`) already read/write *any*
+  (`protocol.rs:338-345`, generic `dispatch.rs:1093-1122`) already read/write _any_
   account-data type as raw JSON.
-- `CoreEvent::AccountDataChanged{event_type}` already fires for *any* incoming
+- `CoreEvent::AccountDataChanged{event_type}` already fires for _any_ incoming
   account-data sync push, unconditionally (`watchers.rs:46-69`) — reactivity is free.
 - Frontend: `src/lib/settings/account-sync.svelte.ts` (`AccountSync` class) takes a list
   of `SyncedDocument{eventType, snapshot(), adopt(content), debounceMs?}`
@@ -188,22 +190,22 @@ automatically durable with no `store.rs` changes.
   through this field unless it's also a syntactically valid Matrix room ID** — this is
   a hard type-system constraint, not a convention that can be bent.
 - The room list itself is streamed from `matrix_sdk_ui::RoomListService`
-  (`subscriptions.rs:25-103`, sliding-sync diffing of *real* joined/invited rooms only)
+  (`subscriptions.rs:25-103`, sliding-sync diffing of _real_ joined/invited rooms only)
   — it will never emit a synthetic row on its own. Sable enriches/maps each diff
   (`view.rs:61-131`) then re-emits `CoreEvent::RoomListDiff{diffs: Vec<VectorDiff<RoomSummary>>}`
   — since Sable controls this `Vec` before emitting, injecting synthetic
-  `VectorDiff::Insert` entries here is *possible in principle* but forces the
+  `VectorDiff::Insert` entries here is _possible in principle_ but forces the
   synthetic-id question above.
 - **Two viable approaches**, in order of preference:
   (a) Keep merged rooms as a **fully separate list/event type in the frontend**,
-      merged into the sidebar only at render time — avoids the `OwnedRoomId` typing
-      wall entirely, no protocol changes to `RoomSummary`.
+  merged into the sidebar only at render time — avoids the `OwnedRoomId` typing
+  wall entirely, no protocol changes to `RoomSummary`.
   (b) Inject synthetic rows into the real `RoomListDiff` stream — requires either
-      minting synthetic ids that still parse as valid `RoomId` (fragile, risks
-      colliding with the real Matrix namespace) or changing `RoomSummary.room_id` to a
-      plain `String`/new union type, which is a **protocol-wide breaking change**
-      touching `protocol.rs`, `view.rs`, and every frontend consumer keyed on
-      `room.room_id` (`room-list.svelte.ts:20-37`, `spaces.ts:11-44`, etc.).
+  minting synthetic ids that still parse as valid `RoomId` (fragile, risks
+  colliding with the real Matrix namespace) or changing `RoomSummary.room_id` to a
+  plain `String`/new union type, which is a **protocol-wide breaking change**
+  touching `protocol.rs`, `view.rs`, and every frontend consumer keyed on
+  `room.room_id` (`room-list.svelte.ts:20-37`, `spaces.ts:11-44`, etc.).
   Start with (a) unless there's a concrete reason merged rooms must be indistinguishable
   from real rows at the type level.
 - **Timelines are strictly single-room and this is the hard part.**
@@ -228,13 +230,13 @@ automatically durable with no `store.rs` changes.
   references** — each room keeps its own row, timeline, and identity. This is UI-only
   clustering, zero timeline machinery involved.
 - `src/lib/rooms/spaces.ts` (`spaceUnreadCounts`, lines 5-47) is the closest existing
-  *aggregation* precedent: sums unread/highlight counts across a space's descendant
+  _aggregation_ precedent: sums unread/highlight counts across a space's descendant
   rooms into one number. This is scalar aggregation (a badge count) computed
   client-side from already-separate `RoomSummary` rows — **not** timeline aggregation.
   Good template if a merged room needs an aggregate unread badge without a merged
   timeline.
 - **Bottom line**: folders/spaces solve "group these rooms visually," which a merged
-  room could reuse for *where its sidebar row sits* (if given a room-id-shaped
+  room could reuse for _where its sidebar row sits_ (if given a room-id-shaped
   identity per the discussion above). They do not solve "merge these rooms into one
   timeline," which is the actually novel part of this feature.
 
@@ -242,7 +244,7 @@ automatically durable with no `store.rs` changes.
 
 `personas.rs` (810 lines) + `src/lib/personas/*.ts` is a PluralKit-style
 multiple-identity system (per-message display name/avatar/pronouns stamping,
-`fi.mau.msc4461.per_message_profiles.v3`). It keys personas *by room* only to
+`fi.mau.msc4461.per_message_profiles.v3`). It keys personas _by room_ only to
 remember "which persona is active in this room" (a plain `BTreeMap<String, ...>`
 selection map) — never to filter or scope which rooms a persona can see. No reusable
 pattern here for room aggregation; can be treated as unrelated.
@@ -262,7 +264,7 @@ merged-rooms feature will need).
 
 Checked for a "hidden/archived room" concept already in the codebase to reuse for
 "cosmetically hidden" child rooms — there isn't one.
-`crates/sable-core/src/view.rs:529-538` (`room_tags`) only reads the two *standard*
+`crates/sable-core/src/view.rs:529-538` (`room_tags`) only reads the two _standard_
 Matrix `m.tag` values (`m.favourite`, `m.lowpriority`) into `RoomSummary.tags` for
 sidebar sorting/grouping — no filtering/exclusion logic exists anywhere in
 `rooms.rs`/`view.rs`/the frontend room-list code. **Implication**: hiding child rooms
@@ -272,7 +274,7 @@ construct): filter any room whose id appears in the merged-rooms account-data
 mapping's child list out of the rendered sidebar list, purely at render time in the
 frontend, touching no room state and no standard tags (consistent with the "no
 discernible difference elsewhere" requirement — standard tags like `m.lowpriority`
-*are* visible to other clients, so they're the wrong tool here even though they
+_are_ visible to other clients, so they're the wrong tool here even though they
 technically exist).
 
 ### Composer picker UI: closest existing precedent
@@ -296,6 +298,7 @@ fallback if that doesn't pan out.
 ### Interview log (2026-09-11)
 
 **Round 1 — answered:**
+
 - **Read receipts**: sync real receipts to each child room when the merged room is
   read. Unread state must stay accurate on other clients/devices, not just look right
   inside the merged view. Implementation note: sending a room read receipt normally
@@ -317,19 +320,20 @@ fallback if that doesn't pan out.
   room as a whole) needs an optional icon field in the account-data schema.
 
 **Round 2 — answered:**
+
 - **Message source badge**: yes, every message in the merged timeline shows a
   per-message service/source indicator (small icon), not just the picker state.
   Reuses the same icon-resolution chain as the picker (manual override → parent-space
   icon → Sable fallback) per message's origin child room.
 - **Auto-follow semantics**: default is inbound-driven auto-swap (picker follows
-  whichever child room most recently *received* a message), confirmed **not**
+  whichever child room most recently _received_ a message), confirmed **not**
   affected by the user's own sends. This is a **per-merged-room toggle** (not global)
   to pin the picker to whatever it was last manually set to instead.
 - **Merged room identity**: name/avatar auto-derived from a **user-designated
   "primary" child room** (one of the merged rooms is marked primary; its avatar is
   copied). The room **name** is stored directly in account data (simple, no extra
   design needed). Per-room/per-network **custom icon upload** is explicitly deferred
-  to a stretch goal, not v1 — the user flagged uncertainty about *where* an uploaded
+  to a stretch goal, not v1 — the user flagged uncertainty about _where_ an uploaded
   custom icon would even live on the Matrix server. **Technical note for whenever this
   is picked up**: this is more tractable than it sounds and already has precedent in
   this codebase — `crates/sable-core/src/image_packs.rs` (custom
@@ -343,6 +347,7 @@ fallback if that doesn't pan out.
   view (not just rendered silently the way a single room would).
 
 **Round 3 — answered:**
+
 - **Room scope**: DMs/1:1 only for v1. **Detection mechanism, confirmed already
   solved in this codebase**: `RoomSummary.is_direct` (`protocol.rs:1673`) is already
   computed and exposed to the frontend today, backed by matrix-sdk's own
@@ -363,14 +368,15 @@ fallback if that doesn't pan out.
   currently targeting — not a separate draft per service.
 
 **Round 4 — answered:**
+
 - **History scope / merged-timeline storage — resolved design, not just a preference**
   (user asked to discuss the mechanics, not just pick an option — see the writeup
   below, which folds into and supersedes the original three-option framing):
   - **No new persistent storage is needed for merged timeline content, at all.** Two
-    separate things were being conflated: (1) the merge *configuration* (which real
+    separate things were being conflated: (1) the merge _configuration_ (which real
     rooms belong to a merged room, name, primary flag) — the small JSON blob already
     planned for account data, fully designed, not the concern here; (2) the merged
-    *timeline content* itself — this needs **zero new storage**. Every child room's
+    _timeline content_ itself — this needs **zero new storage**. Every child room's
     events are already fully durable via matrix-sdk's own state store (SQLite native /
     IndexedDB on WASM) through ordinary sync, exactly like any other room today (see
     "Local persistence" above). The merge is a purely client-side, **in-memory,
@@ -412,6 +418,7 @@ fallback if that doesn't pan out.
   ordering model as the timeline itself — no source grouping/labeling needed.
 
 **Round 5 — answered:**
+
 - **Unread badge**: yes, summed across all (hidden) child rooms — reuses the existing
   aggregation pattern already in the codebase (`spaceUnreadCounts`,
   `src/lib/rooms/spaces.ts:5-47`) as a direct template.
@@ -439,6 +446,7 @@ fallback if that doesn't pan out.
   care to not accidentally over-hide inside space/folder views.
 
 **Round 6 — answered:**
+
 - **Expected scale**: small and bounded — roughly one (occasionally two) room per
   bridged service, up to **7-10 bridged services at most**. So a merged room merges
   on the order of **≤10 children**, and a simple picker UI (no search/filter needed)
@@ -453,6 +461,7 @@ fallback if that doesn't pan out.
   with no message activity yet through Sable.
 
 **Round 7 — answered:**
+
 - **Minimum children**: a merged room auto-unmerges (dissolves) if editing ever drops
   it to one remaining child — a one-child "merge" isn't kept around. **Implementation
   note**: the add/remove-child mutation in the room-info panel must check the
@@ -465,6 +474,7 @@ fallback if that doesn't pan out.
   selected, consistent with the operation being cheap/lossless/fully reversible.
 
 **Round 8 — answered:**
+
 - **Pin semantics**: option (b), confirmed — "pinned" mode reverts to and stays on the
   **last room manually picked by the user specifically**, tracked separately from
   wherever auto-follow may have last moved the picker. **Schema implication**: the
@@ -480,9 +490,9 @@ fallback if that doesn't pan out.
 
 ### Confirmed: everything lives in account data, nothing stored elsewhere
 
-The user asked directly: *"I predict any data required for room merging to be stored
+The user asked directly: _"I predict any data required for room merging to be stored
 in account state, if you were thinking of storing data somewhere else I'd need to
-know."* **Confirmed — that prediction is correct, nothing in this design needs storage
+know."_ **Confirmed — that prediction is correct, nothing in this design needs storage
 outside Matrix account data.** To be fully explicit about what that includes, since
 the design has grown a fair number of small pieces of state across 8 rounds:
 
@@ -510,6 +520,7 @@ Rust code is needed for the data layer itself — only for the room-list filteri
 timeline-merge subsystem described earlier, which are display-logic, not storage.
 
 **Round 9 — answered (naming/namespace, not requirements):**
+
 - User rejected the originally-proposed `moe.sable.next.phantom_rooms` outright,
   wanting to discuss conventions first since **"this feature likely isn't specific to
   only Sable."** Real Matrix account-data naming tiers, for reference: `m.*` (reserved
@@ -533,8 +544,8 @@ timeline-merge subsystem described earlier, which are display-logic, not storage
   `shadowdrake.org`, owned by the user).
 - Terminology: **"merged room(s)"** adopted as the technical term, replacing "phantom
   room(s)" — see the terminology note at the top of this document for the user's
-  original reasoning behind "phantom" (deliberately distinguishing the merge *process*
-  from the fake, never-server-created *result*) and confirmation they're fine with the
+  original reasoning behind "phantom" (deliberately distinguishing the merge _process_
+  from the fake, never-server-created _result_) and confirmation they're fine with the
   rename regardless.
 - **This document has been fully renamed** (file, title, all forward-looking
   technical prose) from "phantom room(s)" to "merged room(s)" and from
@@ -556,15 +567,15 @@ render. Corrected model:
 - **Two, and only two, moments re-trigger the auto-follow computation** (only while
   `auto_follow` is `true` — when it's `false`, none of this applies at all; see
   "pinned mode" below): (1) **navigating into the conversation** — confirmed this
-  means *any* time you open this merged room, not just a fresh app launch; switching
+  means _any_ time you open this merged room, not just a fresh app launch; switching
   to a different chat and back within the same running session re-triggers it too,
   matching `MergedTimeline`'s own subscription lifecycle (fresh each time you
   navigate in) — no new "is this a cold start" concept needs building. (2) **a new
   inbound message arriving while the conversation is already open.**
-- **What each trigger computes, confirmed to be the *same* rule for both**: whichever
+- **What each trigger computes, confirmed to be the _same_ rule for both**: whichever
   child room has the single most recent message, full stop — **sent or received**.
   This is a real change from Round 2's "not affected by the user's own sends" — that
-  statement turns out to only describe the period *between* triggers (see below), not
+  statement turns out to only describe the period _between_ triggers (see below), not
   the triggers themselves. Concrete example the user gave, confirming this precisely:
   open a conversation where Telegram had the last activity → Telegram selected. Pick
   Instagram manually, send a message over it, close the app. Reopen later with no new
@@ -572,7 +583,7 @@ render. Corrected model:
   activity overall, so the open-time recompute picks it) — not reverted to Telegram.
 - **Between triggers, whatever's currently selected just stays selected** — this is
   where "not affected by your own sends" actually lives: sending a message while the
-  conversation is already open does *not* cause the picker to jump to wherever you
+  conversation is already open does _not_ cause the picker to jump to wherever you
   just sent it, and does not cause it to jump anywhere else either, until the next
   trigger (a fresh open, or a new inbound message) fires. A manual pick sticks the
   same way: it is not instantly overridden by some live auto-computation running in
@@ -580,7 +591,7 @@ render. Corrected model:
   next open, the next inbound message, or another manual pick. **This resolves the
   original Round 8/Phase 4-prep question about whether a manual pick should
   implicitly disable `auto_follow`: it doesn't need to, and shouldn't** — the toggle
-  stays exactly as the user set it; a manual pick is simply *also* what's currently
+  stays exactly as the user set it; a manual pick is simply _also_ what's currently
   showing until the next trigger fires, at which point `auto_follow` (if still on)
   is free to recompute and override it again. This is a materially different, simpler
   mechanism than either option originally proposed to the user — confirmed against a
@@ -589,7 +600,7 @@ render. Corrected model:
   past that trigger) and the user agreed this is the intended behavior.
 - **Reply-to auto-lock (Round 3) behaves as exactly this same mechanism — a real
   manual pick, not a separate transient concept.** Confirmed with a concrete example:
-  replying to an *older* message from a different child room (e.g. Discord, while the
+  replying to an _older_ message from a different child room (e.g. Discord, while the
   picker was showing Telegram) snaps the picker to Discord for that send, and it
   **stays on Discord afterward** too — treated no differently than if the user had
   tapped Discord in the picker directly (updates `last_manual_target`, sticks until
@@ -668,8 +679,9 @@ sections under each phase below; summarized here as the interview record.
 ## Remaining smaller items, treated as reasonable defaults rather than asked about
 
 Not raised in the interview; recorded here as an assumption so a future agent doesn't
-have to guess *or* re-ask about something this low-stakes. Flag to the user if any of
+have to guess _or_ re-ask about something this low-stakes. Flag to the user if any of
 these turns out to matter more than expected during implementation:
+
 - **Edits/redactions** in a child room should reflect live in the merged view — this
   falls directly out of "everything works in an unmodified manner" and out of
   subscribing to each child room's live `Timeline` (edits/redactions are just normal
@@ -699,27 +711,27 @@ expected scale, ≤10 children each, handful of merges total, Round 6).
     // read-state bookkeeping), per "Room modeling" §(a) above. Never a real Matrix
     // room id, never sent anywhere as one.
     "b6e1e6b2-...": {
-      "name": "Jane Doe",                  // Round 2: stored directly, not derived
-      "primary": "!abc123:example.org",    // Round 2/6: source of avatar + initial
-                                            // picker default; must be one of children[].room_id.
-                                            // Deliberately a discrete field, NOT
-                                            // children[0] — array position is not a
-                                            // safe place to hang identity given editing
-                                            // is a hard requirement (Round 1): removing
-                                            // a room from the middle of the array would
-                                            // otherwise silently reassign primary as a
-                                            // side effect, with no explicit signal that
-                                            // the merge's name/avatar source just
-                                            // changed. Cost of the extra field is
-                                            // negligible at this scale; the footgun
-                                            // avoided is real. Removing the room
-                                            // currently marked primary must be handled
-                                            // as an explicit case (fall back to another
-                                            // child, or prompt) rather than an implicit
-                                            // reindex.
+      "name": "Jane Doe", // Round 2: stored directly, not derived
+      "primary": "!abc123:example.org", // Round 2/6: source of avatar + initial
+      // picker default; must be one of children[].room_id.
+      // Deliberately a discrete field, NOT
+      // children[0] — array position is not a
+      // safe place to hang identity given editing
+      // is a hard requirement (Round 1): removing
+      // a room from the middle of the array would
+      // otherwise silently reassign primary as a
+      // side effect, with no explicit signal that
+      // the merge's name/avatar source just
+      // changed. Cost of the extra field is
+      // negligible at this scale; the footgun
+      // avoided is real. Removing the room
+      // currently marked primary must be handled
+      // as an explicit case (fall back to another
+      // child, or prompt) rather than an implicit
+      // reindex.
       "children": [
         { "room_id": "!abc123:example.org", "icon": null },
-        { "room_id": "!def456:example.org", "icon": null }
+        { "room_id": "!def456:example.org", "icon": null },
         // icon: mxc:// URI string, or null to fall through the resolution chain
         // (manual override -> parent-space icon -> Sable fallback icon, Round 1).
         // Upload mechanism was tentatively deferred (Round 2) over uncertainty
@@ -727,31 +739,32 @@ expected scale, ≤10 children each, handful of merges total, Round 6).
         // to be based on a mistaken model of Matrix media (see note below); the
         // field exists regardless so landing this later needs no schema migration.
       ],
-      "auto_follow": true,                 // Round 2/8: true = picker follows most
-                                            // recent *inbound* message's child room,
-                                            // computed live, never written back here.
-                                            // false = picker pinned to last_manual_target.
+      "auto_follow": true, // Round 2/8: true = picker follows most
+      // recent *inbound* message's child room,
+      // computed live, never written back here.
+      // false = picker pinned to last_manual_target.
       "last_manual_target": "!abc123:example.org",
-                                            // Round 8: the last room the user
-                                            // *deliberately* picked (via the send
-                                            // picker OR a reply-to auto-lock, Round 3
-                                            // — see note below). Seeded to `primary`
-                                            // at merge creation. Only an explicit user
-                                            // action overwrites this — auto-follow
-                                            // movement never does.
-      "notifications": "all"               // Round 6: independent of children's own
-                                            // mute state. "all" | "mentions" | "mute"
-                                            // — matches NotificationModeView
-                                            // (protocol.rs:2582-2586) for consistency
-                                            // with normal per-room notification
-                                            // settings rather than inventing a new
-                                            // boolean-only shape.
-    }
-  }
+      // Round 8: the last room the user
+      // *deliberately* picked (via the send
+      // picker OR a reply-to auto-lock, Round 3
+      // — see note below). Seeded to `primary`
+      // at merge creation. Only an explicit user
+      // action overwrites this — auto-follow
+      // movement never does.
+      "notifications": "all", // Round 6: independent of children's own
+      // mute state. "all" | "mentions" | "mute"
+      // — matches NotificationModeView
+      // (protocol.rs:2582-2586) for consistency
+      // with normal per-room notification
+      // settings rather than inventing a new
+      // boolean-only shape.
+    },
+  },
 }
 ```
 
 Notes/open items for whoever implements this:
+
 - **Icon upload — moved into v1 scope (user decision, 2026-09-11).** Originally
   deferred (Round 2) over a since-resolved concern about media/room lifecycle (see git
   history of this doc / conversation log for the full reasoning — uploaded media lives
@@ -796,11 +809,12 @@ no other change needed). Added `src/lib/rooms/merged-rooms.svelte.ts` — a `$st
 `MergedRoomsStore` class (singleton export `mergedRooms`) exposing the parsed merge map
 plus mutation helpers, mirroring `PersonaStore`'s class shape as directed, and
 `src/lib/rooms/merged-rooms.svelte.test.ts` (36 tests, all passing). The actual
-icon-upload *UI* (file picker + calling `uploadMedia` + `setChildIcon`) still belongs
+icon-upload _UI_ (file picker + calling `uploadMedia` + `setChildIcon`) still belongs
 with whichever phase builds icon-related UI, not this one — Phase 1 only needed the
 mutation to exist.
 
 **As-built notes (differences from the draft schema above):**
+
 - **Wire format is camelCase, not snake_case.** The draft schema above illustrated
   `room_id`, `auto_follow`, `last_manual_target`; the sibling documents already in
   `sync-documents.ts` (`workspaceDocument`, `scheduledDocument`, i.e. everything under
@@ -858,7 +872,7 @@ mutation to exist.
   this environment — unrelated to this phase).
 
 **Phase 2 — room-list filtering + sidebar row. STATUS: done.** Filters any
-`children[].roomId` present in *any* merge out of the flat Direct Messages list
+`children[].roomId` present in _any_ merge out of the flat Direct Messages list
 specifically (Round 5 — space/folder views are untouched). Synthesizes one sidebar row
 per merge: name/avatar from `primary` (live-read from that child room's `RoomSummary`,
 not cached), unread/highlight/marked summed across children (reusing `addUnread` from
@@ -869,6 +883,7 @@ a real room would), merged into the normal DM list and sorted together by that
 timestamp — not appended/segregated separately.
 
 **As-built notes:**
+
 - **Files touched**: `src/lib/features/sidebar/merge-rows.ts` (new — pure functions,
   no Svelte/DOM dependency) + `merge-rows.test.ts` (new, 10 tests); `RoomNav.svelte`
   (extended, not rewritten) + `RoomNav.svelte.test.ts` (7 new component tests added
@@ -893,20 +908,20 @@ timestamp — not appended/segregated separately.
   along for free through everything that only cares about `roomId`/`key` (visible-room
   ordering for keyboard next/prev-room cycling, the dangling href fallback below,
   `markRoomsRead`'s existing `!room` skip for `markSectionRead`). Every place that
-  branches on `room === undefined` for something that *does* matter for a merge (name,
+  branches on `room === undefined` for something that _does_ matter for a merge (name,
   avatar, `muted`/`unread`/`highlight`/`marked`, the `UnreadBadge` `dm` prop, the
   collapsed-section and section-unread rollups) now checks `item.merge` explicitly
   first, per the process note — the pre-existing `!room` fallbacks were built for a
   different case (a stale/missing room reference) and silently produced wrong
   behavior for a merge (e.g. `muted = !room || …` forced every merge row to read as
   muted, zeroing its badge).
-- **Avatar fallback when nothing resolves**: renders `Avatar` *without* the `RoomIcon`
+- **Avatar fallback when nothing resolves**: renders `Avatar` _without_ the `RoomIcon`
   children snippet real rows pass (that snippet's glyphs — hash/lock/globe — encode
   real-room join-rule/space semantics that don't apply to a merge), so it falls
   through to `Avatar`'s own built-in fallback: the merge name's initials. No new
   fallback glyph component was built.
 - **Dangling click-through, confirmed non-crashing**: a merge row's `href` is produced
-  by the *existing* `roomHref` fallback (`row.room` is `undefined`, so it already
+  by the _existing_ `roomHref` fallback (`row.room` is `undefined`, so it already
   built `roomPathParamFromId(row.roomId)` before this phase) — unchanged, no new code
   needed for this. Traced the full path a click takes: `/(app)/direct/[roomId]` →
   `RoomOrForumPage.svelte` (not `joined`) → `RoomPage.svelte` (not `joined`) →
@@ -919,7 +934,7 @@ timestamp — not appended/segregated separately.
 - **Decision forks surfaced during implementation, both now resolved (2026-09-14)**:
   1. **Merge mute state now suppresses the sidebar badge — asked the user, they
      confirmed yes, same as a real room.** Originally shipped with `muted` hardcoded
-     `false` for merge rows (mute-*consumption* UI was scoped as later work, and
+     `false` for merge rows (mute-_consumption_ UI was scoped as later work, and
      Round 6's mute discussion is specifically about push/in-app delivery, Phase 5 —
      so this was a real, defensible fork, not an oversight). Asked directly rather
      than picking either way; user chose "mute hides the badge, same as a real room."
@@ -934,7 +949,7 @@ timestamp — not appended/segregated separately.
      so `dm={true}` is a direct, sound consequence of an already-made decision, not an
      invented default. Left as-is.
 - **Bug caught while wiring in decision 1's fix**: the first pass's `mentions`/
-  `unread` computation only ever checked `muted` on the *real-room* branch
+  `unread` computation only ever checked `muted` on the _real-room_ branch
   (`room && !muted ? room.highlight : 0`) — the `merge` branch read `merge.highlight`/
   `merge.unread` unconditionally, so muting a merge had no effect on its badge even
   after `muted` itself was fixed to consider `merge.notifications`. Caught by the new
@@ -946,7 +961,7 @@ timestamp — not appended/segregated separately.
   `src/lib/rooms`, `src/lib/settings` — 222 tests passed, 0 failed (`merge-rows.test.ts`
   10/10, `RoomNav.svelte.test.ts` 25/25 including 8 merge-row cases: row appears,
   children excluded, correct recency position, summed badge count, muting the merge
-  itself suppresses its badge, a muted *child*'s mute is irrelevant to the merge's own
+  itself suppresses its badge, a muted _child_'s mute is irrelevant to the merge's own
   badge, initials fallback, primary avatar picked up, no link back to a child id).
   `oxlint` (plain and `--type-aware`) and `eslint --max-warnings 0`, all scoped to
   touched files: clean. `svelte-check`
@@ -981,7 +996,7 @@ above originally framed this as Rust-side work (subscribing to N
 `matrix_sdk_ui::timeline::Timeline`s inside `Core`, emitting synthetic
 `TimelineDiff`s); weighed against a frontend-only approach and decided against Rust
 for three reasons: (1) confirmed small scale (≤10 children, Round 6) removes Rust's
-main advantage, efficiency at scale; (2) nothing *else* in this plan actually needs
+main advantage, efficiency at scale; (2) nothing _else_ in this plan actually needs
 the interleaved stream — the unread badge is a sum over each child's existing count
 (Phase 2), and notification re-badging (Phase 5) is just a reverse lookup (which
 merge owns this `room_id`), so there's no second consumer that would benefit from a
@@ -996,6 +1011,7 @@ run alongside a room timeline concurrently) and interleaves the resulting
 `TimelineItemView[]`s into one merged view.
 
 **As-built notes:**
+
 - **Files touched**: `src/lib/rooms/merged-timeline.svelte.ts` (new — `MergedTimeline`,
   `ActiveMergedTimeline`, `activeMergedTimeline()`) + `merged-timeline.svelte.test.ts`
   (new, 12 tests); `src/lib/rooms/timeline.svelte.ts` (added the exported
@@ -1033,7 +1049,7 @@ run alongside a room timeline concurrently) and interleaves the resulting
   `Promise.allSettled` over every child's `.start()` — `RoomTimeline.start()` doesn't
   resolve until its own `hasSnapshot` is already set, so blocking on all of them is
   sufficient, no extra reactive plumbing needed. A child that fails to subscribe is
-  excluded with a `console.warn`, not surfaced as an error, unless *every* child fails
+  excluded with a `console.warn`, not surfaced as an error, unless _every_ child fails
   (mirrors `buildMergeRow`'s existing "missing child is an accepted edge case, not an
   error" philosophy from Phase 2). `paginateBackward(count)` repeatedly retargets to
   whichever non-`'end'` child currently holds the oldest loaded item, capped at
@@ -1053,7 +1069,7 @@ run alongside a room timeline concurrently) and interleaves the resulting
 - **Two deliberate deviations from the dispatch's literal directives, flagged rather
   than silently applied — full reasoning in the code comment atop `MergedTimeline`**:
   1. `itemRoomIds` ended up `WeakMap<TimelineItemView, string>` (keyed by item
-     *identity*), not `ReadonlyMap<string, string>` keyed by `item.id` as directed.
+     _identity_), not `ReadonlyMap<string, string>` keyed by `item.id` as directed.
      Reason: `TimelineItemView.id` is `matrix_sdk_ui`'s per-`Timeline`-instance
      `unique_id()` (`crates/sable-core/src/view.rs:626`) — stable within one room's
      timeline but **not** guaranteed unique across different rooms' timelines (each
@@ -1070,9 +1086,9 @@ run alongside a room timeline concurrently) and interleaves the resulting
   2. `backwardPagination`/`forwardPagination` are updated only by `MergedTimeline`'s
      own orchestration (sampled from each child at well-defined points), not
      reactively mirrored from every child's background `timeline_pagination` event —
-     unlike `items`/`itemRoomIds`, which *are* kept fully live via a `timeline_diff`
+     unlike `items`/`itemRoomIds`, which _are_ kept fully live via a `timeline_diff`
      listener. Reason: a child's `backwardPagination` can independently flip due to its
-     own live-mode settle timer (up to `PAGINATION_DIFF_SETTLE_TIMEOUT` = 2s *after*
+     own live-mode settle timer (up to `PAGINATION_DIFF_SETTLE_TIMEOUT` = 2s _after_
      its `paginateBackward()` promise already resolved) — reactively mirroring that
      into the merge risked exactly the flicker/race the settle mechanism exists to
      avoid, and would conflict with the merge's own orchestration deciding when a
@@ -1081,11 +1097,11 @@ run alongside a room timeline concurrently) and interleaves the resulting
      falsely reports `'end'`) in between.
 - **Caught during my own review, not in the dispatch report**: `paginateBackward`'s
   per-round `revealed >= count` check (`merged-timeline.svelte.ts`, inside the retarget
-  loop) measures only *that round's* delta, not the cumulative total across the whole
+  loop) measures only _that round's_ delta, not the cumulative total across the whole
   call. In a sparse-history scenario — several children each with only a few more
   messages before their own `'end'` — a single `paginateBackward(count)` call could
   run multiple rounds, each revealing fewer than `count`, without ever recognizing
-  that the *cumulative* total already exceeds `count`, and keep going (bounded by
+  that the _cumulative_ total already exceeds `count`, and keep going (bounded by
   `MAX_BACKWARD_RETARGET_ROUNDS`, so never runaway) — mildly over-fetching relative to
   what the caller asked for. Not a correctness bug (bounded, safe, self-correcting
   next call) and not the kind of arbitrary/unreviewed shortcut the no-placeholders
@@ -1093,7 +1109,7 @@ run alongside a room timeline concurrently) and interleaves the resulting
   later (accumulate `revealed` across rounds instead of resetting `before` each round)
   if it ever matters in practice; not worth blocking Phase 3b on.
 - Also worth flagging, not a deviation but a note for whoever builds Phase 3b: the
-  `svelte/prefer-svelte-reactivity` ESLint rule flags *any* plain `Map`/`Set`
+  `svelte/prefer-svelte-reactivity` ESLint rule flags _any_ plain `Map`/`Set`
   construction reachable from an exported class/function in a `.svelte.ts` file,
   independent of whether that specific instance is ever mutated (verified empirically
   against this rule's source — it's coarser than "flag only in-place mutation"). Since
@@ -1124,6 +1140,7 @@ run alongside a room timeline concurrently) and interleaves the resulting
 **Phase 3b — timeline merge, rendering + wiring. STATUS: done (dispatched and
 completed 2026-09-14).** Turns the data layer above into something actually visible.
 Scope, confirmed with the user before dispatch:
+
 - A real destination route for a merge id — the sidebar row has been
   clickable-but-dangling since Phase 2 (see "Dangling click-through" above).
   Routing gate: `RoomOrForumPage.svelte` currently branches on whether
@@ -1144,7 +1161,7 @@ Scope, confirmed with the user before dispatch:
 - **Message-source badges and per-message encryption flags (Round 2)** — fall out of
   the above once per-item `roomId` is correct: encryption flag is a lookup of that
   room's own `RoomSummary.encrypted`; the source badge needs the icon-resolution chain
-  from Round 1 (manual override → parent-space icon → Sable fallback), which is *not*
+  from Round 1 (manual override → parent-space icon → Sable fallback), which is _not_
   free — `RoomSummary` only has a boolean `has_space_parent`, not the parent's id, so
   resolving it means searching joined spaces' `space_children` for a match (exactly
   the pattern `claimedRoomIds`, `src/lib/features/sidebar/nav-rooms.ts`, already
@@ -1152,6 +1169,7 @@ Scope, confirmed with the user before dispatch:
   it as a shared, reusable utility now rather than duplicating it there.
 
 **As-built notes:**
+
 - **Files touched**: `src/lib/rooms/merge-child-icon.ts` (new, the icon-resolution
   utility) + `merge-child-icon.test.ts` (new, 10 tests); `src/lib/features/room/
   MergedRoomPage.svelte` (new, the destination page) + `MergedRoomPage.svelte.test.ts`
@@ -1192,7 +1210,7 @@ Scope, confirmed with the user before dispatch:
   for both a plain single-room list and a mixed-source merged one.
 - **Deviation from the dispatch, not silently applied**: `TimelineList.svelte`'s
   `entries` derivation now also refuses to collapse a same-sender consecutive run
-  across a *room* boundary when `itemRoomIds` is present (`isCollapsed`'s own
+  across a _room_ boundary when `itemRoomIds` is present (`isCollapsed`'s own
   sender/timestamp grouping has no concept of room). Without this, the own account
   sending in child A then child B within the existing 120s collapse window would
   silently fold the second message under the first's (wrong) header, hiding its own
@@ -1202,7 +1220,7 @@ Scope, confirmed with the user before dispatch:
   helper in `timeline-format.ts`, and gated on `itemRoomIds !== undefined` so the
   single-room path is unaffected). Two dedicated tests cover both sides: a same-sender
   run across two different child rooms no longer collapses (header/badge reappear),
-  and a same-sender run *within* one child room still collapses exactly as before.
+  and a same-sender run _within_ one child room still collapses exactly as before.
 - **`TimelineItem.svelte`'s new `MessageSourceBadge` type + `sourceBadge` prop**:
   `{ icon: string; name: string; encrypted: boolean | null }` (exported from
   `TimelineItem.svelte` itself, following the existing `MediaItem`-from-
@@ -1214,13 +1232,13 @@ Scope, confirmed with the user before dispatch:
   field is `boolean | null`, not `bool`, `null` meaning "state not loaded yet," kept
   distinct throughout. Renders as a small `Avatar` (reusing `ReadReceiptStack`'s
   established small-avatar-badge sizing convention, `--avatar-size: 1rem`) plus,
-  *only* when `encrypted` is not `null`, a `LockIcon`/`LockOpenIcon` pair (mirroring
+  _only_ when `encrypted` is not `null`, a `LockIcon`/`LockOpenIcon` pair (mirroring
   `CallView.svelte`'s one existing "encrypted" indicator and its natural un-encrypted
   counterpart) — Round 2 asks for mixed encryption to be flagged explicitly, so
   showing nothing at all for the unresolved-`null` case (rather than guessing
   "not encrypted") was the one judgment call made here; not escalated as a fork since
   it doesn't misstate anything either way, only withholds an unknown. Placed in the
-  compact layout's always-visible gutter (next to `<time>`, so *every* row carries it
+  compact layout's always-visible gutter (next to `<time>`, so _every_ row carries it
   there) and in the standard/bubble header's `.message-details` row (gated by the
   collapse-boundary fix above, so it reappears at every room transition, matching how
   sender identity itself is already shown per-group rather than per-row there — not a
@@ -1231,7 +1249,7 @@ Scope, confirmed with the user before dispatch:
   mobile-back-button/desktop-avatar responsive swap purely for visual consistency,
   not a shared component) plus a `TimelineList` wired to `activeMergedTimeline(core,
   mergeId)`. Unlike `activeRoomTimeline()` (one shared, internally-retargetable
-  instance per client), `activeMergedTimeline()` hands back a *different* cached
+  instance per client), `activeMergedTimeline()` hands back a _different_ cached
   instance per merge id, so — since this page can stay mounted across a
   merge-to-merge navigation — the active instance and its ownership are both held in
   `$derived`s keyed on `mergeId`, with an `$effect` (keyed on a joined
@@ -1263,16 +1281,16 @@ Scope, confirmed with the user before dispatch:
   one room's pinned-event ids at a time, and `.toggle(roomId, id)` silently drops its
   own result once `roomId` stops matching whichever one is currently loaded. A merge
   has no single "current room" to load against. **Net effect, flagged here rather
-  than hidden in a comment**: every message in a merged view currently reads as *not*
-  pinned regardless of its real state (never a *wrong* "pinned", just an absent
+  than hidden in a comment**: every message in a merged view currently reads as _not_
+  pinned regardless of its real state (never a _wrong_ "pinned", just an absent
   status), and toggling pin from inside a merged view sends the correct
   per-item-room `setPinned` command but the local star will not reliably flip to
   reflect it. Building real cross-child pin-state aggregation (e.g. loading every
   child's pinned ids into one flat set, which is actually sound because `.has()` is
   keyed by the globally-unique `event_id`, not the room) is a genuinely new small
   piece of work the dispatch didn't spec out — its "these become correct for free"
-  note reasoned about *routing* pin/bookmark/forward/report/view-source actions to
-  the right room, not about aggregating pinned *status* across several rooms at once.
+  note reasoned about _routing_ pin/bookmark/forward/report/view-source actions to
+  the right room, not about aggregating pinned _status_ across several rooms at once.
   **Resolved (2026-09-14)**: asked the user directly rather than picking; they chose
   to hide the pin action in a merged view for now, rather than ship a star that always
   claims "unpinned" and never visibly responds to a click. Implemented: `TimelineItem`
@@ -1354,9 +1372,9 @@ reactively-computed target (per the Round 10 model above) as `RoomComposer`'s
 **A separate, real gap this phase needs to close**: reacting, retrying/canceling a
 send, editing, deleting, and voting/ending a poll are wired in `RoomView.svelte` as
 callbacks (`onToggleReaction`, `onRetrySend`, `onEdit`, `onDelete`, `onReply`,
-`onVotePoll`, `onEndPoll`) that close over a *single* room id via `Conversation`'s own
+`onVotePoll`, `onEndPoll`) that close over a _single_ room id via `Conversation`'s own
 `#roomId()` — correct for a real room, wrong for a merged view, since each of these
-always has to act on the *specific* message's own origin room (via
+always has to act on the _specific_ message's own origin room (via
 `MergedTimeline.itemRoomIds`), never the picker's current target. Phase 3b left all
 seven of these entirely unwired for exactly this reason (only the already-per-item
 actions from before it — pin (deliberately hidden, see above), bookmark, forward,
@@ -1370,6 +1388,7 @@ one, so all seven are in scope for this phase rather than leaving six of them
 dangling further.
 
 **Scope**:
+
 1. The picker UI itself — new control near the send button (`ComposerDoor.svelte`/
    `RoomComposer.svelte` are the closest structural precedent), showing each child
    (icon via `resolveMergeChildIcon`, Phase 3b) with the currently-active target
@@ -1386,7 +1405,7 @@ dangling further.
    `itemRoomIds`-resolved room.
 5. Wire the seven currently-unwired per-item actions (react, retry-send, cancel-send,
    edit, delete/redact, reply, vote-poll, end-poll) for correctness in a merged view
-   — each needs to resolve and act on its *own* message's room (`itemRoomIds`), not
+   — each needs to resolve and act on its _own_ message's room (`itemRoomIds`), not
    the picker's current target. Likely shape: widen the relevant `TimelineList`/
    `TimelineItem` callback signatures to carry an explicit room id (mirroring how
    `sendMessage` etc. already do), with `TimelineItem` supplying its own already-
@@ -1401,6 +1420,7 @@ built now); a visual indicator when reply-lock silently changes the active targe
 territory, per the Phase 3b as-built notes).
 
 **As-built notes:**
+
 - **Files touched**: new — `src/lib/rooms/merge-auto-follow.ts` (pure functions:
   `computeAutoFollowTarget`, `detectInboundArrival`) + `merge-auto-follow.test.ts`
   (15 tests); `src/lib/rooms/merge-target.svelte.ts` (`MergeTargetController`,
@@ -1433,7 +1453,7 @@ territory, per the Phase 3b as-built notes).
   answer for free); `observeItems(autoFollow, hasSnapshot, items, itemRoomIds)`
   implements Trigger 2, primed (baseline absorbed, nothing acted on) on the
   first call after `hasSnapshot` flips true so the initial history load is never
-  mistaken for an arrival, then diffing subsequent calls by event id *and* a
+  mistaken for an arrival, then diffing subsequent calls by event id _and_ a
   running max-timestamp (the latter specifically to stop a backward-pagination
   page of older history — also "new" by event id — from ever being treated as
   an inbound arrival); `pick(roomId)` implements a manual pick. `MergedRoomPage`
@@ -1456,7 +1476,7 @@ territory, per the Phase 3b as-built notes).
   `merge.lastManualTarget` directly while pinned, rather than routing through
   `targetController.target` at all. This means a manual pick while pinned
   (`pickManualTarget` alone) updates the displayed target immediately with no
-  extra plumbing, and it means flipping the toggle *off* instantly freezes on
+  extra plumbing, and it means flipping the toggle _off_ instantly freezes on
   whatever `lastManualTarget` currently is — both fall out of the derivation
   for free, with no separate case to write.
 - **The seven[-ish]-action fix, final shape**: all eight per-item callback props
@@ -1486,14 +1506,14 @@ territory, per the Phase 3b as-built notes).
   last because it also point-free-wired `conversation.redact`, whose signature
   did change) rather than passing an unused parameter through the shared class.
   `MergedRoomPage` needed real (non-adapter) `onReply`/`onEdit` wrappers anyway,
-  since a merged view's reply/edit has to *lock* the send target
+  since a merged view's reply/edit has to _lock_ the send target
   (`pickTarget(roomId)`, the same function the picker's `onPick` uses) before
   arming `context`.
 - **Edit-lock — a real gap the dispatch didn't name, resolved by extending the
   already-approved reply-lock mechanism rather than inventing a new one,
   flagged here rather than hidden in a comment**: `sendMessage`'s edit branch
   (like its reply branch) only runs later, targeting whatever the composer's
-  *then-current* `roomId` is at send time — if the active target moved between
+  _then-current_ `roomId` is at send time — if the active target moved between
   starting an edit and finishing it, the edit would fire against the wrong
   room. Round 3/10 explicitly solved this for reply (reply-lock); editing has
   the identical structural problem but was never mentioned. Applied the exact
@@ -1508,7 +1528,7 @@ territory, per the Phase 3b as-built notes).
   confirms "one shared draft regardless of which child room the picker is
   currently targeting," but `RoomComposer`'s existing draft mechanism
   (`composer-drafts.svelte.ts`) is keyed purely by its own `roomId` prop — since
-  that prop *is* the moving send target in a merged view, drafts would
+  that prop _is_ the moving send target in a merged view, drafts would
   otherwise silently fragment per child instead of staying shared, directly
   contradicting an already-confirmed requirement. Fixed with a small, generic,
   additive `draftScope?: string` prop on `RoomComposer.svelte` (defaults to
@@ -1555,16 +1575,16 @@ territory, per the Phase 3b as-built notes).
      associated with, with the current choice visibly reflected on the
      trigger itself" is exactly `PersonaPicker`'s shape; `ComposerDoor` is a
      static action list with no notion of a "current selection" to render on
-     its own trigger. `ComposerDoor` remains the right precedent for *dock
-     placement* (both sit in the composer row next to the send button via a
+     its own trigger. `ComposerDoor` remains the right precedent for _dock
+     placement_ (both sit in the composer row next to the send button via a
      generic snippet/prop), which is the part of the dispatch's citation that
      actually mattered.
   2. `MergeTargetPicker` is docked via a new generic `targetPicker?: Snippet`
      prop on `RoomComposer.svelte` rather than any merge-specific plumbing —
      `RoomComposer` renders it if present and stays completely unaware that
      merges exist, matching the architecture finding's spirit (no changes to
-     `RoomComposer`'s *send* logic) while still needing the smallest possible
-     UI extension point for the *dock*, which the send-logic-only framing
+     `RoomComposer`'s _send_ logic) while still needing the smallest possible
+     UI extension point for the _dock_, which the send-logic-only framing
      didn't quite cover on its own.
 - **`Conversation.timeline` dependency narrowed to `Pick<TimelineSnapshot,
   'items'>`** (was `RoomTimeline`) — every method only ever reads `.items`, and
@@ -1598,7 +1618,7 @@ territory, per the Phase 3b as-built notes).
   here). All pre-existing tests in every touched file pass unchanged — the
   regression signal that the single-room path (`RoomView.svelte`,
   `ThreadPanel.svelte`, every real-room composer/timeline test) is unaffected.
-  A live "new inbound message" trigger is *not* re-simulated at the
+  A live "new inbound message" trigger is _not_ re-simulated at the
   `MergedRoomPage` integration level: it would need a genuinely reactive fake
   timeline, which that test file's existing (pre-Phase-4) mocking strategy —
   a plain duck-typed object standing in for `activeMergedTimeline`'s return —
@@ -1623,7 +1643,7 @@ territory, per the Phase 3b as-built notes).
   down (suspected an unrelated bits-ui dismissable-layer's document-level
   "outside click" handler, left in some transient state by an earlier test in
   the same run, occasionally swallowing one synthetic click via
-  `stopPropagation`); confirmed *not* a real per-item-action routing bug via
+  `stopPropagation`); confirmed _not_ a real per-item-action routing bug via
   isolated runs, unit tests, and repeated full-suite runs after the fix.
   Hardened both tests to retry the click inside `vi.waitFor` rather than
   asserting after one fixed click — stable across many repeated full-suite
@@ -1695,7 +1715,7 @@ explicitly listed even though the doc's own progress notes already assigned it h
    — cheap, no new infrastructure. The **background/OS push** path
    (`src/service-worker/index.ts`) is materially harder: it has zero session and zero
    access to the account-data store, builds its title from the raw push payload (which
-   carries the *real* child room's name) or an IndexedDB side-channel
+   carries the _real_ child room's name) or an IndexedDB side-channel
    (`room-names.ts`) that — separately discovered, a real pre-existing gap, not
    something merged-rooms caused — currently has **no call sites writing to it
    anywhere in the app**, real room or merged. Making background notifications show
@@ -1730,7 +1750,7 @@ explicitly listed even though the doc's own progress notes already assigned it h
    Round 7 already settled "no confirmation dialog before dissolving" — that's not
    reopened. But tracing the actual route revealed a real, unaddressed UX branch:
    removing the second-to-last child from the room-info panel of the merge you're
-   *currently viewing* auto-dissolves it out from under the current route (per
+   _currently viewing_ auto-dissolves it out from under the current route (per
    `RoomOrForumPage.svelte`'s merge-id branch, the route re-evaluates to "not a known
    merge" the instant `dissolveMerge` fires), landing the user on a generic
    room-preview-failed page — not a graceful landing — unless this phase explicitly
@@ -1739,6 +1759,7 @@ explicitly listed even though the doc's own progress notes already assigned it h
    the now-restored real children).
 
 **As-built notes:**
+
 - **Files touched**: new — `src/lib/features/room/MergeInfoDialog.svelte` (the
   room-info management panel) + `MergeInfoDialog.svelte.test.ts` (6 tests);
   `src/lib/features/room/MergeAddChildDialog.svelte` (the add-child search+checklist
@@ -1750,7 +1771,7 @@ explicitly listed even though the doc's own progress notes already assigned it h
   to `loadMany`, see below) + its existing test file (6 new tests, 12 total);
   `src/lib/features/room/TimelineItem.svelte` (un-gated the pin action, removed the
   now-dead `inMergedView` prop) + its test file (one test rewritten, not deleted —
-  now asserts the action is *shown*); `src/lib/features/room/TimelineList.svelte`
+  now asserts the action is _shown_); `src/lib/features/room/TimelineList.svelte`
   (dropped the `inMergedView` pass-through) + its test file (one test rewritten to
   match); `src/lib/features/room/MergedRoomPage.svelte` (real `markRead` fan-out,
   `pinnedEvents.loadMany` wiring, the `?child=` target-lock effect, the header's new
@@ -1766,7 +1787,7 @@ explicitly listed even though the doc's own progress notes already assigned it h
   namespace, 19 keys). No Phase 1–4 files touched beyond what's listed.
 
 1. **Room-info panel — `MergeInfoDialog.svelte` + `MergeAddChildDialog.svelte`.**
-   Deliberately *not* built on `RoomSettingsShell`'s multi-section-with-sidebar
+   Deliberately _not_ built on `RoomSettingsShell`'s multi-section-with-sidebar
    chrome (that shape exists to navigate a much larger real-room settings surface,
    `RoomGeneralSettings`/`RoomMembersSettings`/`RoomPermissionsSettings`/etc. — a
    merge's own settings surface is small enough — name, primary, notifications,
@@ -1804,7 +1825,7 @@ explicitly listed even though the doc's own progress notes already assigned it h
    stay exactly as Phase 3b/4 left them), which is a strictly smaller, lower-risk
    diff than threading a room id through the shared coalescing component for a
    capability only one caller (a merged view) needs — the real single-room path
-   is untouched *by construction*, not just by testing. `MergedRoomPage`'s own
+   is untouched _by construction_, not just by testing. `MergedRoomPage`'s own
    `markRead` diffs each child's newest-resolved-event against a small per-session
    `lastSentPerChild` map before sending, so scrolling back to an
    already-acknowledged boundary sends nothing twice.
@@ -1816,11 +1837,11 @@ explicitly listed even though the doc's own progress notes already assigned it h
    object — Round 11 #2) instead of the real room id. `present()` gates at its
    very top on `merge.notifications` (`'mute'` always suppresses; `'mentions'`
    requires `view.mention` — Rust's own `NotificationView.mention` field, no new
-   mention-detection logic needed) *before* any bookkeeping at all, so a filtered
+   mention-detection logic needed) _before_ any bookkeeping at all, so a filtered
    event behaves exactly as if Rust's own push-rule evaluation had already
    filtered it — the same shape a real room's mention-only mode already has
    further upstream. `show()` overrides title/tag/icon with the merge's own
-   identity (name directly; icon via the *primary child's own avatar*, Round 2 —
+   identity (name directly; icon via the _primary child's own avatar_, Round 2 —
    see the real gap below); the click handler is deliberately left resolving the
    **real** child room/event unchanged, since `RoomOrForumPage.svelte`'s new
    redirect gate (item 4) already turns that into "open the merge, locked to that
@@ -1828,7 +1849,7 @@ explicitly listed even though the doc's own progress notes already assigned it h
    logic for no benefit.
    - **A real gap the dispatch's own research didn't fully spec, resolved by a
      small, justified signature widening**: computing a merge's icon needs its
-     primary child's *own* `RoomSummary.avatar_url`, but `NotificationCenter` only
+     primary child's _own_ `RoomSummary.avatar_url`, but `NotificationCenter` only
      ever held a `CoreClient` — no live room list. Widened `start(core, open, rooms
      = () => [])` with a third, optional, defaulted parameter (so the one existing
      caller, `+layout.svelte`, needed a one-line addition and every test/call site
@@ -1838,7 +1859,7 @@ explicitly listed even though the doc's own progress notes already assigned it h
      pass stated `NotificationCenter.readRoom()` "has zero callers anywhere in
      the app today, even for real rooms." That is not accurate — it is called at
      `+layout.svelte:381` (`notifications.readRoom(visible ? openRoomId : null)`),
-     already fully wired for real rooms. What *is* true and Phase-5-relevant:
+     already fully wired for real rooms. What _is_ true and Phase-5-relevant:
      `openRoomId` (`findRoomByPathId` against `roomList.rooms`) always resolves
      to `null` while a merged room is open, since a merge id is never a real
      `room_id` — so opening a merge never suppressed in-app popups for its own
@@ -1846,19 +1867,19 @@ explicitly listed even though the doc's own progress notes already assigned it h
      (roomId, readingKey = roomId)`: `roomId` still goes straight to
      `core.commands.setReadRoom` unchanged (a merge passes `null` there, correctly
      — there is no single real room to tell the core about), while `readingKey`
-     is the *identity* popups are suppressed for, letting `+layout.svelte` pass
+     is the _identity_ popups are suppressed for, letting `+layout.svelte` pass
      the merge's own id while the merge route is open (`openIdentity`, a new
      `$derived`). Real single-room behavior is provably unchanged (`readingKey`
      defaults to `roomId`).
    - **A related design decision on the retirement path, not explicitly scoped
      but a direct consequence of coalescing children under one shared key**: a
      merge's shared foreground notification/preview must not disappear just
-     because *one* child's unread count reaches zero while a sibling still has
+     because _one_ child's unread count reaches zero while a sibling still has
      unread messages — `retire()` now checks every sibling's own
      `RoomSummary.unread` (via `roomsLive()`) before clearing the merge-keyed
      `conversations`/`presented` entries, deferring until every child has caught
      up. Native/background alert dismissal (`retireRoomAlerts`, real-room-keyed,
-     out of this phase's foreground-only scope) is *not* gated the same way — it
+     out of this phase's foreground-only scope) is _not_ gated the same way — it
      fires unconditionally per room, unchanged from before merges existed, so a
      stray background alert for the one child that did catch up is still cleared
      promptly. One accepted minor rough edge from this split, noted rather than
@@ -1872,7 +1893,7 @@ explicitly listed even though the doc's own progress notes already assigned it h
    room-carrying route (`/(app)/direct/[roomId]`, `/(app)/rooms/[roomId]`,
    `/(app)/space/[spaceId]/[roomId]`) already renders, rather than patching each
    individual call site (notification clicks, permalinks, search results,
-   forwarded-message links, ...) — this is a deliberately *broader* implementation
+   forwarded-message links, ...) — this is a deliberately _broader_ implementation
    than "just the notification banner," matching Round 11 #3's own text ("This
    applies to 'attempting to open a child room by that method' generally, not
    just the notification banner itself") rather than under-scoping it. Detects a
@@ -1888,7 +1909,7 @@ explicitly listed even though the doc's own progress notes already assigned it h
    lie). The template renders neither real page while a redirect is pending, to
    avoid flashing the supposedly-hidden child's own content first.
    `MergedRoomPage.svelte` reads `?child=` in a new `$effect`, gated on
-   `openedFor === id` (i.e. it always runs *after* Trigger 1's own open-time
+   `openedFor === id` (i.e. it always runs _after_ Trigger 1's own open-time
    auto-follow computation for the same merge, not racing it) and calls the exact
    same `pickTarget` a reply/edit-lock or a direct picker tap already uses —
    confirmed correct, not a new mechanism.
@@ -1897,11 +1918,12 @@ explicitly listed even though the doc's own progress notes already assigned it h
    used by the header's back button) as `onDissolved`, so both dissolve paths
    (explicit button, or a remove that crosses the minimum) land back on the DM
    list (Round 11 #4) instead of a broken "not a known merge" route.
+
 - **A genuine, load-bearing bug caught and fixed before it shipped, not merely a
   style nit**: the first pass of `PinnedEvents.loadMany` (item 4's generalization)
   used `SvelteMap` for its new per-room bookkeeping field (`#byRoom`), following
   Phase 3's documented `svelte/prefer-svelte-reactivity` workaround reflex a
-  little too literally. Since `loadMany`/`toggle` both read *and* write that map
+  little too literally. Since `loadMany`/`toggle` both read _and_ write that map
   in the synchronous portion of an `async` method — which runs inside whatever
   `$effect` calls it, before the method's first `await` — making it reactive
   turned `MergedRoomPage`'s own `pinnedEvents.loadMany(...)` call into a
@@ -1913,7 +1935,7 @@ explicitly listed even though the doc's own progress notes already assigned it h
   reactively — only the flat `#ids`, a `SvelteSet`, is) — the same "plain
   collection + explained disable comment, since nothing reactive actually reads
   it" idiom `notifications.svelte.ts` already used for its own private
-  bookkeeping maps, extended here with a specific note about *why* this one
+  bookkeeping maps, extended here with a specific note about _why_ this one
   matters more than the usual case (the loop, not just style).
 - **A second, unrelated test-environment gotcha hit and worked around, not a
   product bug**: `MergeInfoDialog.svelte.test.ts`'s remove-button click
@@ -1923,7 +1945,7 @@ explicitly listed even though the doc's own progress notes already assigned it h
   `$app/navigation`/`$app/state` in a way a real browser's SvelteKit router
   wouldn't — an unrelated `onOpenChange(false)` call sometimes fires as a side
   effect. Confirmed via direct tracing (not assumed) that this is independent of
-  Phase 5's own dissolve-detection effect (which always calls *both*
+  Phase 5's own dissolve-detection effect (which always calls _both_
   `onDissolved` and `onOpenChange` together — this spurious call only ever fires
   alone). The store-level assertion (the actual thing under test) is unaffected
   and passes reliably; the flaky `onOpenChange` assertion was dropped from that
@@ -1931,14 +1953,14 @@ explicitly listed even though the doc's own progress notes already assigned it h
   analogous bits-ui/happy-dom interaction.
 - **Two small, judgment-call decisions, neither a fork requiring the user's
   input, both flagged here for completeness**: (a) `mergeIdForChildRoom` returns
-  the *first* merge (by object-key iteration order) that lists a given room as a
+  the _first_ merge (by object-key iteration order) that lists a given room as a
   child, for the rare Round-5-permitted case of a room belonging to more than one
   merge — Round 5 already establishes that scenario as accepted-but-unprevented,
   not something requiring a "correct" priority order. (b) A merge's own
   identity-derived avatar (both `MergedRoomPage`'s header and
   `MergeInfoDialog`'s own heading) uses the primary child's raw `avatar_url`
   directly, the same choice `MergedRoomPage.svelte` already made in Phase 3b/4 —
-  *not* `resolveMergeChildIcon`'s manual-override→parent-space→fallback chain,
+  _not_ `resolveMergeChildIcon`'s manual-override→parent-space→fallback chain,
   which answers a different question ("which service is this message/child
   from") than "what does the merge itself look like."
 - **Tests**: `pnpm exec vitest run` scoped to `src/lib/features/room`,
@@ -1989,7 +2011,7 @@ explicitly listed even though the doc's own progress notes already assigned it h
    just the notification banner: **the send-target picker must also be set to
    whichever child room the notification was actually about** — the same
    `pickTarget`/reply-lock mechanism Phase 4 already built for replies and edits,
-   triggered here by a notification click instead. This generalizes to *any*
+   triggered here by a notification click instead. This generalizes to _any_
    deep-link/navigation attempt that would otherwise land on a hidden child room, not
    just notifications specifically — redirect to its merge, lock the picker to that
    child.
@@ -2012,7 +2034,7 @@ phase's original sketch, plus real interaction-design gaps in the creation flow.
    `MergedTimeline` subsystem), the search subsystem already has one:
    `MessageIndex::search()` (`crates/sable-core/src/search/mod.rs:494-514`) already
    unions and globally rank/recency-sorts hits across every room matching a
-   `filter.rooms` allow-list *in one call* — this is what already powers the `space:`
+   `filter.rooms` allow-list _in one call_ — this is what already powers the `space:`
    query operator. Feeding `filter.rooms = merge.children.map(c => c.roomId)` returns
    one correctly interleaved, correctly paginated result set from a single existing
    command. **No new subsystem, no fan-out, no new Rust work at all.** Two ways to
@@ -2041,7 +2063,7 @@ phase's original sketch, plus real interaction-design gaps in the creation flow.
    not wired into `RoomNav.svelte` at all today — DM rows have no long-press handling,
    desktop-only right-click. **Also found**: merge rows get no context menu at all
    currently (`RoomOptionsMenu` is gated on a real `room`, `RoomNav.svelte`), so
-   there's currently no attachment point for managing an *existing* merge from the
+   there's currently no attachment point for managing an _existing_ merge from the
    sidebar either — Phase 5's room-info panel is the only planned management surface.
    Cheapest concrete proposal, reusing real precedent almost verbatim: a "Merge
    with…" item on a DM room's existing `RoomOptionsMenu`, opening a dialog shaped
@@ -2056,6 +2078,7 @@ phase's original sketch, plus real interaction-design gaps in the creation flow.
    `lastManualTarget`/`notifications` correctly already).
 
 **As-built notes:**
+
 - **Files touched**: new — `src/lib/features/sidebar/MergeCreateDialog.svelte` (the
   creation dialog) + `MergeCreateDialog.svelte.test.ts` (7 tests),
   `src/lib/features/sidebar/RoomOptionsMenu.svelte.test.ts` (6 tests — this component
@@ -2086,7 +2109,7 @@ phase's original sketch, plus real interaction-design gaps in the creation flow.
   gains `mergeRooms: (value) => string[] | undefined`; `toSearchFilter`'s `case
   'merge'` pushes the resolved ids into `filter.rooms`/`filter.not_rooms` exactly like
   `case 'space'` does), `resolve-targets.ts` (`resolveMergeTarget`/`resolveMergeRooms`,
-  matching a merge by its synthetic id *or* its own name, case-insensitively — a merge
+  matching a merge by its synthetic id _or_ its own name, case-insensitively — a merge
   has no alias to match against, unlike a room/space), `search-suggestions.ts` (a
   `merge:` branch in `suggestionsFor`, sourced from a new optional
   `SuggestionSources.merges` list, quoting the inserted name if it contains a space
@@ -2117,7 +2140,7 @@ phase's original sketch, plus real interaction-design gaps in the creation flow.
   scope only asks for the `merge:` operator (typeable/autocompletable, and pre-filled
   when opening search from a merged room's own header) and the flat-list rendering it
   triggers — it does not ask for a third scope-picker option alongside "All rooms" /
-  "This space" on the *generic* search page. Not implemented, on the theory that
+  "This space" on the _generic_ search page. Not implemented, on the theory that
   adding it would be scope creep beyond what was asked; flagged here as a real fork
   rather than silently assumed, since a future session might reasonably want it for
   UI symmetry with the space scope.
@@ -2285,7 +2308,7 @@ phase-by-phase; work continues across phases until it reaches a real deployable
 milestone, at which point everything needs to actually work end to end — the
 no-placeholder policy applies to what ships at that point, not to every intermediate
 commit along the way. Don't hold up a phase over an incomplete-but-honest gap to the
-*next* phase; do still flag any *arbitrary/unreviewed* shortcut immediately regardless
+_next_ phase; do still flag any _arbitrary/unreviewed_ shortcut immediately regardless
 of phase, per the standing no-placeholders policy.
 
 ## Known issues found in manual/browser testing (2026-09-15)
@@ -2337,7 +2360,7 @@ deferred item.
    view instead of the new merge — a real race, not a missing feature.**
    `RoomOptionsMenu.svelte`'s `createMerge` already called `goto()` to the new merge's
    route (a Phase 6 judgment call), but `MergeCreateDialog.svelte`'s `apply()` called
-   `close()` *before* that `goto()` had a chance to resolve. Closing flips this
+   `close()` _before_ that `goto()` had a chance to resolve. Closing flips this
    dialog's `open`, which `DialogFrame`'s `holdOverlayBack` reacts to by popping its
    own shallow history entry via a raw, unconditional `history.go(-1)` — a real race
    against the still-in-flight navigation that, depending on timing, steps back over
@@ -2375,7 +2398,7 @@ deferred item.
    **`false`**). `draftsDocument` already had its own independent
    `enabled: () => preferences.syncDrafts` (defaulting `true`) specifically so
    drafts wouldn't depend on that unrelated privacy toggle — but that per-document
-   `enabled` check is only ever reached *inside* `AccountSync`, after `start()` has
+   `enabled` check is only ever reached _inside_ `AccountSync`, after `start()` has
    already run; the outer gate prevented `start()` from running at all, silently
    defeating it. So drafts and scheduled messages had this exact same bug the whole
    time, merges just made it obvious because the whole point of a merge is to
@@ -2387,7 +2410,7 @@ deferred item.
    by that toggle), preserving their existing opt-in behavior exactly. Left
    `scheduledDocument` and `mergedRoomsDocument` with no `enabled` gate at all —
    unconditionally synced, matching the original design's own stated assumption
-   that account data is their *only* persistence layer, no separate toggle needed.
+   that account data is their _only_ persistence layer, no separate toggle needed.
    Four new tests in `sync-documents.test.ts`: the real round-trip test, and three
    locking in the exact gating contract (settings/workspace/recent-emoji still gate
    on `settingsSync`; scheduled messages and merges never do; drafts gate on their
@@ -2408,7 +2431,7 @@ deferred item.
 
    Two implementation options were discussed; **the direction to build is the
    second one**, not the simpler first one:
-   1. *(Rejected — simpler, but not the chosen direction)* Extend the existing
+   1. _(Rejected — simpler, but not the chosen direction)_ Extend the existing
       space/folder exemption in `RoomOrForumPage.svelte` (opening a hidden child via
       its own space/folder already skips the merge redirect and renders the real
       room, "exactly as if merging never happened") to also skip the redirect
@@ -2424,7 +2447,7 @@ deferred item.
       architecture change, not a small patch — open design questions to resolve
       before implementing:
       - `mode` needs to stop being the hardcoded `MERGED_MODE` constant.
-      - What do the *other* (non-target) children do while one child is focused?
+      - What do the _other_ (non-target) children do while one child is focused?
         Backward-paginating them all to roughly the same timestamp is expensive and
         they may have nothing loaded that far back at all; showing only the focused
         child's thread stops looking like a merged view at that point. There isn't
@@ -2514,6 +2537,7 @@ clears that bar).
 **Process notes that apply to all future phases** (established and reinforced
 repeatedly across this project, see the "No placeholders policy" feedback memory too
 if using Claude Code's memory system for this project):
+
 - No arbitrary/unreviewed shortcut ships silently — surface it, even mid-dispatch.
 - A working stub is still a stub; a control that looks functional but silently lies
   about state (the original, since-fixed pin-star problem) is worse than an honestly

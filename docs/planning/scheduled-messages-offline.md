@@ -20,17 +20,17 @@ client is closed, in unencrypted and end-to-end-encrypted rooms, without waiting
 
 ## MSC4140 facts (from the proposal text)
 
-| Item | Value |
-|---|---|
-| Schedule | `PUT /_matrix/client/v3/rooms/{roomId}/delayed_event/{eventType}/{txnId}`, body `{ delay_ms, content, state_key? }`, returns `{ delay_id }` only (event id is unknown until send) |
-| Manage | `POST /_matrix/client/v1/delayed_events/{delay_id}/{send,cancel,restart}`, returns `{}` |
-| Lookup one | `GET /_matrix/client/v1/delayed_events/{delay_id}`; bulk listing is MSC4486 (unstable listing only today) |
-| Feature flags | `unstable_features`: `org.matrix.msc4140`, later `org.matrix.msc4140.stable`; capability `m.delayed_events` with `max_delay_ms`, `max_scheduled` |
-| Errors | `M_DELAY_TOO_LARGE` 400, `M_LIMIT_EXCEEDED` 429, `M_FORBIDDEN` 403 (disabled), `M_NOT_FOUND` 404, 409 on conflicting action |
-| Send time | The server builds the final event from the room state **at send time** (power levels checked then), as if the client sent it |
-| Account deactivation | Server MUST cancel unsent events |
-| Logout / device removal | Not specified by the MSC. Not verified for Synapse 1.163: test it live (schedule, log the device out, see whether the event still sends) |
-| Encryption | Not addressed. The text only notes that storing a leave event "would still be required due to encryption" |
+| Item                    | Value                                                                                                                                                                             |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Schedule                | `PUT /_matrix/client/v3/rooms/{roomId}/delayed_event/{eventType}/{txnId}`, body `{ delay_ms, content, state_key? }`, returns `{ delay_id }` only (event id is unknown until send) |
+| Manage                  | `POST /_matrix/client/v1/delayed_events/{delay_id}/{send,cancel,restart}`, returns `{}`                                                                                           |
+| Lookup one              | `GET /_matrix/client/v1/delayed_events/{delay_id}`; bulk listing is MSC4486 (unstable listing only today)                                                                         |
+| Feature flags           | `unstable_features`: `org.matrix.msc4140`, later `org.matrix.msc4140.stable`; capability `m.delayed_events` with `max_delay_ms`, `max_scheduled`                                  |
+| Errors                  | `M_DELAY_TOO_LARGE` 400, `M_LIMIT_EXCEEDED` 429, `M_FORBIDDEN` 403 (disabled), `M_NOT_FOUND` 404, 409 on conflicting action                                                       |
+| Send time               | The server builds the final event from the room state **at send time** (power levels checked then), as if the client sent it                                                      |
+| Account deactivation    | Server MUST cancel unsent events                                                                                                                                                  |
+| Logout / device removal | Not specified by the MSC. Not verified for Synapse 1.163: test it live (schedule, log the device out, see whether the event still sends)                                          |
+| Encryption              | Not addressed. The text only notes that storing a leave event "would still be required due to encryption"                                                                         |
 
 Synapse settings (docs): `max_event_delay_duration` (unset means disabled), `rc_delayed_event_mgmt`
 (restart/cancel/view), creation and send are limited by `rc_message`. Synapse 1.157 added a per-user
@@ -67,11 +67,13 @@ The server cannot encrypt, so the client must produce the ciphertext before sche
 **SDK gap (the main engineering risk).** In 0.19.1 the high-level key-sharing step is private:
 `Room::preshare_room_key` and `Room::share_room_key` (`crates/matrix-sdk/src/room/mod.rs:2465, 2508`; the
 source has a TODO to expose it) and `Client::olm_machine()` is `pub(crate)`. What is public:
+
 - `Client::base_client()` and `BaseClient::olm_machine()` (already used in `sable-core/src/store_disposal.rs:54`),
 - `BaseClient::share_room_key(room_id)` returns the to-device requests, `Client::send_to_device`, and
   `OlmMachine::encrypt_room_event_raw`.
 
 Options, in order of preference:
+
 - **A. Reimplement `preshare_room_key` in sable-core** from the public pieces (members from the state store,
   missing-session claim, `BaseClient::share_room_key`, send each to-device request and mark it sent, discard
   the session on failure like the SDK does), then call `encrypt_room_event_raw`. About 60 lines mirroring the
@@ -163,6 +165,7 @@ delay does not re-encrypt. Its description also says the SDK widget driver was n
 encrypted rooms.
 
 Why it is not a drop-in for us:
+
 - It is unmerged and conflicting, so it is not in any released SDK (latest is 0.19.1) nor in the Sable fork.
 - It imports ruma's `delayed_events::send_delayed_event` module. Our pinned ruma (git rev `62659d6`) only has
   `delayed_message_event`, `delayed_state_event`, `update_delayed_event` and `get_all_delayed_events`
@@ -172,6 +175,7 @@ Why it is not a drop-in for us:
   the PR means a fork carrying it (Sable's, or our own) plus the ruma bump.
 
 Routes:
+
 - **A (recommended now):** implement the same two steps in sable-core from public APIs
   (`BaseClient::share_room_key` + `Client::send_to_device`, then `OlmMachine::encrypt_room_event_raw`, as the PR's
   `prepare_message_like_event` does), keep the existing hand-rolled delayed requests, and wrap it in one
@@ -195,6 +199,7 @@ Phase 2 (decrypted previews): for each pending entry, wrap the listed content in
 (`room_id`, `sender` = own user id, a placeholder `event_id`, `origin_server_ts` = scheduled time) and call
 `OlmMachine::decrypt_room_event` (`machine/mod.rs:2447`) through `BaseClient::olm_machine()`. Points to confirm
 with a test before relying on it:
+
 - **Replay protection.** Grepping `decrypt_megolm_events` found no per-message-index (event id, timestamp)
   record in this crypto version, so a preview decrypt should not mark the real event as a replay. If a record is
   kept, the preview would make the real delivery look duplicated on the sender's own device; the fallback is to

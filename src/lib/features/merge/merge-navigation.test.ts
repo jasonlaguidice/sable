@@ -9,9 +9,7 @@ import { conversationPath, markConversationRead, openConversationId } from './me
 import type { Merge } from '#lib/rooms/merged-rooms.svelte.js';
 import { withCounts } from '#lib/rooms/summary-fixtures.js';
 
-function room(
-  overrides: Partial<RoomListItemView> & { room_id: string }
-): RoomListItemView {
+function room(overrides: Partial<RoomListItemView> & { room_id: string }): RoomListItemView {
   return withCounts({
     canonical_alias: null,
     name: null,
@@ -72,9 +70,9 @@ test('a merge opens at its own direct route and a room at its section route', ()
 });
 
 test('marking an open merge read marks every child read', () => {
-  const markRead = vi.fn<
-    (params: RpcParams<Rpc['timeline']['markRead']>) => Promise<null>
-  >(() => Promise.resolve(null));
+  const markRead = vi.fn<(params: RpcParams<Rpc['timeline']['markRead']>) => Promise<null>>(() =>
+    Promise.resolve(null)
+  );
 
   markConversationRead('merge1', rooms, merges, { markRead });
 
@@ -85,9 +83,9 @@ test('marking an open merge read marks every child read', () => {
 });
 
 test('marking an open room read marks only that room', () => {
-  const markRead = vi.fn<
-    (params: RpcParams<Rpc['timeline']['markRead']>) => Promise<null>
-  >(() => Promise.resolve(null));
+  const markRead = vi.fn<(params: RpcParams<Rpc['timeline']['markRead']>) => Promise<null>>(() =>
+    Promise.resolve(null)
+  );
 
   markConversationRead('!c:example.org', rooms, merges, { markRead });
 

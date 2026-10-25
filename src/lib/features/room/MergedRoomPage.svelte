@@ -17,7 +17,11 @@
   import { useCoreClient } from '#lib/core/context.js';
   import { setPageState } from '#lib/platform/page-state.js';
   import { usePersonaStore } from '#lib/personas/personas.svelte.js';
-  import { markMergeRead, markMergeUnread, mergeHasUnread } from '#lib/features/merge/merge-actions.js';
+  import {
+    markMergeRead,
+    markMergeUnread,
+    mergeHasUnread,
+  } from '#lib/features/merge/merge-actions.js';
   import { childEventBefore, childRoomIdForEvent } from '#lib/rooms/merge-event-lookup.js';
   import { combineMergeMembers } from '#lib/rooms/merge-member-list.js';
   import { MergeMemberLoader } from '#lib/rooms/merge-members.svelte.js';
@@ -54,7 +58,7 @@
   import ConversationComposer from './conversation/ConversationComposer.svelte';
   import RoomReadReceipts from './timeline/RoomReadReceipts.svelte';
   import TimelineList from './timeline/TimelineList.svelte';
-  
+
   interface Props {
     mergeId: string;
   }

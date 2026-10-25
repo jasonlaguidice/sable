@@ -1,6 +1,7 @@
 # Port brief: merged conversations onto current upstream (READ FIRST)
 
 ## Situation
+
 - Feature = "merged conversations" (merged rooms): several Matrix rooms shown as one conversation.
   Full functional spec: `/root/sable-next/docs/planning/merged-rooms-functional-spec.md`
   (design notes: `merged-rooms.md`, same folder; `README.md` explains the account-data recipe).
@@ -16,6 +17,7 @@
   (shared upstream files) still hold upstream's content; their feature edits must be re-applied by hand.
 
 ## What changed upstream (verified)
+
 - Full rename/delete map old->new: `/root/sable-next/docs/planning/upstream-rename-map.txt`
   (format: `R<score>\told\tnew` or `D\told`). Examples:
   `room/TimelineList.svelte -> room/timeline/TimelineList.svelte`, `room/conversation.svelte.ts ->
@@ -33,13 +35,14 @@
 - Always grep the CURRENT code to confirm an identifier/path exists before using it. Do not invent APIs.
 
 ## Rules
+
 1. Keep changes ADDITIVE and small in shared upstream files (this fork must keep merging upstream
    later): prefer new small helpers in `merge-*.ts` files and a few call-site hooks over rewriting upstream code.
    Follow surrounding code style, comment density, naming. Svelte 5 runes idiom as in neighbours.
 2. Only touch the files in YOUR assignment. If you need a change elsewhere, do not make it;
    describe it in your final report ("NEEDS: <file>: <change>").
 3. Write files in chunks of <= ~60 lines per tool call; write early.
-4. Never search inside node_modules, .venv, __pycache__, dist, .svelte-kit. Use absolute paths.
+4. Never search inside node_modules, .venv, **pycache**, dist, .svelte-kit. Use absolute paths.
 5. Verification: run only targeted tests, from `/root/sable-next/.worktrees/rebase`:
    `pnpm exec vitest run <test file(s)>` (needs the built WASM in `src/generated/wasm`; if that
    dir is missing `sable_model.js`, report it and skip tests - do NOT try to build it).
@@ -49,6 +52,7 @@
    anything unresolved, NEEDS list. Be honest: say what you did NOT verify.
 
 ## Verified API map old -> new (coordinator-checked; trust these)
+
 - Type `RoomSummary` (old) == `RoomListItemView` (new), import from '#src/generated/protocol'.
   Room-list helpers now take `(room, rooms)`: see `roomPathId/roomPathParam/roomLabel/roomAvatarUrl/findRoomByPathId`
   exports in src/lib/rooms/room-list.svelte.ts (class `RoomList`, context `useRoomList`).

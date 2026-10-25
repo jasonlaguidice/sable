@@ -1,11 +1,6 @@
 import type { RoomListItemView } from '#src/generated/protocol';
 
-import {
-  NO_UNREAD,
-  type RoomUnread,
-  roomUnread,
-  type UnreadCount,
-} from '#lib/rooms/unread.js';
+import { NO_UNREAD, type RoomUnread, roomUnread, type UnreadCount } from '#lib/rooms/unread.js';
 import type { MergedRoom } from '#lib/rooms/merged-rooms.svelte.js';
 
 import { fuzzyFilter } from './fuzzy.js';

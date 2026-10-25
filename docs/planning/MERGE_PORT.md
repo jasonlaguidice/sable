@@ -5,6 +5,7 @@ based on `upstream/main` (7e3f112e4 at start). Reference: old squash `32b10d38d`
 Agent brief: `PORT_BRIEF.md`. Rename map: `upstream-rename-map.txt`.
 
 ## Baseline
+
 - 50 added files copied verbatim (commit 70ea8c5e0). 3 of them collide with upstream test files of the
   same name (ScheduledMessages.svelte.test.ts, RoomOrForumPage.svelte.test.ts, RoomOptionsMenu.svelte.test.ts):
   upstream's copies kept, feature tests must be merged in by hand.
@@ -13,22 +14,24 @@ Agent brief: `PORT_BRIEF.md`. Rename map: `upstream-rename-map.txt`.
 - Env: tests need `pnpm wasm:dev` output in `src/generated/wasm` (build log in `.worktrees/logs/wasm-build.log`).
 
 ## Work groups
+
 Status: todo / running / done(unreviewed) / reviewed / blocked
 
-| ID | Group | Files | Agent/run | Status | Review |
-|----|-------|-------|-----------|--------|--------|
-| G1 | rooms core modules | rooms/merge*.ts, merged-*.ts + tests | litellm 20261021-081145-73a4de | running (wave 1, 08:12) | |
-| G2 | shared rooms+platform | rooms/room-list, rooms/timeline, settings/sync-documents, (app)/+layout, overlay-back*, room-jump, notifications | litellm 20261021-081145-4cc7b6 | running (wave 1, 08:12) | |
-| G3 | timeline | room/timeline/* (Item, List, ReadReceipt, Announcements, Typing), messages/MessageReactions + tests | litellm 20261021-081145-8d8db4 | running (wave 1, 08:12) | |
-| G4 | conversation/pins/thread | conversation/conversation.svelte.ts, ThreadView, timeline/pinned-events + tests | litellm 20261021-081145-840a09 | running (wave 1, 08:12) | |
-| G5 | search | features/search/* + SearchView tests | litellm 20261021-081145-62417d | running (wave 1, 08:12) | |
-| G6 | composer | composer/* (MergeTarget*, RoomComposer, ScheduledMessages) + tests | | todo | |
-| G7 | merged room page | MergedRoomPage(+test,+Harness), MessageSourceIndicator | | todo | |
-| G8 | dialogs + RoomView | Merge{AddChild,Dissolve,Info}Dialog, MergeHeaderMenu, RoomView(+test) | | todo | |
-| G9 | sidebar/forum | sidebar/* (RoomNav, RoomOptionsMenu, SidebarNav, MergeCreateDialog, merge-rows), forum/RoomOrForumPage | | todo | |
-| G10 | locales + css | src/locales/en.json, src/styles.css | | todo | |
+| ID  | Group                    | Files                                                                                                            | Agent/run                      | Status                  | Review |
+| --- | ------------------------ | ---------------------------------------------------------------------------------------------------------------- | ------------------------------ | ----------------------- | ------ |
+| G1  | rooms core modules       | rooms/merge*.ts, merged-*.ts + tests                                                                             | litellm 20261021-081145-73a4de | running (wave 1, 08:12) |        |
+| G2  | shared rooms+platform    | rooms/room-list, rooms/timeline, settings/sync-documents, (app)/+layout, overlay-back*, room-jump, notifications | litellm 20261021-081145-4cc7b6 | running (wave 1, 08:12) |        |
+| G3  | timeline                 | room/timeline/* (Item, List, ReadReceipt, Announcements, Typing), messages/MessageReactions + tests              | litellm 20261021-081145-8d8db4 | running (wave 1, 08:12) |        |
+| G4  | conversation/pins/thread | conversation/conversation.svelte.ts, ThreadView, timeline/pinned-events + tests                                  | litellm 20261021-081145-840a09 | running (wave 1, 08:12) |        |
+| G5  | search                   | features/search/* + SearchView tests                                                                             | litellm 20261021-081145-62417d | running (wave 1, 08:12) |        |
+| G6  | composer                 | composer/* (MergeTarget*, RoomComposer, ScheduledMessages) + tests                                               |                                | todo                    |        |
+| G7  | merged room page         | MergedRoomPage(+test,+Harness), MessageSourceIndicator                                                           |                                | todo                    |        |
+| G8  | dialogs + RoomView       | Merge{AddChild,Dissolve,Info}Dialog, MergeHeaderMenu, RoomView(+test)                                            |                                | todo                    |        |
+| G9  | sidebar/forum            | sidebar/* (RoomNav, RoomOptionsMenu, SidebarNav, MergeCreateDialog, merge-rows), forum/RoomOrForumPage           |                                | todo                    |        |
+| G10 | locales + css            | src/locales/en.json, src/styles.css                                                                              |                                | todo                    |        |
 
 ## Log
+
 - 08:12 wave 1 dispatched (G1-G5, max_turns 120). WASM dev build running in background (needs wasm-bindgen 0.2.129 on PATH: ~/.local/share/mise/installs/github-wasm-bindgen-wasm-bindgen/0.2.129); agents skip tests until src/generated/wasm exists.
 - 09:52 wave 1 cancelled: 0 file writes in ~1.5h/45-65 turns each (broad exploration, 5 agents on one GPU = 1-14 min/turn). Lesson: tasks must be file-scoped with verified facts. User also said: no Claude subagents for now, shrink task scope. PORT_BRIEF.md now has a verified old->new API map (RoomSummary->RoomListItemView, commands->core.rpc.<ns>.<method>).
 - 09:53 wave 2 (small, file-scoped, max_turns 80): W2a types (f78f16: merge-child-icon/mention-count/source-badges/auto-follow/target + 2 tests), W2b unread (79ec6a: merge-unread + spaces.ts export), W2c actions (133c93: merge-actions/navigation/dissolved-route/read-receipts), W2d fixtures (67592c: 5 test fixtures), W2e overlay-back (d91aa5: overlayHistorySettled + tests). Gap: TimelineSnapshot (merged-timeline.svelte.ts) needs the timeline.svelte.ts design - after wave 2.
@@ -41,7 +44,7 @@ Status: todo / running / done(unreviewed) / reviewed / blocked
 - 12:04 W3a started (6d8e9d, 100 turns): TimelineSnapshot in timeline.svelte.ts + fix merged-timeline FakeCore/tests.
 - 12:34 W3a done+verified (6d8e9d): TimelineSnapshot added to timeline.svelte.ts; merged-timeline FakeCore updated; vitest merged-timeline + timeline = 68/68 pass.
 - 12:35 W2e cancelled (d91aa5, 37 turns, 0 writes): upstream already has `afterOverlayPops` in overlay-back.svelte.ts (same purpose), so no change to upstream file; coordinator switched merge-dissolved-route.ts(+test) to it. Tests pass (8/8). overlay-back files stay untouched (additive goal).
-- 12:36 svelte-check #2 (WASM built): 135 errors, all in feature components (error lists per group in docs/planning/errors/*.txt). Dispatched wave 4: A rooms leftovers (414bfc), B MergedRoomPage (3d06ab), C1 Info/Dissolve dialogs (61ea5e), C2 AddChild/HeaderMenu (5eae90). W2b merge-unread (79ec6a) still running. Next: D sidebar/composer comps + MessageSourceIndicator, then shared-file edits (room-list, sync-documents, +layout, notifications, room-jump, RoomView, timeline/*, conversation, search, sidebar, forum, locales, css).
+- 12:36 svelte-check #2 (WASM built): 135 errors, all in feature components (error lists per group in docs/planning/errors/_.txt). Dispatched wave 4: A rooms leftovers (414bfc), B MergedRoomPage (3d06ab), C1 Info/Dissolve dialogs (61ea5e), C2 AddChild/HeaderMenu (5eae90). W2b merge-unread (79ec6a) still running. Next: D sidebar/composer comps + MessageSourceIndicator, then shared-file edits (room-list, sync-documents, +layout, notifications, room-jump, RoomView, timeline/_, conversation, search, sidebar, forum, locales, css).
 - 12:58 W2b stalled (25 min silence) -> cancelled; coordinator finished merge-unread: `UnreadCount` lives in unread.ts (spaces.ts only imports it), RoomSummary->RoomListItemView in merge-unread.ts/merge-rows.ts/merge-actions.ts; test fixtures use withCounts and per-room mode is `notification.room` (counts are server-resolved, roomUnread(room) takes 1 arg). vitest src/lib/rooms/merge*: 12 files / 122 tests pass.
 - 13:00 W4D started (50d3e9): sidebar/MergeCreateDialog(+test), merge-rows.test, composer/MergeTargetPicker(+test), MergeTargetMenu, MessageSourceIndicator.
 - 13:05 W4C2 done+verified (5eae90): AddChildDialog/HeaderMenu: `$i18n.t` -> `i18n.t` (i18n is no longer a store); AddChild test 7/7 pass. NOTE for later groups: expect the same `$i18n` -> `i18n` change in every copied component.
@@ -63,19 +66,22 @@ Status: todo / running / done(unreviewed) / reviewed / blocked
 - 20:05 WIP committed locally on merged-conversations-v2 (d5bd7b3eb). Push to origin blocked by repo pre-push hook (svelte-check, ~48 errors) - not bypassed; push after type-check is clean. NOTE: the two commits so far used --no-verify (skips pre-commit lint/format); run `pnpm lint:fix`/format pass before the final push.
 
 ## STATE / TODO at pause (resume 08:07 Oct 22)
+
 Done+verified: rooms/merge* (122 tests), dialogs (Info/Dissolve/AddChild/HeaderMenu), MergeCreateDialog/merge-rows/MergeTargetPicker, sync-documents (+merged doc), room-list unreadForMerge, room-jump unreadConversationsByPriority, styles, en.json (+45 keys), RoomComposer (draftScope/targetPicker), ScheduledMessages (roomIds), pinned-events loadMany (source done; its TEST additions not yet).
 TODO (small litellm tasks, <=4 concurrent, check turn latency):
- 1. (app)/+layout.svelte navigation half (openConversation/jumpTo/unreadConversations + shortcut handlers; currently imports removed `unreadRoomsByPriority`) [S1b redo]
- 2. TimelineList(+test): prop type RoomTimeline -> TimelineSnapshot, per-item source room ids [S7a redo]
- 3. TimelineItem(+test) 48/16 + 375 test lines, TypingIndicator (22), TimelineReadReceipt/Announcements, messages/MessageReactions (callbacks: MergedRoomPage passes (roomId,eventId) callbacks; item expects (eventId, version))
- 4. RoomNav(+test) 226/42 [S5a redo]; RoomOptionsMenu 276/113 (+ merge upstream's RoomOptionsMenu.svelte.test.ts with old tests), SidebarNav(+test) 58/14, forum/RoomOrForumPage(+test) 55/2
- 5. conversation.svelte.ts lastOwnMessage (+test), pinned-events test additions, ThreadView (old ThreadPanel 11/3), RoomView(+test) 20/22 [S8a/S8b]
- 6. notifications.svelte.ts(+test) 103/23 + 313 [S3 redo, split source vs test]
- 7. search: resolve-targets, search-query, search-suggestions, SearchView(+tests) - filters now resolved in Rust (crates/sable-model/src/search_filter.rs); may need Rust or deferral
- 8. MergedRoomPage final cleanup (remaining: PinnedEvents ctor@73, markUnread@205, MediaItem shape@132, typing/implicit any @415/420/514, typingLabel export) + MergedRoomPage test/Harness (14+1 errors), MergeTargetMenu RoomSummary, SearchView.test(3), RoomView.test(2) errors
- 9. Full svelte-check + pnpm test + lint; try in Vite dev env; push.
+
+1.  (app)/+layout.svelte navigation half (openConversation/jumpTo/unreadConversations + shortcut handlers; currently imports removed `unreadRoomsByPriority`) [S1b redo]
+2.  TimelineList(+test): prop type RoomTimeline -> TimelineSnapshot, per-item source room ids [S7a redo]
+3.  TimelineItem(+test) 48/16 + 375 test lines, TypingIndicator (22), TimelineReadReceipt/Announcements, messages/MessageReactions (callbacks: MergedRoomPage passes (roomId,eventId) callbacks; item expects (eventId, version))
+4.  RoomNav(+test) 226/42 [S5a redo]; RoomOptionsMenu 276/113 (+ merge upstream's RoomOptionsMenu.svelte.test.ts with old tests), SidebarNav(+test) 58/14, forum/RoomOrForumPage(+test) 55/2
+5.  conversation.svelte.ts lastOwnMessage (+test), pinned-events test additions, ThreadView (old ThreadPanel 11/3), RoomView(+test) 20/22 [S8a/S8b]
+6.  notifications.svelte.ts(+test) 103/23 + 313 [S3 redo, split source vs test]
+7.  search: resolve-targets, search-query, search-suggestions, SearchView(+tests) - filters now resolved in Rust (crates/sable-model/src/search_filter.rs); may need Rust or deferral
+8.  MergedRoomPage final cleanup (remaining: PinnedEvents ctor@73, markUnread@205, MediaItem shape@132, typing/implicit any @415/420/514, typingLabel export) + MergedRoomPage test/Harness (14+1 errors), MergeTargetMenu RoomSummary, SearchView.test(3), RoomView.test(2) errors
+9.  Full svelte-check + pnpm test + lint; try in Vite dev env; push.
 
 ## Day 2 (Oct 22)
+
 - 08:07 litellm back (models listed). svelte-check #4: 37 errors (MergedRoomPage 14 + test 14, SearchView.test 3, RoomView.test 2, layout 1, MergeCreateDialog.test 1, Harness 1, MergeTargetMenu 1). upstream/main drifted +75 commits since base b8be9bc37 (rebase later).
 - 08:09 DESIGN DECISION (additive): keep upstream's eventId-keyed callback signatures (MessageCallbacks); do NOT port the old roomId-first callbacks. TimelineList/Item get only optional merged props (itemRoomIds, sourceBadges, membersFor, encryptedFor, sourceBadge); MergedRoomPage resolves the source room from the event id itself. Coordinator extended TimelineSnapshot (resumingLive, readMarkerEventId, canResumeLive, reachesLatest) + MergedTimeline constants; rooms tests 68/68.
 - 08:10 Batch 1 started (4 agents, 'first edit within 15-20 calls' rule): T1 TimelineList(+test) 7e0fcf, T2 TimelineItem(+test) 307b95, T3 layout navigation 7e9271, T4 RoomNav(+test) 8fb9c1.
@@ -106,20 +112,25 @@ TODO (small litellm tasks, <=4 concurrent, check turn latency):
 - Other open: MergedRoomPageHarness.test.svelte (menu prop), SearchView.svelte.test.ts (commands->rpc, RoomSummary, SearchView port), T9 notifications (a3990b running), T7c RoomOptionsMenu.merge test (1f2617 running), R3 RoomNav.merge test (53de6c running).
 
 ## Day 2 close (20:05) - QUIET HOURS again (503 until Oct 23 08:00 PDT)
+
 - T9 notifications (a3990b), T7c RoomOptionsMenu merge tests (1f2617), R3 RoomNav merge tests (53de6c) died at 20:01 (stop=error/503).
 - R3 left a GOOD file: sidebar/RoomNav.merge.svelte.test.ts (12 tests pass). Committed.
 - T7c left a truncated/unparseable RoomOptionsMenu.merge.svelte.test.ts: moved to docs/planning/errors/T7c-partial-RoomOptionsMenu.merge.svelte.test.ts.draft (redo tomorrow from that draft + errors/T7b-partial-test.diff).
 - T9 notifications.svelte.ts: no usable edits (diff empty) -> redo from scratch tomorrow with numbered steps (anchors: read the file's present/retire/readRoom functions first).
 - MergedRoomPage.svelte.test.ts reset to the committed state (see 'REMAINING for that test file' list at 19:20).
 - Local WIP commits on merged-conversations-v2 (not pushed; pre-push svelte-check hook still has ~20 test-file errors). svelte-check #7: 21 errors, #7 minus 1 source error fixed since.
+
 ## TODO tomorrow (08:07 cron 004086ab resumes), in priority order
- 1. notifications.svelte.ts source (numbered steps) then notifications.merge.svelte.test.ts (new file)
- 2. RoomOptionsMenu.merge.svelte.test.ts (new file)
- 3. MergedRoomPage.svelte.test.ts + Harness repair (steps a-e at 19:20)
- 4. SidebarNav.merge + RoomOrForumPage.merge + conversation.merge + pinned-events.merge test files (new sibling files from the old test diffs)
- 5. search: resolve-targets, search-query, search-suggestions, SearchView(+SearchView.svelte.test.ts: commands->rpc, RoomSummary, 3 errors); filters resolved in Rust -> may need deferral/decision
- 6. full svelte-check + vitest + lint(+format) -> rebase onto upstream/main (fetch; ~75+ drift) -> Vite dev check -> push
+
+1.  notifications.svelte.ts source (numbered steps) then notifications.merge.svelte.test.ts (new file)
+2.  RoomOptionsMenu.merge.svelte.test.ts (new file)
+3.  MergedRoomPage.svelte.test.ts + Harness repair (steps a-e at 19:20)
+4.  SidebarNav.merge + RoomOrForumPage.merge + conversation.merge + pinned-events.merge test files (new sibling files from the old test diffs)
+5.  search: resolve-targets, search-query, search-suggestions, SearchView(+SearchView.svelte.test.ts: commands->rpc, RoomSummary, 3 errors); filters resolved in Rust -> may need deferral/decision
+6.  full svelte-check + vitest + lint(+format) -> rebase onto upstream/main (fetch; ~75+ drift) -> Vite dev check -> push
+
 ## Day 3 (Oct 23)
+
 - 08:08 litellm up. upstream drift now 114 commits. Found BUG in my Day-2 layout port: it called notifications.readRoom(child) in a loop (each call overwrites this.reading -> only last child suppressed). T9b (053e9a) adds readMerge(mergeId, roomIds)+readingRooms and switches the layout to it; numbered steps with exact code (merge-aware present/show/retire, mergeAvatar, sameRooms).
 - 08:40 SEARCH DECISION (deferred, documented): search parsing/resolution moved to Rust (crates/sable-model search_query.rs SearchOperator enum + search_filter.rs). A `merge:` operator would need a Rust change + WASM rebuild + generated types. Instead: MergedRoomPage.openSearch() opens /search with one `in:<childRoomId>` token per child (Rust unions multiple in: rooms; ids resolve exactly first). Not ported: merge: operator/autocomplete, flat results + per-hit source badges (spec marks per-hit attribution optional), resolve-targets/search-query/search-suggestions/SearchView changes. SearchView.svelte.test.ts (old-added file testing those) moved to docs/planning/errors/deferred-SearchView.svelte.test.ts.draft.
 - 08:45 Day-3 batch: T9b notifications (053e9a), U1 RoomOptionsMenu.merge tests from draft (10e45c), U2 SidebarNav.merge + RoomOrForumPage.merge tests (de1b62), U3 MergedRoomPage test repair in 7 numbered steps (a13ff9). Search: merged page opens /search with in:<childId> tokens (no Rust change).
@@ -130,7 +141,7 @@ TODO (small litellm tasks, <=4 concurrent, check turn latency):
 - 10:10 U4 notifications.merge tests done+verified (78af66, 48 turns, stop=done): 9 tests (merge title/tag/icon, shared conversation, mute/mentions, readMerge, sibling-aware dismissal, non-merge unchanged); notifications dir 151 pass.
 - 10:20 svelte-check #9: 11 errors, ALL in MergedRoomPage.svelte.test.ts (U5 debugging harness+types). Coordinator fixed type errors in RoomNav.merge / RoomOptionsMenu.merge tests (imports, casts). sidebar dir: 206 pass, 2 skipped.
 - 10:52 V1 conversation.merge (6) + pinned-events.merge (5) tests done+verified (9d7e53, 87 turns). Checkpoint committed locally.
-- 11:05 FULL vitest (before fixes): 578/606 files, 5794 tests pass; failing: locales.test.ts (upstream convention: shared words live under common.*) -> FIXED by switching 5 keys (mergeTarget.cancel, mergeInfo.addChildCancel/addChildConfirm/dissolveCancel/close) to common.cancel/add/close + removed from en.json; MergedRoomPage.svelte.test.ts (U5 in progress, 18 failing, was 43); SidebarNav.merge test (U2 in progress). Browser tests (*.browser.test.ts) cannot run here (no Playwright chromium).
+- 11:05 FULL vitest (before fixes): 578/606 files, 5794 tests pass; failing: locales.test.ts (upstream convention: shared words live under common._) -> FIXED by switching 5 keys (mergeTarget.cancel, mergeInfo.addChildCancel/addChildConfirm/dissolveCancel/close) to common.cancel/add/close + removed from en.json; MergedRoomPage.svelte.test.ts (U5 in progress, 18 failing, was 43); SidebarNav.merge test (U2 in progress). Browser tests (_.browser.test.ts) cannot run here (no Playwright chromium).
 - 11:15 USER: finish work first, THEN user tests, THEN update from upstream (no rebase now). Resuming: SidebarNav.merge test (3 failing), RoomOrForumPage.merge test (not written), MergedRoomPage test harness (18 failing); then svelte-check + vitest + lint.
 - 11:13 CORRECTION: user said runners must NOT be stopped and 'finish work, THEN test, THEN update from upstream'. I had cancelled U2/U5 on 'Stop, we won't test now' (misread). Restarted as continuations: e85edf (SidebarNav.merge fixes + RoomOrForumPage.merge test), 40d329 (MergedRoomPage test: 18 failing, rpc-shaped assertions). Rule going forward: never cancel runs unless they are stuck/broken; 'stop' from the user about testing/rebase does not mean stop agents.
 - 11:40 LINT (eslint on 86 changed files): fixed goto-without-resolve (4, disable comments w/ reasons like upstream), $derived.by autofix, unused import, 14 non-null assertions in RoomOptionsMenu.merge test (must()/requireItem helpers). REMAINING (4): `Shared lib must not import from a feature` in lib/rooms/merge-actions.ts, merge-child-icon.ts, merge-navigation.ts (-> features/sidebar/nav-rooms.js) and merge-read-receipts.ts (-> features/room/timeline/timeline-format.js). PLAN (after the 2 running test agents finish, to avoid import-path races): move merge-actions, merge-navigation, merge-child-icon, merge-source-badges(+deps), merge-read-receipts (+tests) into NEW folder src/lib/features/merge/ and rewrite imports/mocks repo-wide. Bonus: keeps fork code together, less upstream merge friction.

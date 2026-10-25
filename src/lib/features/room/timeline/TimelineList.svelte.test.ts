@@ -2982,7 +2982,9 @@ test('resolves each item roomId from itemRoomIds in a merged timeline', async ()
     [itemA, '!roomA:example.org'],
     [itemB, '!roomB:example.org'],
   ]);
-  const eventSource = vi.fn(() => Promise.resolve({ source: '{"x":1}', encrypted: false, original: null }));
+  const eventSource = vi.fn(() =>
+    Promise.resolve({ source: '{"x":1}', encrypted: false, original: null })
+  );
   Object.assign(core.rpc.timeline, { eventSource });
   render(TimelineListHarness, {
     props: {
@@ -3015,5 +3017,3 @@ test('resolves each item roomId from itemRoomIds in a merged timeline', async ()
     include_original: true,
   });
 });
-
-
