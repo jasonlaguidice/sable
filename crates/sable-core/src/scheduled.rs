@@ -146,7 +146,7 @@ impl Core {
         let content = if self.room_is_encrypted(&room).await? {
             match kind {
                 ScheduleKind::Text => {
-                    event_type = "m.room.encrypted".to_owned();
+                    "m.room.encrypted".clone_into(&mut event_type);
                     self.encrypt_for_schedule(&room, &content).await?
                 }
                 // The file was uploaded unencrypted, so ciphertext is not an option.

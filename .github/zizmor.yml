@@ -1,0 +1,6 @@
+rules:
+  cache-poisoning:
+    ignore:
+      # Only tags, the daily schedule and manual dispatch reach this workflow, so
+      # no pull request can write the Gradle cache that its release builds read.
+      - tauri-build.yml

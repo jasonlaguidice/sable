@@ -35,7 +35,7 @@ impl Core {
         if !room.are_members_synced() {
             room.sync_members()
                 .await
-                .map_err(|error| self.room_error(LABEL, error.into()))?;
+                .map_err(|error| self.room_error(LABEL, error))?;
         }
         let members = self.active_room_members(&client, room).await?;
 
