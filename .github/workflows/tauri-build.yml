@@ -168,7 +168,7 @@ jobs:
   docker:
     name: Build image (${{ matrix.arch }})
     needs: [setup-release, build-web]
-    if: ${{ needs.setup-release.outputs.skip != 'true' && needs.build-web.result == 'success' && contains(fromJSON('[\"all\",\"docker\"]'), inputs.only || 'all') }}
+    if: ${{ needs.setup-release.outputs.skip != 'true' && needs.build-web.result == 'success' && contains(fromJSON('["all","docker"]'), inputs.only || 'all') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
@@ -254,7 +254,7 @@ jobs:
   docker-manifest:
     name: Publish image manifest
     needs: [setup-release, docker]
-    if: ${{ needs.setup-release.outputs.skip != 'true' && needs.docker.result == 'success' && contains(fromJSON('[\"all\",\"docker\"]'), inputs.only || 'all') }}
+    if: ${{ needs.setup-release.outputs.skip != 'true' && needs.docker.result == 'success' && contains(fromJSON('["all","docker"]'), inputs.only || 'all') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -308,7 +308,7 @@ jobs:
   electron:
     name: ${{ matrix.name }} (Electron)
     needs: [setup-release, build-web]
-    if: ${{ needs.setup-release.outputs.skip != 'true' && needs.build-web.result == 'success' && contains(fromJSON('[\"all\",\"electron\"]'), inputs.only || 'all') }}
+    if: ${{ needs.setup-release.outputs.skip != 'true' && needs.build-web.result == 'success' && contains(fromJSON('["all","electron"]'), inputs.only || 'all') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     permissions:
@@ -382,7 +382,7 @@ jobs:
   android:
     name: Build Android
     needs: [setup-release, build-web]
-    if: ${{ needs.setup-release.outputs.skip != 'true' && needs.build-web.result == 'success' && contains(fromJSON('[\"all\",\"android\"]'), inputs.only || 'all') }}
+    if: ${{ needs.setup-release.outputs.skip != 'true' && needs.build-web.result == 'success' && contains(fromJSON('["all","android"]'), inputs.only || 'all') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
