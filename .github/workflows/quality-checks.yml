@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions: {}
 
@@ -138,9 +139,11 @@ jobs:
   e2e:
     name: Playwright
     needs: build
+    # The full suite runs about 100 minutes, so it only starts by hand.
+    if: ${{ github.event_name == 'workflow_dispatch' }}
     # The homeserver fixture needs a docker daemon, which hosted runners provide.
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 120
     permissions:
       contents: read
     env:

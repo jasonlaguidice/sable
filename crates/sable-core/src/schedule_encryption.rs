@@ -188,8 +188,8 @@ mod tests {
 
     use matrix_sdk::{
         ruma::{
-            OwnedRoomId, TransactionId, device_id, events::room::message::RoomMessageEventContent,
-            room_id, user_id,
+            DeviceId, OwnedRoomId, TransactionId, UserId, device_id,
+            events::room::message::RoomMessageEventContent, room_id, user_id,
         },
         test_utils::mocks::MatrixMockServer,
     };
@@ -235,6 +235,52 @@ mod tests {
 
     fn body_of(request: &wiremock::Request) -> Value {
         serde_json::from_slice(&request.body).unwrap_or(Value::Null)
+    }
+
+    fn assert_ciphertext_only(requests: &[wiremock::Request]) {
+        let scheduled: Vec<_> = requests
+            .iter()
+            .filter(|request| {
+                request.method == "PUT" && request.url.path().contains("/send/m.room.encrypted/")
+            })
+            .collect();
+        assert_eq!(scheduled.len(), 1);
+        let content = body_of(scheduled[0]);
+        assert_eq!(content["algorithm"], "m.megolm.v1.aes-sha2");
+        assert!(
+            content["ciphertext"]
+                .as_str()
+                .is_some_and(|c| !c.is_empty())
+        );
+        assert!(content.get("body").is_none());
+        for request in requests {
+            assert!(
+                !String::from_utf8_lossy(&request.body).contains(SECRET),
+                "plaintext leaked in {}",
+                request.url.path()
+            );
+        }
+    }
+
+    fn assert_room_key_shared(
+        requests: &[wiremock::Request],
+        bob_id: &UserId,
+        bob_device: &DeviceId,
+    ) {
+        let key_shares: Vec<_> = requests
+            .iter()
+            .filter(|request| {
+                request.method == "PUT" && request.url.path().contains("/sendToDevice/")
+            })
+            .collect();
+        assert!(
+            key_shares
+                .iter()
+                .any(|request| body_of(request)["messages"][bob_id.as_str()]
+                    .get(bob_device.as_str())
+                    .is_some()),
+            "no room key was sent to Bob's device"
+        );
     }
 
     #[tokio::test]
@@ -337,42 +383,7 @@ mod tests {
         assert_eq!(delay_id, "sealed");
 
         let requests = server.server().received_requests().await.unwrap();
-        let scheduled: Vec<_> = requests
-            .iter()
-            .filter(|request| {
-                request.method == "PUT" && request.url.path().contains("/send/m.room.encrypted/")
-            })
-            .collect();
-        assert_eq!(scheduled.len(), 1);
-        let content = body_of(scheduled[0]);
-        assert_eq!(content["algorithm"], "m.megolm.v1.aes-sha2");
-        assert!(
-            content["ciphertext"]
-                .as_str()
-                .is_some_and(|c| !c.is_empty())
-        );
-        assert!(content.get("body").is_none());
-        for request in &requests {
-            assert!(
-                !String::from_utf8_lossy(&request.body).contains(SECRET),
-                "plaintext leaked in {}",
-                request.url.path()
-            );
-        }
-
-        let key_shares: Vec<_> = requests
-            .iter()
-            .filter(|request| {
-                request.method == "PUT" && request.url.path().contains("/sendToDevice/")
-            })
-            .collect();
-        assert!(
-            key_shares
-                .iter()
-                .any(|request| body_of(request)["messages"][bob_id.as_str()]
-                    .get(bob_device.as_str())
-                    .is_some()),
-            "no room key was sent to Bob's device"
-        );
+        assert_ciphertext_only(&requests);
+        assert_room_key_shared(&requests, bob_id, bob_device);
     }
 }
