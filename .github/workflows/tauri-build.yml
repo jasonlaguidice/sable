@@ -11,6 +11,12 @@ on:
         description: 'Release tag to build and attach bundles to (e.g. v1.2.3). Empty builds a nightly from HEAD.'
         required: false
         type: string
+      only:
+        description: 'Build only one part, to repeat a failed one without the rest.'
+        required: false
+        type: choice
+        default: all
+        options: [all, docker, electron, android]
 permissions: {}
 concurrency:
   group: tauri-build-${{ github.event_name == 'workflow_dispatch' && (inputs.tag || github.run_id) || github.ref_name }}
@@ -162,7 +168,7 @@ jobs:
   docker:
     name: Build image (${{ matrix.arch }})
     needs: [setup-release, build-web]
-    if: ${{ needs.setup-release.outputs.skip != 'true' && needs.build-web.result == 'success' }}
+    if: ${{ needs.setup-release.outputs.skip != 'true' && needs.build-web.result == 'success' && contains(fromJSON('[\"all\",\"docker\"]'), inputs.only || 'all') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
@@ -248,7 +254,7 @@ jobs:
   docker-manifest:
     name: Publish image manifest
     needs: [setup-release, docker]
-    if: ${{ needs.setup-release.outputs.skip != 'true' && needs.docker.result == 'success' }}
+    if: ${{ needs.setup-release.outputs.skip != 'true' && needs.docker.result == 'success' && contains(fromJSON('[\"all\",\"docker\"]'), inputs.only || 'all') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -302,7 +308,7 @@ jobs:
   electron:
     name: ${{ matrix.name }} (Electron)
     needs: [setup-release, build-web]
-    if: ${{ needs.setup-release.outputs.skip != 'true' && needs.build-web.result == 'success' }}
+    if: ${{ needs.setup-release.outputs.skip != 'true' && needs.build-web.result == 'success' && contains(fromJSON('[\"all\",\"electron\"]'), inputs.only || 'all') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     permissions:
@@ -376,7 +382,7 @@ jobs:
   android:
     name: Build Android
     needs: [setup-release, build-web]
-    if: ${{ needs.setup-release.outputs.skip != 'true' && needs.build-web.result == 'success' }}
+    if: ${{ needs.setup-release.outputs.skip != 'true' && needs.build-web.result == 'success' && contains(fromJSON('[\"all\",\"android\"]'), inputs.only || 'all') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
@@ -417,6 +423,16 @@ jobs:
         with:
           ref: ${{ needs.setup-release.outputs.ref }}
           persist-credentials: false
+      # The Android SDK, NDK, Gradle and three-plus gigabytes of Rust build output outgrow
+      # the runner's free disk, so toolchains this job never uses are removed first.
+      - name: Free disk space
+        shell: bash
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/.ghcup /opt/ghc /usr/local/share/boost \
+            /usr/share/swift /opt/hostedtoolcache/CodeQL /usr/local/share/powershell \
+            /opt/az /usr/lib/google-cloud-sdk /opt/microsoft
+          df -h /
       - name: Download web assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
