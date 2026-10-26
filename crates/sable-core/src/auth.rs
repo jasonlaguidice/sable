@@ -622,7 +622,7 @@ fn same_redirect_target(expected: &Url, callback: &Url) -> bool {
     if expected.scheme() != callback.scheme()
         || expected.host_str() != callback.host_str()
         || expected.port_or_known_default() != callback.port_or_known_default()
-        || expected.path() != callback.path()
+        || expected.path().trim_end_matches('/') != callback.path().trim_end_matches('/')
     {
         return false;
     }
@@ -649,6 +649,7 @@ fn unexpected_callback(operation: &str, expected: &Url, callback: &Url) {
         operation,
         expected = %expected,
         callback_origin = %callback.origin().ascii_serialization(),
+        callback_host = callback.host_str(),
         callback_path = callback.path(),
         callback_parameters = extra,
         "callback URL does not match the redirect URI"
@@ -1121,7 +1122,15 @@ mod tests {
         let wrong_state =
             Url::parse("moe.sable.next://login?sable_sso_state=attacker&loginToken=secret")?;
 
+        // Windows hands a custom-scheme link to the app with a slash after the host.
+        let slashed =
+            Url::parse("moe.sable.next://login/?sable_sso_state=expected&loginToken=secret")?;
+        let other_host =
+            Url::parse("moe.sable.next://elsewhere/?sable_sso_state=expected&loginToken=secret")?;
+
         assert!(same_redirect_target(&expected, &valid));
+        assert!(same_redirect_target(&expected, &slashed));
+        assert!(!same_redirect_target(&expected, &other_host));
         assert!(!same_redirect_target(&expected, &wrong_state));
         assert!(has_single_nonempty_query_parameter(
             &expected,
