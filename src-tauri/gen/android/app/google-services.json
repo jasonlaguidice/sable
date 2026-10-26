@@ -26,6 +26,25 @@
     },
     {
       "client_info": {
+        "mobilesdk_app_id": "1:291157668171:android:b803251483359982ee38ce",
+        "android_client_info": {
+          "package_name": "moe.sable.client.debug"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDWOgsLjc6-dYdtiYHvXRIZveRUDaYw_4Y"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    },
+    {
+      "client_info": {
         "mobilesdk_app_id": "1:291157668171:android:c10efbe4877e8d27ee38ce",
         "android_client_info": {
           "package_name": "moe.sable.next"
