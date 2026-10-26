@@ -135,8 +135,20 @@
   }
 
   @media (any-hover: hover) and (any-pointer: fine) {
+    /* Hit area stays put so the nudge can't bounce. */
+    html:not([data-reduced-motion='on']) .nav-tab::after {
+      content: '';
+      inset: calc(-1 * var(--border-width));
+      position: absolute;
+      z-index: -1;
+    }
+
     html:not([data-reduced-motion='on']) .nav-tab-side:hover {
       transform: translateX(0.125rem);
+    }
+
+    html:not([data-reduced-motion='on']) .nav-tab-side:hover::after {
+      transform: translateX(-0.125rem);
     }
 
     html:not([data-reduced-motion='on']) .nav-tab-side:hover::before {
@@ -150,6 +162,10 @@
 
     html:not([data-reduced-motion='on']) .nav-tab-bottom:hover {
       transform: translateY(-0.1875rem);
+    }
+
+    html:not([data-reduced-motion='on']) .nav-tab-bottom:hover::after {
+      transform: translateY(0.1875rem);
     }
 
     html:not([data-reduced-motion='on']) .nav-tab-bottom:hover::before {

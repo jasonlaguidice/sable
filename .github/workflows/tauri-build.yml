@@ -76,7 +76,7 @@ jobs:
             releases="$(jq -n --argjson a "$releases" --argjson b "$batch" '$a + $b')"
           done
           newest="$(printf '%s' "$releases" \
-            | jq -r '[.[] | select((.tag_name | startswith("nightly-")) and .prerelease)] \
+            | jq -r '[.[] | select((.tag_name | startswith("nightly-")) and .prerelease)]
                      | sort_by(.created_at) | last // empty | .tag_name')"
           if [ -z "$newest" ]; then
             echo 'No nightly release yet; building one.'

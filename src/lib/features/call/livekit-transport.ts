@@ -96,6 +96,9 @@ export type LivekitTransportOptions = {
 const defaultWorker = (): Worker =>
   new Worker(new URL('livekit-client/e2ee-worker', import.meta.url), { type: 'module' });
 
+// Senders keep using their previous key for a few seconds after rotating.
+const MISSING_KEY_GRACE_MS = 10_000;
+
 // Chrome rejects a BUNDLE whose Opus sections share a payload type with different
 // fmtp, so these must keep the microphone's defaults.
 const SCREEN_AUDIO_PUBLISH: TrackPublishOptions = {
@@ -120,29 +123,29 @@ export function createLivekitTransport(options: LivekitTransportOptions): Liveki
   const worker = keyProvider ? (options.createWorker ?? defaultWorker)() : undefined;
   const voiceIsolation = preferences.noiseSuppression && preferences.voiceIsolation;
   const filterMicrophone = voiceIsolation && supportsVoiceFilter();
-  const cameraCapture = {
+  const cameraCapture = () => ({
     ...(preferences.videoInputDevice ? { deviceId: preferences.videoInputDevice } : {}),
     ...(preferences.callCameraResolution !== 'auto'
       ? { resolution: videoResolution(preferences.callCameraResolution) }
       : {}),
-  };
-  const cameraPublish = videoPublishOptions(
-    'camera',
-    preferences.callCameraBitrate,
-    preferences.callCameraCodec,
-    preferences.callSimulcast
-  );
-  const screenCapture: ScreenShareCaptureOptions = screenCaptureOptions(
-    preferences.callScreenResolution,
-    preferences.callScreenFramerate
-  );
-  const screenPublish = videoPublishOptions(
-    'screen',
-    preferences.callScreenBitrate,
-    preferences.callScreenCodec,
-    preferences.callSimulcast,
-    preferences.callScreenFramerate
-  );
+  });
+  const cameraPublish = () =>
+    videoPublishOptions(
+      'camera',
+      preferences.callCameraBitrate,
+      preferences.callCameraCodec,
+      preferences.callSimulcast
+    );
+  const screenCapture = (): ScreenShareCaptureOptions =>
+    screenCaptureOptions(preferences.callScreenResolution, preferences.callScreenFramerate);
+  const screenPublish = () =>
+    videoPublishOptions(
+      'screen',
+      preferences.callScreenBitrate,
+      preferences.callScreenCodec,
+      preferences.callSimulcast,
+      preferences.callScreenFramerate
+    );
 
   const room = (options.createRoom ?? ((config) => new LivekitRoom(config)))({
     adaptiveStream: true,
@@ -154,7 +157,7 @@ export function createLivekitTransport(options: LivekitTransportOptions): Liveki
       ...(voiceIsolation && !filterMicrophone ? { voiceIsolation: true } : {}),
       ...(preferences.audioInputDevice ? { deviceId: preferences.audioInputDevice } : {}),
     },
-    videoCaptureDefaults: cameraCapture,
+    videoCaptureDefaults: cameraCapture(),
     ...(preferences.audioOutputDevice
       ? { audioOutput: { deviceId: preferences.audioOutputDevice } }
       : {}),
@@ -171,6 +174,7 @@ export function createLivekitTransport(options: LivekitTransportOptions): Liveki
   let qualitySnapshot = '';
   const participantIndexes = new WeakMap<object, number>();
   let nextParticipantIndex = 0;
+  const missingKeys = new Map<string, { since: number; last: number; reported: boolean }>();
 
   const fail = (
     stage: string,
@@ -369,6 +373,7 @@ export function createLivekitTransport(options: LivekitTransportOptions): Liveki
       event('call.connection.reconnected');
     })
     .on(RoomEvent.Disconnected, (reason) => {
+      missingKeys.clear();
       void stopSharingAudio();
       publish({ connection: 'disconnected', participants: [] });
       event('call.connection.disconnected', { 'call.disconnect_reason': reason ?? -1 });
@@ -379,11 +384,25 @@ export function createLivekitTransport(options: LivekitTransportOptions): Liveki
     .on(RoomEvent.ConnectionStateChanged, (connectionState) => {
       event('call.connection.state', { 'call.connection_state': connectionState });
     })
-    .on(RoomEvent.EncryptionError, (error) => {
+    .on(RoomEvent.EncryptionError, (error, participant) => {
       if (
         (error instanceof CryptorError && error.reason === CryptorErrorReason.MissingKey) ||
         (error instanceof Error && error.message.startsWith('MissingKey: '))
       ) {
+        const identity =
+          participant?.identity ??
+          (error instanceof CryptorError ? error.participantIdentity : undefined) ??
+          '';
+        const now = Date.now();
+        const streak = missingKeys.get(identity);
+        if (!streak || now - streak.last > MISSING_KEY_GRACE_MS) {
+          missingKeys.set(identity, { since: now, last: now, reported: false });
+          event('call.encryption.missing_key_frame');
+          return;
+        }
+        streak.last = now;
+        if (streak.reported || now - streak.since < MISSING_KEY_GRACE_MS) return;
+        streak.reported = true;
         fail('call.encryption.missing_key', error);
         return;
       }
@@ -417,7 +436,8 @@ export function createLivekitTransport(options: LivekitTransportOptions): Liveki
         'call.participant_count': room.remoteParticipants.size,
       });
     })
-    .on(RoomEvent.ParticipantDisconnected, () => {
+    .on(RoomEvent.ParticipantDisconnected, (participant) => {
+      missingKeys.delete(participant.identity);
       event('call.media.participant_count', {
         'call.participant_count': room.remoteParticipants.size,
       });
@@ -458,8 +478,8 @@ export function createLivekitTransport(options: LivekitTransportOptions): Liveki
         await publishTrack('call.camera.set', () =>
           room.localParticipant.setCameraEnabled(
             connectOptions.cameraEnabled,
-            cameraCapture,
-            cameraPublish
+            cameraCapture(),
+            cameraPublish()
           )
         );
       }
@@ -593,14 +613,15 @@ export function createLivekitTransport(options: LivekitTransportOptions): Liveki
     setCameraEnabled: async (enabled) => {
       if (disposed || options.publishMedia === false) return;
       await step('call.camera.set', () =>
-        room.localParticipant.setCameraEnabled(enabled, cameraCapture, cameraPublish)
+        room.localParticipant.setCameraEnabled(enabled, cameraCapture(), cameraPublish())
       );
       syncLocal();
     },
-    setEncryptionKey: (key: CallEncryptionKey) =>
-      disposed
-        ? Promise.resolve()
-        : (keyProvider?.setKey(key, key.identity === options.ownIdentity) ?? Promise.resolve()),
+    setEncryptionKey: (key: CallEncryptionKey) => {
+      if (disposed) return Promise.resolve();
+      missingKeys.delete(key.identity);
+      return keyProvider?.setKey(key, key.identity === options.ownIdentity) ?? Promise.resolve();
+    },
     subscribe: (listener) => {
       listeners.add(listener);
       listener(state);
@@ -619,14 +640,14 @@ export function createLivekitTransport(options: LivekitTransportOptions): Liveki
                   () => {
                     void stopHdrScreen().then(stopSharingAudio).then(syncLocal);
                   },
-                  screenCapture.resolution
+                  screenCapture().resolution
                 ),
                 undefined,
                 true
               );
               hdrScreen = track;
               await room.localParticipant.publishTrack(track, {
-                ...screenPublish,
+                ...screenPublish(),
                 source: Track.Source.ScreenShare,
               });
             });
@@ -646,8 +667,8 @@ export function createLivekitTransport(options: LivekitTransportOptions): Liveki
             const browserAudio = !screenAudioSupported();
             return room.localParticipant.setScreenShareEnabled(
               true,
-              { ...(browserAudio ? DISPLAY_AUDIO_CAPTURE : {}), ...screenCapture },
-              { ...(browserAudio ? SCREEN_AUDIO_PUBLISH : {}), ...screenPublish }
+              { ...(browserAudio ? DISPLAY_AUDIO_CAPTURE : {}), ...screenCapture() },
+              { ...(browserAudio ? SCREEN_AUDIO_PUBLISH : {}), ...screenPublish() }
             );
           });
           const audioShared =

@@ -30,7 +30,6 @@
   import { MESSAGE_SEARCH_FIELD_ID } from '#lib/features/search/message-search.svelte.js';
   import { InviteActions } from '#lib/rooms/invites.svelte.js';
   import { dismissedInvites } from '#lib/rooms/dismissed-invites.svelte.js';
-  import { endSystemCall, fulfillSystemAnswer } from '#lib/platform/calls.js';
   import { profileOverrides } from '#lib/profile/profile-overrides.svelte.js';
   import { supporter } from '#lib/supporter/supporter.svelte.js';
   import { PresenceStore, providePresenceStore } from '#lib/rooms/presence.svelte.js';
@@ -107,12 +106,15 @@
     type SystemAnswer,
   } from '#lib/features/call/incoming-calls.svelte.js';
   import { CallSession, provideCallSession } from '#lib/features/call/call-session.svelte.js';
+  import { SystemCalls } from '#lib/features/call/system-calls.svelte.js';
   import {
     effectiveVolume,
     screenVolumeKey,
   } from '#lib/features/call/participant-volumes.svelte.js';
   import {
     forgetPushSessions,
+    PUSH_ACTIVATION_TTL_MS,
+    putActiveAt,
     putPushContentPolicy,
     putRoomModes,
     RoomNameWriter,
@@ -159,7 +161,9 @@
   providePresenceStore(presence);
   const notifications = new NotificationCenter();
   provideNotificationCenter(notifications);
-  const callSession = new CallSession(core);
+  const callSession = new CallSession(core, {
+    roomName: (roomId) => roomList.byId(roomId)?.name,
+  });
   provideCallSession(callSession);
   let screenSharePick = $state.raw<{
     sources: ScreenShareCandidate[];
@@ -179,31 +183,20 @@
         })
     )
   );
-  let systemCall = $state<{ callId: string; roomId: string } | null>(null);
+  const systemCalls = new SystemCalls(callSession);
+  systemCalls.track();
   const incomingCalls = new IncomingCalls(core, (answer) => void joinSystemAnswer(answer));
 
   async function joinSystemAnswer({ uuid, callId, roomId, hasVideo }: SystemAnswer): Promise<void> {
     // eslint-disable-next-line svelte/no-navigation-without-resolve -- roomSectionPath() resolves the route itself
     void goto(roomSectionPath(roomList.rooms, roomId));
-    try {
-      await callSession.join(roomId, {
+    await systemCalls.answer(uuid, callId, roomId, () =>
+      callSession.join(roomId, {
         microphone: !preferences.callMicrophoneMuted,
         camera: hasVideo,
-      });
-      systemCall = { callId, roomId };
-    } catch (error) {
-      console.debug('[sable call] system answer not joined', error);
-    } finally {
-      void fulfillSystemAnswer(uuid);
-    }
+      })
+    );
   }
-
-  $effect(() => {
-    const answered = systemCall;
-    if (answered === null || callSession.roomId === answered.roomId) return;
-    systemCall = null;
-    void endSystemCall(answered.callId);
-  });
 
   let callUserIds = $derived(
     new Map(callSession.members.map((member) => [member.identity, member.user_id]))
@@ -524,7 +517,8 @@
       preferences.notificationSounds,
       preferences.notifyOnce,
       preferences.clearNotificationsOnRead,
-      readReceiptIsPrivate()
+      readReceiptIsPrivate(),
+      quietWhenActiveElsewhere
     ).catch((error: unknown) => {
       console.debug('[sable notifications] native content policy not applied', error);
     });
@@ -534,6 +528,7 @@
       encryptedContent: preferences.notificationEncryptedContent,
       notifyOnce: preferences.notifyOnce,
       clearOnRead: preferences.clearNotificationsOnRead,
+      quietWhenActiveElsewhere,
     });
   });
 
@@ -568,16 +563,31 @@
 
     const message = preferences.presenceStatusMessage.trim();
     const presence = preferences.sendPresence ? preferences.presence : 'offline';
-    const state = presence === 'online' && !active ? 'unavailable' : presence;
+    const away = presence === 'online' && (!active || idle);
     const status = preferences.sendPresence && message ? message : null;
+    // Other devices stay quiet while this one reports online.
+    const delay =
+      away && !idle && quietWhenActiveElsewhere
+        ? Number(preferences.pushInactiveTimeout) * 60_000
+        : PRESENCE_SETTLE_MS;
     const timer = setTimeout(() => {
       void core.rpc.account
-        .setPresence({ presence: state, status_message: status })
+        .setPresence({ presence: away ? 'unavailable' : presence, status_message: status })
         .catch((error: unknown) => {
           console.debug('[sable presence] presence not sent', error);
         });
-    }, PRESENCE_SETTLE_MS);
+    }, delay);
     return () => clearTimeout(timer);
+  });
+
+  $effect(() => {
+    if (!active) return;
+    void putActiveAt(Date.now());
+    const timer = setInterval(() => void putActiveAt(Date.now()), ACTIVE_AT_INTERVAL_MS);
+    return () => {
+      clearInterval(timer);
+      void putActiveAt(Date.now());
+    };
   });
 
   const pushDeviceName = $derived(pusherDisplayName(core));
@@ -646,7 +656,8 @@
   $effect(() => {
     void core.session?.user_id;
     if (core.status !== 'ready' || !deliversWebPush()) return;
-    if (preferences.richPushPayloads) {
+    // The worker acks the MSC4174 validation push with it, whatever the payload format.
+    if (!preferences.systemNotifications) {
       void forgetPushSessions();
       return;
     }
@@ -677,7 +688,9 @@
     const override = pushOverride();
     void pushDeviceName;
 
+    let synced = 0;
     const resync = (): void => {
+      synced = Date.now();
       void syncPushSubscription(core, override).then(clearPushFailure, (error: unknown) => {
         recordPushFailure(error);
         console.debug('[sable notifications] push not registered', error);
@@ -685,6 +698,11 @@
     };
     resync();
 
+    // Retries a validation push missed while suspended, once its token has expired.
+    const stopVisible = on(document, 'visibilitychange', () => {
+      if (document.visibilityState === 'visible' && Date.now() - synced >= PUSH_ACTIVATION_TTL_MS)
+        resync();
+    });
     const stopGranted = onPermissionGranted(resync);
     const stopMessages = on(navigator.serviceWorker, 'message', (event) => {
       const message = (event as MessageEvent).data as
@@ -703,6 +721,7 @@
       }
     });
     return () => {
+      stopVisible();
       stopGranted();
       stopMessages();
     };
@@ -881,6 +900,7 @@
 
   const NOTIFIED_ROOM_WAIT_MS = 10_000;
   const PRESENCE_SETTLE_MS = 2_000;
+  const ACTIVE_AT_INTERVAL_MS = 30_000;
 
   $effect(() => {
     const accountId = core.session?.account_id;
@@ -915,6 +935,10 @@
 
   let documentVisible = $derived(windowActivity.visible);
   let active = $derived(windowActivity.active);
+  let idle = $derived(windowActivity.idle);
+  let quietWhenActiveElsewhere = $derived(
+    preferences.sendPresence && preferences.pushInactiveTimeout !== 'off'
+  );
 
   $effect(() => {
     roomList.setPresentationActive(active);

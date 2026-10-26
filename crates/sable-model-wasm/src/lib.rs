@@ -44,6 +44,12 @@ pub fn search_operators() -> Result<String, JsError> {
     json(&search_query::SearchOperator::ALL)
 }
 
+#[wasm_bindgen(js_name = visibleName)]
+#[must_use]
+pub fn visible_name(name: &str) -> Option<String> {
+    sable_model::text::visible_name(name).map(str::to_owned)
+}
+
 #[wasm_bindgen(js_name = parseSearchQuery)]
 pub fn parse_search_query(input: &str) -> Result<String, JsError> {
     json(&search_query::parse_search_query(input))
@@ -151,6 +157,20 @@ pub fn push_alert(
         &decode::<PushNotification>(notification)?,
         room_name.as_deref(),
         show_content,
+    ))
+}
+
+#[wasm_bindgen(js_name = activeElsewhere)]
+pub fn active_elsewhere(presence: &str, inactive_here_ms: Option<f64>) -> Result<bool, JsError> {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a non-negative whole number of milliseconds from Date.now()"
+    )]
+    let inactive_here_ms = inactive_here_ms.map(|ms| ms.max(0.0) as u64);
+    Ok(notifications::active_elsewhere(
+        &decode::<notifications::OwnPresence>(presence)?,
+        inactive_here_ms,
     ))
 }
 
@@ -547,8 +567,12 @@ pub fn unique_shortcode(shortcode: &str, taken: Vec<String>) -> String {
 
 #[wasm_bindgen(js_name = invalidShortcode)]
 #[must_use]
-pub fn invalid_shortcode(shortcodes: Vec<String>) -> Option<String> {
-    shortcodes::invalid_shortcode(shortcodes.iter().map(String::as_str)).map(ToOwned::to_owned)
+pub fn invalid_shortcode(shortcodes: Vec<String>, original: Vec<String>) -> Option<String> {
+    shortcodes::invalid_shortcode(
+        shortcodes.iter().map(String::as_str),
+        original.iter().map(String::as_str),
+    )
+    .map(ToOwned::to_owned)
 }
 
 #[wasm_bindgen(js_name = shortcodeWithoutExtension)]

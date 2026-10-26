@@ -10,6 +10,9 @@ import { emojiDataPlugin } from './scripts/build/emoji-data-plugin.mjs';
 import { writeCspHeaders } from './scripts/build/csp.mjs';
 
 const wasmOutput = process.env.SABLE_WASM_OUTPUT ?? 'src/generated/wasm';
+const nativeMobile =
+  process.env.NODE_ENV === 'production' &&
+  ['android', 'ios'].includes(process.env.TAURI_ENV_PLATFORM ?? '');
 const staticAdapter = adapter({ assets: 'dist', pages: 'dist', fallback: '404.html' });
 
 export default defineConfig({
@@ -17,13 +20,21 @@ export default defineConfig({
     __SABLE_STABLE__: JSON.stringify(process.env.SABLE_BUILD_FLAVOR === 'stable'),
   },
   build: {
-    sourcemap: process.env.VITE_SENTRY_ENVIRONMENT === 'production' ? 'hidden' : true,
+    sourcemap:
+      process.env.SABLE_FOSS === '1'
+        ? false
+        : process.env.VITE_SENTRY_ENVIRONMENT === 'production'
+          ? 'hidden'
+          : true,
   },
   optimizeDeps: {
     exclude: ['phosphor-svelte'],
   },
   resolve: {
     alias: {
+      '#src/transport/create': resolve(
+        nativeMobile ? 'src/transport/create.native.ts' : 'src/transport/create.ts'
+      ),
       '#src/generated/wasm': resolve(wasmOutput),
     },
   },

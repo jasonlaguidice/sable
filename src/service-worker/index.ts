@@ -10,6 +10,7 @@ import favicon from '#lib/assets/favicon.png';
 import { alertCooling } from '#lib/features/notifications/alert-cooldown.js';
 import { notificationPermalink } from '#lib/features/notifications/notification-link.js';
 import {
+  activeElsewhere,
   parsePushPayload,
   pushAlert,
   type PushNotification,
@@ -18,7 +19,9 @@ import {
   webPushValidation,
 } from '#lib/notifications/push-payload.js';
 import {
+  acknowledgeWebPusher,
   completePushPayload,
+  fetchOwnPresence,
   namesOnlyItsEvent,
   readPushFetch,
 } from '#lib/features/notifications/push-fetch.js';
@@ -28,17 +31,46 @@ import {
   type PushHistoryEntry,
 } from '#lib/notifications/push-history.js';
 import {
+  activeAt,
   pushContentPolicy,
+  pendingPushActivations,
   pushSession,
   recordPush,
   roomMode,
   roomName,
+  settlePushActivation,
 } from '#lib/notifications/room-names.js';
 import { loadModel } from '#lib/model/model.js';
+import modelWasm from '#src/generated/wasm/sable_model_bg.wasm?url';
 import type { PushFetchView } from '#src/generated/protocol';
 import { reportWorkerError, watchWorkerOperation } from './telemetry.js';
 
 const worker = globalThis.self as unknown as ServiceWorkerGlobalScope;
+
+// A worker from an older deploy must not depend on assets the next deploy removed.
+const MODEL_CACHE = `sable-model-${version}`;
+
+worker.addEventListener('install', (event) => {
+  event.waitUntil(caches.open(MODEL_CACHE).then((cache) => cache.add(modelWasm)));
+});
+
+worker.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches
+      .keys()
+      .then((names) =>
+        Promise.all(
+          names
+            .filter((name) => name.startsWith('sable-model-') && name !== MODEL_CACHE)
+            .map((name) => caches.delete(name))
+        )
+      )
+  );
+});
+
+async function cachedModel(): Promise<Response> {
+  return (await caches.match(modelWasm, { cacheName: MODEL_CACHE })) ?? fetch(modelWasm);
+}
 
 worker.addEventListener('error', (event) => {
   void reportWorkerError('error', event.error ?? new Error(event.message)).catch(
@@ -58,10 +90,21 @@ worker.addEventListener('push', (event) => {
   event.waitUntil(
     watchWorkerOperation(
       'push',
-      loadModel().then(() => receive(raw))
-    )
+      loadModel(cachedModel()).then(() => receive(raw))
+    ).catch(showFallback)
   );
 });
+
+/** Safari revokes the subscription of a push that shows nothing. */
+async function showFallback(): Promise<void> {
+  await record('FALLBACK_SHOWN');
+  await worker.registration.showNotification('Sable', {
+    body: 'New message',
+    tag: 'sable-fallback',
+    icon: favicon,
+    badge: favicon,
+  });
+}
 
 async function receive(raw: string | undefined): Promise<void> {
   const validation = webPushValidation(raw);
@@ -73,10 +116,14 @@ async function receive(raw: string | undefined): Promise<void> {
 }
 
 async function acknowledge(validation: WebPushValidation): Promise<void> {
-  const [, clients] = await Promise.all([
+  const [, pending] = await Promise.all([
     record('WEBPUSH_VALIDATION'),
-    worker.clients.matchAll({ type: 'window', includeUncontrolled: true }),
+    pendingPushActivations(Date.now()),
   ]);
+  const acked = await Promise.all(pending.map((userId) => acknowledgeFor(userId, validation)));
+  if (acked.includes(true)) return;
+
+  const clients = await worker.clients.matchAll({ type: 'window', includeUncontrolled: true });
   for (const client of clients) {
     client.postMessage({
       type: 'sable:webpush-ack',
@@ -84,6 +131,16 @@ async function acknowledge(validation: WebPushValidation): Promise<void> {
       ackToken: validation.ack_token,
     });
   }
+}
+
+async function acknowledgeFor(userId: string, validation: WebPushValidation): Promise<boolean> {
+  const session = await pushSession(userId);
+  if (!session) return false;
+  const acked = await acknowledgeWebPusher(session, validation, (input, init) =>
+    fetch(input, init)
+  );
+  if (acked) await settlePushActivation(userId);
+  return acked;
 }
 
 worker.addEventListener('message', (event) => {
@@ -199,6 +256,15 @@ async function present(pushed: PushNotification | undefined): Promise<void> {
     await record('BADGE_ONLY', trace);
     return;
   }
+  if (
+    policy.quietWhenActiveElsewhere &&
+    !showing.ring &&
+    !showing.invite &&
+    (await inUseElsewhere(payload.user_id ?? undefined))
+  ) {
+    await record('ACTIVE_ELSEWHERE', trace);
+    return;
+  }
 
   const alertedAt = await alertedAtFor(showing.room_id, payload.user_id ?? undefined);
   const now = Date.now();
@@ -244,10 +310,30 @@ async function present(pushed: PushNotification | undefined): Promise<void> {
   await record('POSTED', trace);
 }
 
+async function inUseElsewhere(userId: string | undefined): Promise<boolean> {
+  const session = await pushSession(userId);
+  if (!session) return false;
+  const [presence, usedAt] = await Promise.all([
+    fetchOwnPresence({ session, fetch: (input, init) => fetch(input, init) }),
+    activeAt(),
+  ]);
+  return (
+    presence !== null && activeElsewhere(presence, usedAt === null ? null : Date.now() - usedAt)
+  );
+}
+
+const FETCH_DEADLINE_MS = 10_000;
+
 async function fetchEvent(payload: PushNotification): Promise<PushNotification | null> {
   const session = await pushSession(payload.user_id ?? undefined);
   if (!session) return payload;
-  return completePushPayload(
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<PushNotification>((settle) => {
+    timer = setTimeout(() => {
+      settle(payload);
+    }, FETCH_DEADLINE_MS);
+  });
+  const completed = completePushPayload(
     { ...payload, user_id: session.userId },
     {
       session,
@@ -256,6 +342,11 @@ async function fetchEvent(payload: PushNotification): Promise<PushNotification |
       decrypt: (roomId, eventId) => decryptInTab(roomId, eventId, session.userId),
     }
   );
+  try {
+    return await Promise.race([completed, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 const DECRYPT_TIMEOUT_MS = 5000;

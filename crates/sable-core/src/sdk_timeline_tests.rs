@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use futures_util::{StreamExt, pin_mut};
 use matrix_sdk::{
@@ -149,7 +149,6 @@ async fn timeline_view_preserves_available_read_receipt_timestamps() {
     let view = crate::view::timeline_item(
         item,
         client.user_id(),
-        &BTreeSet::new(),
         &crate::view::Highlights::default(),
         &crate::view::LocalContent::default(),
     );
@@ -1414,6 +1413,15 @@ async fn a_sticker_reaches_the_server_as_an_m_sticker_event() {
     assert_eq!(sent["body"], "blobwave");
 }
 
+#[expect(clippy::unwrap_used, reason = "test code")]
+fn attachment_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&u64::try_from(bytes.len()).unwrap().to_le_bytes());
+    body.extend_from_slice(&[0; 16]);
+    body.extend_from_slice(bytes);
+    body
+}
+
 async fn send_media_reply(
     core: &Arc<Core>,
     room_id: &matrix_sdk::ruma::RoomId,
@@ -1435,17 +1443,11 @@ async fn send_media_reply(
                     outgoing,
                     spoiler: false,
                 },
-                vec![1, 2, 3],
+                attachment_bytes(&[1, 2, 3]),
             )
             .await?;
         }
         "gallery" => {
-            let attachment = || crate::GalleryAttachment {
-                filename: "picture.png".to_owned(),
-                mime: "image/png".to_owned(),
-                bytes: vec![1, 2, 3],
-                info: None,
-            };
             let view = || crate::protocol::GalleryAttachmentView {
                 filename: "picture.png".to_owned(),
                 mime: "image/png".to_owned(),
@@ -1459,7 +1461,7 @@ async fn send_media_reply(
                     formatted_caption: None,
                     outgoing,
                 },
-                vec![attachment(), attachment()],
+                [attachment_bytes(&[1, 2, 3]), attachment_bytes(&[1, 2, 3])].concat(),
             )
             .await?;
         }
@@ -1590,7 +1592,7 @@ async fn media_replies_preserve_silent_mentions_on_the_wire() {
                     has_fallback: false,
                 }),
             };
-            send_media_reply(&core, room_id, kind, outgoing)
+            Box::pin(send_media_reply(&core, room_id, kind, outgoing))
                 .await
                 .unwrap();
 
@@ -1695,7 +1697,9 @@ async fn attachments_use_the_server_upload_limit_instead_of_100_mib() {
             "mime": "application/octet-stream",
         }))
         .unwrap();
-        let result = core.send_attachment(request, vec![0; file_size]).await;
+        let result = core
+            .send_attachment(request, attachment_bytes(&vec![0; file_size]))
+            .await;
         if u64::try_from(file_size).unwrap() > upload_size {
             assert!(matches!(result, Err(RpcError::InvalidMedia)));
         } else {
@@ -1763,20 +1767,11 @@ async fn a_gallery_mixing_a_picture_and_a_pdf_sends_each_as_its_own_itemtype() {
                 persona: None,
             },
         },
-        vec![
-            crate::GalleryAttachment {
-                filename: "beach.png".to_owned(),
-                mime: "image/png".to_owned(),
-                bytes: vec![1, 2, 3],
-                info: None,
-            },
-            crate::GalleryAttachment {
-                filename: "report.pdf".to_owned(),
-                mime: "application/pdf".to_owned(),
-                bytes: vec![4, 5, 6, 7],
-                info: None,
-            },
-        ],
+        [
+            attachment_bytes(&[1, 2, 3]),
+            attachment_bytes(&[4, 5, 6, 7]),
+        ]
+        .concat(),
     )
     .await
     .unwrap();
@@ -1808,6 +1803,97 @@ async fn a_gallery_mixing_a_picture_and_a_pdf_sends_each_as_its_own_itemtype() {
     assert_eq!(sent["itemtypes"][1]["info"]["mimetype"], "application/pdf");
     assert_eq!(sent["itemtypes"][1]["info"]["size"], 4);
     assert_eq!(sent["itemtypes"][1]["url"], "mxc://example.org/uploaded");
+}
+
+#[tokio::test]
+async fn videos_and_galleries_upload_their_thumbnails() {
+    for gallery in [false, true] {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!video:example.org");
+        server.sync_joined_room(&client, room_id).await;
+        server.mock_room_state_encryption().plain().mount().await;
+        server
+            .mock_authenticated_media_config()
+            .ok(matrix_sdk::ruma::uint!(4))
+            .mount()
+            .await;
+        server
+            .mock_upload()
+            .ok(matrix_sdk::ruma::mxc_uri!("mxc://example.org/uploaded"))
+            .mount()
+            .await;
+        server
+            .mock_room_send()
+            .ok(event_id!("$video"))
+            .mount()
+            .await;
+        let core = core_for(&server, client).await;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&2_u64.to_le_bytes());
+        bytes.extend_from_slice(&3_u64.to_le_bytes());
+        bytes.extend_from_slice(&800_u32.to_le_bytes());
+        bytes.extend_from_slice(&450_u32.to_le_bytes());
+        bytes.extend_from_slice(&[1, 2, 255, 216, 255]);
+        let attachment = json!({"filename": "video.mp4", "mime": "video/mp4"});
+        if gallery {
+            core.send_gallery(
+                serde_json::from_value(json!({
+                    "room_id": room_id, "attachments": [attachment, attachment],
+                }))
+                .unwrap(),
+                [bytes.clone(), bytes].concat(),
+            )
+            .await
+            .unwrap();
+        } else {
+            core.send_attachment(
+                serde_json::from_value(json!({
+                    "room_id": room_id, "filename": "video.mp4", "mime": "video/mp4",
+                }))
+                .unwrap(),
+                bytes,
+            )
+            .await
+            .unwrap();
+        }
+        let sent = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let requests = server
+                    .server()
+                    .received_requests()
+                    .await
+                    .unwrap_or_default();
+                if let Some(request) = requests
+                    .iter()
+                    .find(|request| request.url.path().contains("/send/m.room.message/"))
+                {
+                    break request.body_json::<serde_json::Value>().unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the video was sent");
+        let items = if gallery {
+            sent["itemtypes"].as_array().unwrap().clone()
+        } else {
+            vec![sent]
+        };
+        for item in items {
+            assert_eq!(item["info"]["thumbnail_url"], "mxc://example.org/uploaded");
+            assert_eq!(
+                item["info"]["thumbnail_info"],
+                json!({"w": 800, "h": 450, "size": 3, "mimetype": "image/jpeg"})
+            );
+        }
+        let requests = server.server().received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.body == [255, 216, 255])
+        );
+    }
 }
 
 #[tokio::test]
@@ -2139,7 +2225,6 @@ async fn timeline_views(
                 super::view::timeline_item(
                     item,
                     client.user_id(),
-                    &BTreeSet::new(),
                     &super::view::Highlights::default(),
                     &super::view::LocalContent::default(),
                 )
@@ -3019,6 +3104,31 @@ async fn an_unavailable_homeserver_is_retryable_rather_than_a_logged_failure() {
 }
 
 #[tokio::test]
+async fn invisible_member_names_use_the_user_id() {
+    for name in ["\u{200b}", "\u{2800}", " \u{061c}\u{034f}\u{feff} "] {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!names:example.org");
+        let factory = EventFactory::new().room(room_id).sender(*ALICE);
+        server.mock_room_state_encryption().plain().mount().await;
+        let builder = JoinedRoomBuilder::new(room_id)
+            .add_state_event(factory.member(*ALICE).display_name(name))
+            .add_state_event(factory.member(client.user_id().unwrap()))
+            .add_timeline_event(factory.text_msg("hello").event_id(event_id!("$hidden")));
+        let room = server.sync_room(&client, builder).await;
+        let member = room.get_member_no_sync(*ALICE).await.unwrap().unwrap();
+        assert_eq!(crate::view::member_view(&member).display_name, None);
+
+        let timeline = Arc::new(
+            build_room_timeline(&room, &TimelineFocusView::Live, false)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(sender_names(&timeline).await, vec![None]);
+    }
+}
+
+#[tokio::test]
 async fn fetching_members_names_a_bridge_ghost_the_sync_never_shipped() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
@@ -3509,7 +3619,6 @@ async fn sender_names(timeline: &Arc<matrix_sdk_ui::timeline::Timeline>) -> Vec<
             crate::view::timeline_item(
                 item,
                 None,
-                &BTreeSet::new(),
                 &crate::view::Highlights::default(),
                 &crate::view::LocalContent::default(),
             )
@@ -3878,7 +3987,6 @@ async fn a_mention_is_loud_from_the_ruleset_not_the_stamped_flag() {
             super::view::timeline_item(
                 item,
                 Some(&own_user_id),
-                &BTreeSet::new(),
                 &highlights,
                 &super::view::LocalContent::default(),
             )
@@ -3959,7 +4067,6 @@ async fn a_deleted_mention_is_not_highlighted() {
             super::view::timeline_item(
                 item,
                 Some(&own_user_id),
-                &BTreeSet::new(),
                 &super::view::Highlights::default(),
                 &super::view::LocalContent::default(),
             )
@@ -4045,7 +4152,6 @@ async fn a_live_redaction_drops_the_reactions() {
             super::view::timeline_item(
                 item,
                 Some(&own_user_id),
-                &BTreeSet::new(),
                 &super::view::Highlights::default(),
                 &super::view::LocalContent::default(),
             )
@@ -4305,7 +4411,6 @@ async fn a_local_echo_keeps_the_formatted_body_it_was_sent_with() {
                 super::view::timeline_item(
                     item,
                     client.user_id(),
-                    &BTreeSet::new(),
                     &super::view::Highlights::default(),
                     local_content,
                 )
@@ -4698,6 +4803,54 @@ async fn an_emptied_state_event_is_a_state_event_not_a_deleted_message() {
         }
         other => panic!("expected a state event, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn a_pin_list_with_junk_entries_still_reads_as_a_pin_change() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room_id = room_id!("!junk-pins:example.org");
+    let event = serde_json::from_value::<
+        matrix_sdk::ruma::serde::Raw<matrix_sdk::ruma::events::AnySyncTimelineEvent>,
+    >(json!({
+        "type": "m.room.pinned_events",
+        "state_key": "",
+        "event_id": "$pins",
+        "sender": ALICE.to_string(),
+        "origin_server_ts": 1,
+        "content": { "pinned": ["$a", "nex", "$b", "$new", "@nex:example.org", 4, [], {}] },
+        "unsigned": { "prev_content": { "pinned": ["$a", "nex", "$b"] } },
+    }))
+    .unwrap();
+
+    server.mock_room_state_encryption().plain().mount().await;
+    let room = server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id).add_timeline_event(event),
+        )
+        .await;
+    let views = timeline_views(&client, &room, true).await.unwrap();
+    let item = views
+        .iter()
+        .find(|view| view.event_id.as_deref() == Some(event_id!("$pins")))
+        .unwrap();
+
+    let crate::protocol::TimelineItemContentView::StateEvent {
+        change:
+            Some(crate::protocol::StateChangeView::PinnedEvents {
+                added,
+                removed,
+                total,
+            }),
+        ..
+    } = &item.content
+    else {
+        panic!("expected a pin change, got {:?}", item.content);
+    };
+    assert_eq!(added, &[event_id!("$new").to_owned()]);
+    assert_eq!(removed, &[] as &[matrix_sdk::ruma::OwnedEventId]);
+    assert_eq!(*total, 3);
 }
 
 #[expect(

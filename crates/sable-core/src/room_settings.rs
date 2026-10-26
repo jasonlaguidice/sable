@@ -1,3 +1,5 @@
+use sable_model::text::visible_name;
+
 use crate::Core;
 use crate::ResultExt;
 use crate::api::room_state::EnableEncryptionParams;
@@ -554,6 +556,17 @@ fn room_state_by_type(
     state
 }
 
+fn has_out_of_range_integer(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Number(number) => number.as_i64().map_or(number.is_u64(), |int| {
+            !(-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&int)
+        }),
+        serde_json::Value::Array(values) => values.iter().any(has_out_of_range_integer),
+        serde_json::Value::Object(map) => map.values().any(has_out_of_range_integer),
+        _ => false,
+    }
+}
+
 impl Core {
     /// Every global account data write goes through here so the pack cache
     /// never serves what we just replaced.
@@ -579,6 +592,9 @@ impl Core {
         content: &impl serde::Serialize,
     ) -> Result<OwnedEventId, RpcError> {
         let content = &serde_json::to_value(content).or_failed(self, "send_state")?;
+        if has_out_of_range_integer(content) {
+            return Err(RpcError::IntegerOutOfRange);
+        }
         let response = self
             .room(&room_id)
             .await?
@@ -612,7 +628,10 @@ impl Core {
                     .and_then(|value| value.as_str())
                     .map(ToOwned::to_owned)
             };
-            let (display_name, avatar_url) = (text("displayname"), text("avatar_url"));
+            let (display_name, avatar_url) = (
+                text("displayname").and_then(visible_name),
+                text("avatar_url"),
+            );
             self.overlay_profile(&room_id, &user_id, display_name.clone(), avatar_url.clone())
                 .await;
             self.emit(CoreEvent::ProfileChanged {
@@ -770,8 +789,25 @@ mod tests {
 
     use super::{
         AclEdit, abbreviations, abbreviations_content, always_listed_from, banner_url,
-        canonical_alias, canonical_alias_content, history_visibility, server_acl_content,
+        canonical_alias, canonical_alias_content, has_out_of_range_integer, history_visibility,
+        server_acl_content,
     };
+
+    #[test]
+    fn integers_beyond_the_matrix_range_are_caught_anywhere_in_the_content() {
+        assert!(!has_out_of_range_integer(&json!({
+            "users_default": 9_007_199_254_740_991_i64,
+            "kick": -9_007_199_254_740_991_i64,
+            "ratio": 1.5,
+        })));
+        assert!(has_out_of_range_integer(
+            &json!({ "users_default": 9_007_199_254_740_992_i64 })
+        ));
+        assert!(has_out_of_range_integer(
+            &json!({ "users": { "@a:b": -9_007_199_254_740_992_i64 } })
+        ));
+        assert!(has_out_of_range_integer(&json!({ "list": [u64::MAX] })));
+    }
 
     fn to_json(content: impl serde::Serialize) -> serde_json::Value {
         serde_json::to_value(content).unwrap()

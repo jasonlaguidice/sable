@@ -1,6 +1,9 @@
+use sable_model::text::visible_name;
+
 use std::collections::BTreeSet;
 
 use matrix_sdk::ruma::UInt;
+use matrix_sdk::ruma::events::StateEventType;
 use matrix_sdk::ruma::events::poll::start::PollKind;
 use matrix_sdk::ruma::events::room::message::{
     GalleryMessageEventContent, MessageType, RoomMessageEventContent,
@@ -13,10 +16,7 @@ use matrix_sdk_ui::timeline::{
 };
 use sable_model::jumbo;
 
-use crate::matrix_html::{
-    display_html, has_profile_fallback_html, strip_profile_fallback_body,
-    strip_profile_fallback_html,
-};
+use crate::matrix_html::{display_html, strip_profile_fallback_body, strip_profile_fallback_html};
 use crate::protocol::{
     AvatarChangeView, DisplayNameChangeView, PerMessageProfileView, PollAnswerView, PollView,
     TimelineItemContentView, UtdCauseView,
@@ -27,7 +27,7 @@ use super::media::{
     media_source, spoiler_reason, video_playback, video_thumbnail,
 };
 use super::raw::RawFields;
-use super::state::{membership_change, membership_reason, state_change};
+use super::state::{membership_change, membership_reason, pinned_change, state_change};
 
 fn text_message(
     msgtype: &MessageType,
@@ -40,22 +40,11 @@ fn text_message(
         .as_ref()
         .and_then(|_| raw.formatted_body().map(ToOwned::to_owned))
         .or(formatted);
-    let known = formatted.as_deref().is_some_and(has_profile_fallback_html)
-        || profile.is_some_and(|profile| profile.has_fallback);
-    let body = strip_profile_fallback_body(
-        msgtype.body(),
-        profile.and_then(|profile| profile.display_name.as_deref()),
-        known,
-    );
-    // Runs without a parsed profile too: the marker alone is enough, and
-    // skipping it leaves the html naming a sender the body no longer does.
-    let formatted = formatted.map(|formatted| {
-        strip_profile_fallback_html(
-            &formatted,
-            profile.and_then(|profile| profile.display_name.as_deref()),
-            known,
-        )
-    });
+    let fallback = profile
+        .filter(|profile| profile.has_fallback)
+        .and_then(|profile| profile.display_name.as_deref());
+    let body = strip_profile_fallback_body(msgtype.body(), fallback);
+    let formatted = formatted.map(|formatted| strip_profile_fallback_html(&formatted, fallback));
     let html = display_html(&body, formatted.as_deref());
     let emote = matches!(msgtype, MessageType::Emote(_));
     let jumbo = (!emote)
@@ -431,7 +420,7 @@ pub(super) fn content(
         TimelineItemContent::MembershipChange(change) => TimelineItemContentView::Membership {
             user_id: change.user_id().to_owned(),
             change: membership_change(change.change()),
-            display_name: change.display_name(),
+            display_name: change.display_name().and_then(visible_name),
             reason: membership_reason(change.content()),
         },
 
@@ -440,8 +429,8 @@ pub(super) fn content(
             display_name: change
                 .displayname_change()
                 .map(|change| DisplayNameChangeView {
-                    old: change.old.clone(),
-                    new: change.new.clone(),
+                    old: change.old.clone().and_then(visible_name),
+                    new: change.new.clone().and_then(visible_name),
                 }),
             avatar: change.avatar_url_change().map(|change| AvatarChangeView {
                 old: change.old.as_ref().map(ToString::to_string),
@@ -466,13 +455,16 @@ pub(super) fn content(
             event_type,
             state_key,
             ..
-        } if raw.content_stripped() => TimelineItemContentView::StateEvent {
-            event_type: event_type.to_string(),
-            state_key: state_key.clone(),
-            change: None,
-            content: raw.content.clone(),
-            prev_content: raw.prev_content().cloned(),
-        },
+        } if raw.content_stripped() || *event_type == StateEventType::RoomPinnedEvents => {
+            TimelineItemContentView::StateEvent {
+                event_type: event_type.to_string(),
+                state_key: state_key.clone(),
+                change: (!raw.content_stripped())
+                    .then(|| pinned_change(raw.content.as_ref(), raw.prev_content())),
+                content: raw.content.clone(),
+                prev_content: raw.prev_content().cloned(),
+            }
+        }
         TimelineItemContent::FailedToParseState { event_type, .. } => {
             unparsed(&event_type.to_string(), raw)
         }

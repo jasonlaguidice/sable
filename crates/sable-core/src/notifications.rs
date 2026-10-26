@@ -1,3 +1,5 @@
+use sable_model::text::visible_name;
+
 use crate::api::push::PusherView;
 use crate::errors::CoreError;
 use matrix_sdk::Client;
@@ -339,6 +341,8 @@ impl PushHost {
 
 #[cfg(not(target_family = "wasm"))]
 const RESTORE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(not(target_family = "wasm"))]
+const PRESENCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// A core in this process opens the client, so a store never has two there. Without one, the
 /// push opens its own and never waits for, or blocks, the app.
@@ -365,6 +369,14 @@ async fn push_host(
         return Some(host);
     }
     let client = core.saved_account_client(account, &lease).await.ok()?;
+    client
+        .set_presence(
+            matrix_sdk::ruma::presence::PresenceState::Offline,
+            None,
+            false,
+        )
+        .await
+        .ok()?;
     Some(PushHost::Shared { client, lease })
 }
 
@@ -538,6 +550,60 @@ fn marked_noisy(clear: &str, noisy: bool) -> String {
 }
 
 #[cfg(not(target_family = "wasm"))]
+const APP_ACTIVITY_FILE: &str = "app-activity.json";
+
+#[cfg(not(target_family = "wasm"))]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AppActivity {
+    active: bool,
+    at_ms: u64,
+}
+
+/// Read by the push handlers, which run without the app.
+#[cfg(not(target_family = "wasm"))]
+pub fn record_app_activity(store_dir: &std::path::Path, active: bool) {
+    let activity = AppActivity {
+        active,
+        at_ms: crate::probed_state::now_ms(),
+    };
+    let temporary = store_dir.join("app-activity.json.tmp");
+    let written = serde_json::to_vec(&activity)
+        .map_err(std::io::Error::other)
+        .and_then(|bytes| std::fs::write(&temporary, bytes))
+        .and_then(|()| std::fs::rename(&temporary, store_dir.join(APP_ACTIVITY_FILE)));
+    if let Err(error) = written {
+        tracing::debug!("app activity not recorded: {error}");
+    }
+}
+
+/// `Some(0)` while the app is in use, `None` when it never recorded any use.
+#[cfg(not(target_family = "wasm"))]
+#[must_use]
+pub fn inactive_here_ms(store_dir: &std::path::Path) -> Option<u64> {
+    let bytes = std::fs::read(store_dir.join(APP_ACTIVITY_FILE)).ok()?;
+    let activity = serde_json::from_slice::<AppActivity>(&bytes).ok()?;
+    Some(if activity.active {
+        0
+    } else {
+        crate::probed_state::now_ms().saturating_sub(activity.at_ms)
+    })
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub async fn cold_push_active_elsewhere(
+    data_dir: &std::path::Path,
+    user_id: &str,
+    device_id: &str,
+    room_id: &str,
+) -> bool {
+    let store_dir = cold_push_store_dir(data_dir);
+    match PushSession::cached(&store_dir, user_id, device_id, room_id).await {
+        Some(session) => session.active_elsewhere(inactive_here_ms(&store_dir)).await,
+        None => false,
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
 pub async fn fetch_cold_push_event(
     data_dir: &std::path::Path,
     user_id: &str,
@@ -599,21 +665,24 @@ impl PushSession {
     }
 
     /// Only with the keys already stored.
-    pub async fn decrypt(&self, event_json: &str) -> Option<String> {
-        match Box::pin(decrypt_push_event(
+    pub async fn decrypt(&self, event_json: &str) -> ColdPush {
+        Box::pin(decrypt_push_event(
             self.host.client(),
             KeyFetch::Never,
             self.room_id.as_str(),
             event_json,
         ))
         .await
-        {
-            ColdPush::Clear(clear) => Some(clear),
-            ColdPush::Discard
-            | ColdPush::Unevaluated
-            | ColdPush::NeedsKey { .. }
-            | ColdPush::Undecryptable => None,
-        }
+    }
+
+    pub async fn sender_name(&self, sender: Option<&str>, payload_name: Option<&str>) -> String {
+        let override_name = match sender {
+            Some(sender) => {
+                crate::profile_overrides::notification_name(self.host.client(), sender).await
+            }
+            None => None,
+        };
+        push_sender_name(sender, override_name.as_deref().or(payload_name))
     }
 
     pub async fn fetch(&self, event_id: &str) -> PushFetchView {
@@ -643,6 +712,33 @@ impl PushSession {
         }
     }
 
+    pub async fn active_elsewhere(&self, inactive_here_ms: Option<u64>) -> bool {
+        let client = self.host.client();
+        let Some(user_id) = client.user_id() else {
+            return false;
+        };
+        let Ok(response) = client
+            .send(
+                matrix_sdk::ruma::api::client::presence::get_presence::v3::Request::new(
+                    user_id.to_owned(),
+                ),
+            )
+            .with_request_config(
+                matrix_sdk::config::RequestConfig::short_retry().timeout(PRESENCE_TIMEOUT),
+            )
+            .await
+        else {
+            return false;
+        };
+        let presence = sable_model::notifications::OwnPresence {
+            presence: response.presence.as_str().to_owned(),
+            last_active_ago: response
+                .last_active_ago
+                .map(|ago| u64::try_from(ago.as_millis()).unwrap_or(u64::MAX)),
+        };
+        sable_model::notifications::active_elsewhere(&presence, inactive_here_ms)
+    }
+
     #[must_use]
     pub fn joined_members(&self) -> Option<u64> {
         self.host
@@ -656,11 +752,16 @@ impl PushSession {
     pub async fn media(
         &self,
         sender: Option<&str>,
+        payload_name: Option<&str>,
         content: Option<&serde_json::Value>,
     ) -> PushMedia {
+        let sender_name = self.sender_name(sender, payload_name).await;
         let client = self.host.client();
         let Some(room) = client.get_room(&self.room_id) else {
-            return PushMedia::default();
+            return PushMedia {
+                sender_name,
+                ..PushMedia::default()
+            };
         };
         let sender_url =
             match sender.and_then(|sender| matrix_sdk::ruma::UserId::parse(sender).ok()) {
@@ -685,9 +786,12 @@ impl PushSession {
                 .flatten(),
             None => None,
         };
-        let own_name = own
-            .as_ref()
-            .and_then(|member| member.display_name().map(ToOwned::to_owned));
+        let own_name = own.as_ref().and_then(|member| {
+            member
+                .display_name()
+                .and_then(visible_name)
+                .map(ToOwned::to_owned)
+        });
         let own_url = own.and_then(|member| member.avatar_url().map(ToOwned::to_owned));
         let image = match content {
             Some(content) if crate::account_documents::shows_media_previews(&room).await => {
@@ -718,6 +822,7 @@ impl PushSession {
             ),
         );
         PushMedia {
+            sender_name,
             sender: sender.map(|(path, _)| path),
             room: room.map(|(path, _)| path),
             image: image.map(|(path, mimetype)| PushImage { path, mimetype }),
@@ -851,6 +956,7 @@ pub(crate) async fn clear_push_media(store_dir: &std::path::Path) {
 #[cfg(not(target_family = "wasm"))]
 #[derive(Debug, Default, serde::Serialize)]
 pub struct PushMedia {
+    pub sender_name: String,
     pub sender: Option<String>,
     pub room: Option<String>,
     pub image: Option<PushImage>,
@@ -872,12 +978,24 @@ pub async fn cold_push_media(
     device_id: &str,
     room_id: &str,
     sender: Option<&str>,
+    payload_name: Option<&str>,
     content: Option<&serde_json::Value>,
 ) -> PushMedia {
     match PushSession::cached(&cold_push_store_dir(data_dir), user_id, device_id, room_id).await {
-        Some(session) => session.media(sender, content).await,
-        None => PushMedia::default(),
+        Some(session) => session.media(sender, payload_name, content).await,
+        None => PushMedia {
+            sender_name: push_sender_name(sender, payload_name),
+            ..PushMedia::default()
+        },
     }
+}
+
+#[must_use]
+pub fn push_sender_name(sender: Option<&str>, name: Option<&str>) -> String {
+    name.and_then(visible_name)
+        .or(sender)
+        .unwrap_or_default()
+        .to_owned()
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -1076,7 +1194,7 @@ async fn sender_name(client: &Client, room_id: &RoomId, sender: &str) -> String 
         .map(|value| value.get("content").unwrap_or(value))
         .and_then(|content| content.get("displayname")?.as_str())
         .map(str::trim)
-        .filter(|name| !name.is_empty())
+        .and_then(visible_name)
         .unwrap_or(sender)
         .to_owned()
 }
@@ -1095,7 +1213,7 @@ fn push_event_view(item: NotificationItem) -> Option<PushEventView> {
             .map(serde_json::Value::take)
             .unwrap_or_default(),
         sender: item.event.sender().to_string(),
-        sender_display_name: item.sender_display_name,
+        sender_display_name: item.sender_display_name.and_then(visible_name),
         room_name: item.room_computed_display_name,
         room_avatar_url: item.room_avatar_url,
         encrypted: item.is_room_encrypted == Some(true),
@@ -1184,10 +1302,12 @@ pub(crate) async fn invite_notification(
         is_direct: room.is_direct().await.unwrap_or(false),
         encrypted: room.encryption_state().is_encrypted(),
         sender: invite.inviter_id,
-        sender_name: invite
-            .inviter
-            .as_ref()
-            .and_then(|member| member.display_name().map(ToOwned::to_owned)),
+        sender_name: invite.inviter.as_ref().and_then(|member| {
+            member
+                .display_name()
+                .and_then(visible_name)
+                .map(ToOwned::to_owned)
+        }),
         sender_avatar_url: invite
             .inviter
             .as_ref()
@@ -1341,7 +1461,7 @@ fn view(
         is_direct: item.is_direct_message_room,
         encrypted: item.is_room_encrypted.unwrap_or(false),
         sender: item.event.sender().to_owned(),
-        sender_name: item.sender_display_name,
+        sender_name: item.sender_display_name.and_then(visible_name),
         sender_avatar_url: item.sender_avatar_url,
         body: body(&item.event),
         mention: item.has_mention.unwrap_or(false),
@@ -1787,6 +1907,18 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn the_app_counts_as_in_use_until_it_records_leaving() {
+        let store_dir = tempfile::tempdir().unwrap();
+        assert_eq!(super::inactive_here_ms(store_dir.path()), None);
+
+        super::record_app_activity(store_dir.path(), true);
+        assert_eq!(super::inactive_here_ms(store_dir.path()), Some(0));
+
+        super::record_app_activity(store_dir.path(), false);
+        assert!(super::inactive_here_ms(store_dir.path()).is_some_and(|ms| ms < 60_000));
+    }
+
     #[tokio::test]
     async fn a_push_decrypts_on_the_client_the_core_opens_for_its_login() {
         let data_dir = tempfile::tempdir().unwrap();
@@ -2019,6 +2151,10 @@ mod tests {
             .await;
 
         assert_eq!(fixture.decrypt("A", &reaction).await, ColdPush::Discard);
+        assert_eq!(
+            session(&fixture).await.decrypt(&reaction).await,
+            ColdPush::Discard
+        );
         assert!(matches!(
             fixture.decrypt("A", &message).await,
             ColdPush::Clear(_)
@@ -2042,6 +2178,10 @@ mod tests {
             .await;
 
         assert_eq!(fixture.decrypt("A", &message).await, ColdPush::Discard);
+        assert_eq!(
+            session(&fixture).await.decrypt(&message).await,
+            ColdPush::Discard
+        );
         tokio::fs::remove_dir_all(&fixture.data_dir).await.unwrap();
     }
 
@@ -2554,9 +2694,57 @@ mod tests {
             "A",
             COLD_ROOM,
             Some("@sender:example.org"),
+            None,
             content,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn push_sender_names_without_a_session() {
+        let data_dir = tempfile::tempdir().unwrap();
+        for (sender, name, expected) in [
+            (Some("@bob:example.org"), Some("Bob"), "Bob"),
+            (
+                Some("@bob:example.org"),
+                Some("\u{200b}\u{2800}"),
+                "@bob:example.org",
+            ),
+            (Some("@bob:example.org"), Some(" \t"), "@bob:example.org"),
+            (Some("@bob:example.org"), None, "@bob:example.org"),
+            (None, Some("Bob"), "Bob"),
+            (None, Some("\u{200b}"), ""),
+            (None, None, ""),
+        ] {
+            let media = super::cold_push_media(
+                data_dir.path(),
+                "@alice:example.org",
+                "A",
+                COLD_ROOM,
+                sender,
+                name,
+                None,
+            )
+            .await;
+            assert_eq!(media.sender_name, expected);
+            assert_eq!(
+                serde_json::to_value(media).unwrap()["sender_name"],
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn push_sender_names_without_a_room() {
+        let fixture = ColdFixture::new("missing-room", cold_room_with_members(), None).await;
+        let mut session = session(&fixture).await;
+        session.room_id = room_id!("!missing:example.org").to_owned();
+        let media = session
+            .media(Some("@bob:example.org"), Some("\u{200b}\u{2800}"), None)
+            .await;
+        assert_eq!(media.sender_name, "@bob:example.org");
+        drop(session);
+        tokio::fs::remove_dir_all(&fixture.data_dir).await.unwrap();
     }
 
     #[tokio::test]
@@ -2580,7 +2768,11 @@ mod tests {
             panic!("the session must fetch the pushed event");
         };
         let media = session
-            .media(Some(&event.sender), Some(&event.content))
+            .media(
+                Some(&event.sender),
+                event.sender_display_name.as_deref(),
+                Some(&event.content),
+            )
             .await;
         assert_eq!(
             std::fs::read(media.image.unwrap().path).unwrap(),
@@ -2595,6 +2787,110 @@ mod tests {
         super::cold_push_session(&fixture.data_dir, "@alice:example.org", "A", COLD_ROOM)
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn push_sender_names_follow_plain_and_sealed_profile_overrides() {
+        use crate::sealed_account_data::{AccountDataKey, cache_key};
+
+        const STABLE: &str = "m.profile_overrides";
+        const UNSTABLE: &str = "org.matrix.msc4529.profile_overrides";
+        let fixture = ColdFixture::new("nicknames", cold_room_with_members(), None).await;
+        let client = fixture.client.as_ref().unwrap();
+        let key = AccountDataKey::generate().unwrap();
+        fixture
+            .server
+            .mock_sync()
+            .ok_and_run(client, |builder| {
+                builder.add_global_account_data(
+                    Raw::new(&json!({"type": UNSTABLE, "content": key.seal(
+                    UNSTABLE, &json!({"@sender:example.org":{"displayname":"Locked"}})
+                ).unwrap()}))
+                    .unwrap()
+                    .cast_unchecked::<matrix_sdk::ruma::events::AnyGlobalAccountDataEvent>(),
+                );
+            })
+            .await;
+        assert_eq!(
+            session(&fixture)
+                .await
+                .sender_name(Some("@sender:example.org"), Some("Payload"))
+                .await,
+            "Payload"
+        );
+        cache_key(client, &key).await;
+        for (event_type, content, expected) in [
+            (
+                UNSTABLE,
+                json!({"@sender:example.org":{"displayname":"Mum"}}),
+                "Mum",
+            ),
+            (
+                UNSTABLE,
+                key.seal(
+                    UNSTABLE,
+                    &json!({"@sender:example.org":{"displayname":"Dad"}}),
+                )
+                .unwrap(),
+                "Dad",
+            ),
+            (
+                STABLE,
+                json!({"@sender:example.org":{"displayname":"Friend"}}),
+                "Friend",
+            ),
+            (
+                STABLE,
+                json!({"@sender:example.org":{"displayname":null}}),
+                "@sender:example.org",
+            ),
+            (
+                STABLE,
+                json!({"@sender:example.org":{"displayname":"\u{200b}\u{2800}"}}),
+                "@sender:example.org",
+            ),
+            (STABLE, json!({}), "Payload"),
+        ] {
+            fixture
+                .server
+                .mock_sync()
+                .ok_and_run(client, |builder| {
+                    builder.add_global_account_data(
+                        Raw::new(&json!({"type":event_type,"content":content}))
+                            .unwrap()
+                            .cast_unchecked::<matrix_sdk::ruma::events::AnyGlobalAccountDataEvent>(
+                            ),
+                    );
+                })
+                .await;
+            let session = session(&fixture).await;
+            assert_eq!(
+                session
+                    .sender_name(Some("@sender:example.org"), Some("Payload"))
+                    .await,
+                expected
+            );
+            assert_eq!(
+                session.sender_name(Some("@nobody:example.org"), None).await,
+                "@nobody:example.org"
+            );
+            drop(session);
+            assert_eq!(
+                super::cold_push_media(
+                    &fixture.data_dir,
+                    "@alice:example.org",
+                    "A",
+                    COLD_ROOM,
+                    Some("@sender:example.org"),
+                    Some("Payload"),
+                    None,
+                )
+                .await
+                .sender_name,
+                expected
+            );
+        }
+        tokio::fs::remove_dir_all(&fixture.data_dir).await.unwrap();
     }
 
     async fn mount_notified_event(fixture: &ColdFixture, thread_root: Option<&EventId>) {
@@ -2745,15 +3041,22 @@ mod tests {
     async fn seeded_cold_store(
         persisted: &PersistedSession,
         name: &str,
-    ) -> (std::path::PathBuf, std::path::PathBuf, FileSessionStore) {
-        let data_dir = std::env::temp_dir().join(format!("sable-{name}-{}", std::process::id()));
-        let store_dir = cold_push_store_dir(&data_dir);
+    ) -> (tempfile::TempDir, std::path::PathBuf, FileSessionStore) {
+        let data_dir = tempfile::Builder::new()
+            .prefix(&format!("sable-{name}-"))
+            .tempdir()
+            .unwrap();
+        let store_dir = cold_push_store_dir(data_dir.path());
         let seeded = crate::session::restore_client(store_dir.to_str().unwrap(), persisted, true)
             .await
             .unwrap();
         crate::session::restore_credentials(&seeded, persisted)
             .await
             .unwrap();
+        seeded
+            .encryption()
+            .wait_for_e2ee_initialization_tasks()
+            .await;
         drop(seeded);
         let store = FileSessionStore::new(&store_dir);
         store
@@ -2761,6 +3064,20 @@ mod tests {
             .await
             .unwrap();
         (data_dir, store_dir, store)
+    }
+
+    /// The seeding client keeps fetching keys in the background after it is dropped, so
+    /// a count taken right away would also take in those late requests.
+    async fn settled_request_count(server: &MatrixMockServer) -> usize {
+        let mut count = server.server().received_requests().await.unwrap().len();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let now = server.server().received_requests().await.unwrap().len();
+            if now == count {
+                return count;
+            }
+            count = now;
+        }
     }
 
     async fn saved_refresh_token(store: &FileSessionStore, store_dir: &std::path::Path) -> String {
@@ -2833,7 +3150,7 @@ mod tests {
         let server = MatrixMockServer::new().await;
         server.mock_versions().ok().mount().await;
         let persisted = oauth_session(&server);
-        let (data_dir, store_dir, store) =
+        let (_data_dir, store_dir, store) =
             seeded_cold_store(&persisted, "cold-push-corrupt-tokens").await;
         let saved = store.load().await.unwrap().unwrap();
         let logins = crate::credentials::LoginTokens::new(&store_dir);
@@ -2849,7 +3166,7 @@ mod tests {
             .unwrap()
             .path();
         std::fs::write(&path, b"corrupt tokens").unwrap();
-        let requests = server.server().received_requests().await.unwrap().len();
+        let requests = settled_request_count(&server).await;
 
         assert!(
             restore_push_client(&store_dir, OAUTH_USER, OAUTH_DEVICE)
@@ -2870,14 +3187,13 @@ mod tests {
         assert_eq!(client.session_tokens().unwrap(), repaired);
         assert_eq!(store.load().await.unwrap().unwrap(), saved);
         drop(client);
-        tokio::fs::remove_dir_all(data_dir).await.unwrap();
     }
 
     #[tokio::test]
     async fn a_cold_push_saves_the_tokens_it_refreshes() {
         let server = MatrixMockServer::new().await;
         server.mock_versions().ok().mount().await;
-        let (data_dir, store_dir, store) =
+        let (_data_dir, store_dir, store) =
             seeded_cold_store(&oauth_session(&server), "cold-push-refresh").await;
         mount_oauth_refresh(&server, 1, std::time::Duration::ZERO).await;
         mount_whoami(&server).await;
@@ -2889,14 +3205,13 @@ mod tests {
 
         assert_eq!(saved_refresh_token(&store, &store_dir).await, "new-refresh");
         drop(client);
-        tokio::fs::remove_dir_all(&data_dir).await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_cold_push_cut_short_still_saves_the_rotated_tokens() {
         let server = MatrixMockServer::new().await;
         server.mock_versions().ok().mount().await;
-        let (data_dir, store_dir, store) =
+        let (_data_dir, store_dir, store) =
             seeded_cold_store(&oauth_session(&server), "cold-push-cut-short").await;
         mount_oauth_refresh(&server, 1, std::time::Duration::from_millis(1500)).await;
         mount_whoami(&server).await;
@@ -2922,7 +3237,6 @@ mod tests {
         .unwrap();
 
         assert_eq!(saved_refresh_token(&store, &store_dir).await, "new-refresh");
-        tokio::fs::remove_dir_all(&data_dir).await.unwrap();
     }
 
     #[tokio::test]
@@ -2934,7 +3248,7 @@ mod tests {
 
         let server = MatrixMockServer::new().await;
         server.mock_versions().ok().mount().await;
-        let (data_dir, store_dir, store) =
+        let (_data_dir, store_dir, store) =
             seeded_cold_store(&oauth_session(&server), "cold-push-live-token").await;
         Mock::given(method("GET"))
             .and(path("/_matrix/client/v3/account/whoami"))
@@ -2958,7 +3272,6 @@ mod tests {
             "prev-refresh-token"
         );
         drop(client);
-        tokio::fs::remove_dir_all(&data_dir).await.unwrap();
     }
 
     #[tokio::test]
@@ -2976,7 +3289,7 @@ mod tests {
                 "device_id": "A", "access_token": "old-access", "refresh_token": "old-refresh"}
         }))
         .unwrap();
-        let (data_dir, store_dir, store) =
+        let (_data_dir, store_dir, store) =
             seeded_cold_store(&persisted, "cold-push-password").await;
         let saved = store.load().await.unwrap();
         Mock::given(method("GET"))
@@ -3004,7 +3317,6 @@ mod tests {
 
         assert_eq!(store.load().await.unwrap(), saved);
         drop(client);
-        tokio::fs::remove_dir_all(&data_dir).await.unwrap();
     }
 
     struct SharedLogin {

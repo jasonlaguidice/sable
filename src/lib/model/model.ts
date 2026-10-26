@@ -50,16 +50,22 @@ export type ArgumentDrafts = Record<string, ArgumentDraft>;
 let loading: Promise<unknown> | null = null;
 
 /** Every call below needs this to have settled once; a failed load is retried. */
-export function loadModel(): Promise<unknown> {
-  const pending = (loading ??= loadWasm().catch((error: unknown) => {
-    loading = null;
-    throw error;
-  }));
+export function loadModel(source?: Promise<Response>): Promise<unknown> {
+  const pending = (loading ??= loadWasm(source && { module_or_path: source }).catch(
+    (error: unknown) => {
+      loading = null;
+      throw error;
+    }
+  ));
   return pending;
 }
 
 export function parseSearchQuery(input: string): ParsedQuery {
   return JSON.parse(wasm.parseSearchQuery(input)) as ParsedQuery;
+}
+
+export function visibleName(name: string): string | null {
+  return wasm.visibleName(name) ?? null;
 }
 
 export function searchOperators(): SearchOperator[] {
@@ -148,6 +154,10 @@ export function pushAlert(
   return JSON.parse(
     wasm.pushAlert(JSON.stringify(notification), roomName ?? undefined, showContent)
   ) as PushAlert | null;
+}
+
+export function activeElsewhere(presence: unknown, inactiveHereMs: number | null): boolean {
+  return wasm.activeElsewhere(JSON.stringify(presence), inactiveHereMs ?? undefined);
 }
 
 export function slashCommandNames(): string[] {
@@ -471,8 +481,16 @@ export function uniqueShortcode(shortcode: string, taken: Iterable<string>): str
   return wasm.uniqueShortcode(shortcode, [...taken]);
 }
 
-export function invalidShortcode(images: readonly PackImageDraftView[]): string | null {
-  return wasm.invalidShortcode(images.map((image) => image.shortcode)) ?? null;
+export function invalidShortcode(
+  images: readonly PackImageDraftView[],
+  original: readonly PackImageDraftView[]
+): string | null {
+  return (
+    wasm.invalidShortcode(
+      images.map((image) => image.shortcode),
+      original.map((image) => image.shortcode)
+    ) ?? null
+  );
 }
 
 export function shortcodeWithoutExtension(fileName: string): string {

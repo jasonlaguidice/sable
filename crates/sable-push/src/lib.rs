@@ -3,7 +3,7 @@
 use std::ffi::{CStr, CString, c_char};
 use std::path::Path;
 
-use sable_core::notifications::{PushImage, PushMedia, PushSession};
+use sable_core::notifications::{ColdPush, PushImage, PushMedia, PushSession, push_sender_name};
 use sable_core::protocol::{PushEventView, PushFetchView};
 use sable_core::session::AccountRegistry;
 use sable_core::store::{FileSessionStore, SessionStore};
@@ -24,6 +24,7 @@ struct Policy {
     sounds: bool,
     notify_once: bool,
     clear_on_read: bool,
+    quiet_when_active_elsewhere: bool,
 }
 
 fn policy(root: &Path) -> Policy {
@@ -123,6 +124,7 @@ struct ContentPushOut {
     sounds: bool,
     noisy: bool,
     invite: bool,
+    active_elsewhere: bool,
     group: bool,
     sender_avatar: Option<String>,
     room_avatar: Option<String>,
@@ -161,8 +163,6 @@ struct RingEvent {
     #[serde_as(deserialize_as = "DefaultOnError")]
     #[serde(default)]
     origin_server_ts: Option<u64>,
-    #[serde(default, deserialize_with = "present")]
-    sender: Option<Value>,
 }
 
 #[serde_as]
@@ -177,34 +177,20 @@ struct RingContent {
     lifetime: Option<u64>,
 }
 
-#[derive(Default, Deserialize)]
-struct Named {
-    #[serde(default, deserialize_with = "present")]
-    sender_display_name: Option<Value>,
-}
-
-fn ring(event: &Value, notification: &Value) -> Option<Value> {
+fn ring(event: &Value, caller: &str) -> Option<Value> {
     let event = RingEvent::deserialize(event).ok()?;
     if !RING_TYPES.contains(&event.kind.as_str()) || event.content.notification_type != "ring" {
         return None;
     }
     let sent = event.content.sender_ts.or(event.origin_server_ts)?;
     let lifetime = event.content.lifetime.unwrap_or(DEFAULT_RING_LIFETIME_MS);
-    let caller = Named::deserialize(notification)
-        .unwrap_or_default()
-        .sender_display_name
-        .or(event.sender)
-        .as_ref()
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
     #[expect(
         clippy::cast_precision_loss,
         reason = "milliseconds since 1970 fit an f64 exactly for millennia"
     )]
     let expires_at = sent.saturating_add(lifetime) as f64 / 1000.0;
     serde_json::to_value(RingOut {
-        caller_name: caller,
+        caller_name: caller.to_owned(),
         expires_at,
     })
     .ok()
@@ -361,17 +347,31 @@ async fn clear_event(
     session: Option<&PushSession>,
     notification: &Value,
     encrypted: bool,
-) -> Option<Value> {
+) -> ColdPush {
     if !encrypted {
-        return Some(notification.clone());
+        return ColdPush::Clear(notification.to_string());
     }
     let mut event = notification.clone();
-    event
-        .as_object_mut()?
+    let Some(event_object) = event.as_object_mut() else {
+        return ColdPush::Undecryptable;
+    };
+    event_object
         .entry("origin_server_ts")
         .or_insert(Value::from(0));
-    let clear = session?.decrypt(&event.to_string()).await?;
-    serde_json::from_str(&clear).ok()
+    match session {
+        Some(session) => session.decrypt(&event.to_string()).await,
+        None => ColdPush::Undecryptable,
+    }
+}
+
+fn decrypted_event(push: ColdPush) -> Result<Option<Value>, DiscardOut> {
+    match push {
+        ColdPush::Discard | ColdPush::Unevaluated | ColdPush::NeedsKey { quietly: true } => {
+            Err(DiscardOut { discard: true })
+        }
+        ColdPush::Clear(clear) => Ok(serde_json::from_str(&clear).ok()),
+        ColdPush::NeedsKey { quietly: false } | ColdPush::Undecryptable => Ok(None),
+    }
 }
 
 #[expect(
@@ -426,8 +426,22 @@ async fn render(root: &Path, payload: &Value) -> Option<Value> {
     let target = PushTarget::deserialize(notification).ok()?;
     let ciphertext = target.kind.as_deref() == Some("m.room.encrypted");
     let encrypted = ciphertext || fetched_encrypted;
-    let event = Box::pin(clear_event(session.as_ref(), notification, ciphertext)).await;
-    if let Some(ring) = event.as_ref().and_then(|event| ring(event, notification)) {
+    let event = match decrypted_event(
+        Box::pin(clear_event(session.as_ref(), notification, ciphertext)).await,
+    ) {
+        Ok(event) => event,
+        Err(discard) => return serde_json::to_value(discard).ok(),
+    };
+    let sender_id = target.sender.filter(|sender| !sender.is_empty());
+    let sender = match &session {
+        Some(session) => {
+            session
+                .sender_name(sender_id.as_deref(), target.sender_display_name.as_deref())
+                .await
+        }
+        None => push_sender_name(sender_id.as_deref(), target.sender_display_name.as_deref()),
+    };
+    if let Some(ring) = event.as_ref().and_then(|event| ring(event, &sender)) {
         return serde_json::to_value(RingPushOut {
             ring,
             room_id: room_id.to_owned(),
@@ -435,12 +449,6 @@ async fn render(root: &Path, payload: &Value) -> Option<Value> {
         })
         .ok();
     }
-    let sender_id = target.sender.filter(|sender| !sender.is_empty());
-    let sender = target
-        .sender_display_name
-        .filter(|name| !name.is_empty())
-        .or_else(|| sender_id.clone())
-        .unwrap_or_default();
     let room_name = target.room_name.unwrap_or_default();
     let invite = event.as_ref().is_some_and(is_invite);
     let title = if invite {
@@ -472,9 +480,17 @@ async fn render(root: &Path, payload: &Value) -> Option<Value> {
         .as_ref()
         .and_then(|event| event.get("content"))
         .filter(|_| previews);
+    let active_elsewhere = match &session {
+        Some(session) if !invite && current.quiet_when_active_elsewhere => {
+            Box::pin(session.active_elsewhere(sable_core::notifications::inactive_here_ms(root)))
+                .await
+        }
+        _ => false,
+    };
     let media = match (sender_id.as_deref(), &session) {
         (Some(sender), Some(session)) if !invite => {
-            Box::pin(session.media(Some(sender), content)).await
+            Box::pin(session.media(Some(sender), target.sender_display_name.as_deref(), content))
+                .await
         }
         _ => PushMedia::default(),
     };
@@ -502,6 +518,7 @@ async fn render(root: &Path, payload: &Value) -> Option<Value> {
         sounds: current.sounds,
         noisy,
         invite,
+        active_elsewhere,
         group: !room_name.is_empty(),
         sender_avatar: media.sender,
         room_avatar: media.room,
@@ -621,23 +638,71 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn unavailable_keys_still_allow_a_generic_alert() {
+        let notification = json!({"type":"m.room.encrypted","content":{}});
+        assert_eq!(
+            clear_event(None, &notification, true).await,
+            ColdPush::Undecryptable
+        );
+        assert_eq!(
+            clear_event(None, &notification, false).await,
+            ColdPush::Clear(notification.to_string())
+        );
+    }
+
+    #[test]
+    fn filtered_unevaluated_and_quiet_key_pushes_tell_the_extension_to_discard() {
+        for push in [
+            ColdPush::Discard,
+            ColdPush::Unevaluated,
+            ColdPush::NeedsKey { quietly: true },
+        ] {
+            let discard = decrypted_event(push).err().unwrap();
+            assert_eq!(
+                serde_json::to_value(discard).unwrap(),
+                json!({"discard": true})
+            );
+        }
+    }
+
+    #[test]
+    fn decrypted_pushes_keep_content_and_decryption_failures_allow_fallbacks() {
+        let event = json!({"type":"m.room.message","content":{"body":"hello"}});
+        assert_eq!(
+            decrypted_event(ColdPush::Clear(event.to_string())).ok(),
+            Some(Some(event))
+        );
+        for push in [
+            ColdPush::Undecryptable,
+            ColdPush::NeedsKey { quietly: false },
+            ColdPush::Clear("invalid json".to_owned()),
+        ] {
+            assert!(matches!(decrypted_event(push), Ok(None)));
+        }
+    }
+
     #[test]
     fn only_a_ring_notification_is_a_ring() {
         let event = |kind: &str, notification_type: &str| {
             json!({"type":kind,"sender":"@bob:example.org","origin_server_ts":2_000,
                 "content":{"notification_type":notification_type}})
         };
-        let named = json!({"sender_display_name":"Bob"});
+        let named = "Bob";
 
         assert_eq!(
-            ring(
-                &event("org.matrix.msc4075.rtc.notification", "ring"),
-                &named
-            ),
+            ring(&event("org.matrix.msc4075.rtc.notification", "ring"), named),
             Some(json!({"caller_name":"Bob","expires_at":32.0}))
         );
-        assert!(ring(&event("m.rtc.notification", "notification"), &named).is_none());
-        assert!(ring(&event("m.room.message", "ring"), &named).is_none());
+        assert!(ring(&event("m.rtc.notification", "notification"), named).is_none());
+        assert!(ring(&event("m.room.message", "ring"), named).is_none());
+        assert_eq!(
+            ring(
+                &event("m.rtc.notification", "ring"),
+                &push_sender_name(Some("@bob:example.org"), Some("\u{200b}\u{2800}"))
+            ),
+            Some(json!({ "caller_name": "@bob:example.org", "expires_at": 32.0 }))
+        );
     }
 
     #[test]
@@ -671,7 +736,7 @@ mod tests {
         assert_eq!(completed["sender_display_name"], "Bob");
         assert!(completed.get("room_avatar_url").is_none());
         assert_eq!(
-            ring(&completed, &completed),
+            ring(&completed, "Bob"),
             Some(json!({"caller_name":"Bob","expires_at":31.0}))
         );
     }
@@ -732,6 +797,7 @@ mod tests {
         assert_eq!(body(&payload).await, Some(json!("New message")));
         let ringing = json!({"user_id":"@alice:example.org","notification":{
             "room_id":"!room:example.org","type":"m.rtc.notification","sender":"@bob:example.org",
+            "sender_display_name":"\u{200b}\u{2800}",
             "content":{"notification_type":"ring","sender_ts":1_000,"lifetime":30_000}
         }});
         assert_eq!(
@@ -784,6 +850,7 @@ mod tests {
             &root,
             &push(json!({
                 "room_id":"!dm:example.org","type":"m.room.message","sender":"@bob:example.org",
+                "sender_display_name":"\u{200b}\u{2800}",
                 "content":{"body":"hi"}
             })),
         )
@@ -844,7 +911,7 @@ mod tests {
                 .as_object_mut()
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
-            ring(&event, &json!({}))
+            ring(&event, "@bob:x")
         };
         let wrong = ring_of(
             json!({"notification_type": "ring", "sender_ts": "late", "lifetime": -1}),
@@ -865,7 +932,7 @@ mod tests {
         );
         let named = ring(
             &json!({"type": "m.rtc.notification", "sender": "@bob:x", "origin_server_ts": 1_000, "content": {"notification_type": "ring"}}),
-            &json!({"sender_display_name": null}),
+            "",
         );
         assert_eq!(named, Some(json!({"caller_name": "", "expires_at": 31.0})));
     }

@@ -40,6 +40,7 @@ object PushNotifier {
     private const val NOISY_KEY = "moe.sable.noisy"
     private const val ENCRYPTED_FLAG = "moe.sable.encrypted"
     private const val DIRECT_FLAG = "moe.sable.direct"
+    private const val SENDER_NAME_KEY = "moe.sable.sender_name"
     private const val SENDER_AVATAR_KEY = "moe.sable.sender_avatar"
     private const val ROOM_AVATAR_KEY = "moe.sable.room_avatar"
     private const val OWN_AVATAR_KEY = "moe.sable.own_avatar"
@@ -59,6 +60,8 @@ object PushNotifier {
         val allowed = policy.showContent && (!encrypted || policy.showEncryptedContent)
         val body = notification.optJSONObject("content")?.optString("body")?.takeIf { it.isNotEmpty() }
         val revision = PushNotificationGate.revision(context, id)
+        attachMedia(context, notification, roomId,
+            content = notification.optJSONObject("content")?.takeIf { allowed })
         PushNotificationGate.post(context, id, revision) {
             post(context, notification, body.takeIf { allowed } ?: "New message", UUID.randomUUID().toString())
         }
@@ -122,6 +125,8 @@ object PushNotifier {
             ?.notification?.let { NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(it) }
             ?.messages?.firstOrNull { eventId.isNotEmpty() && it.extras.getString(EVENT_KEY) == eventId }
             ?.extras?.getString(GENERATION_KEY) ?: UUID.randomUUID().toString()
+        val activeElsewhere = store.quietWhenActiveElsewhere && deviceId != null &&
+            PushPayloadDecryptor.activeElsewhere(context, userId, deviceId, roomId)
         if (!notification.has("type") && eventId.isNotEmpty() && deviceId != null) {
             when (val fetched = PushPayloadDecryptor.fetch(context, userId, deviceId, roomId, eventId)) {
                 PushDecryptResult.Discard -> {
@@ -143,7 +148,12 @@ object PushNotifier {
         val encrypted = notification.optString("type") == "m.room.encrypted"
         if (!encrypted) {
             if (isRing(notification)) {
+                attachMedia(context, notification, roomId, content = null)
                 PushNotificationGate.post(context, id, revision) { postIncomingCall(context, notification, notification) }
+                return
+            }
+            if (activeElsewhere && !isInvite(notification)) {
+                PushDiagnostics.record(context, PushOutcome.ACTIVE_ELSEWHERE, trace)
                 return
             }
             val previews = store.showContent &&
@@ -169,17 +179,23 @@ object PushNotifier {
             is PushDecryptResult.Success -> {
                 PushDiagnostics.record(context, PushOutcome.DECRYPTED, trace)
                 val clear = runCatching { JSONObject(local.clearEventJson) }.getOrNull()
+                if (clear == null && activeElsewhere) {
+                    PushDiagnostics.record(context, PushOutcome.ACTIVE_ELSEWHERE, trace)
+                    return
+                }
                 if (clear == null) {
+                    attachMedia(context, notification, roomId, content = null)
                     PushNotificationGate.post(context, id, revision) { post(context, notification, "Encrypted message", generation) }
                     return
                 }
-                showDecrypted(context, notification, clear, id, revision, generation, replacing = false)
+                showDecrypted(context, notification, clear, id, revision, generation, replacing = false, activeElsewhere)
                 return
             }
             else -> {}
         }
-        val quietly = local is PushDecryptResult.NeedsKey && local.quietly
+        val quietly = (local is PushDecryptResult.NeedsKey && local.quietly) || activeElsewhere
         if (!quietly) {
+            attachMedia(context, notification, roomId, content = null)
             PushNotificationGate.post(context, id, revision) { post(context, notification, "Encrypted message", generation) }
             if (!store.showContent || !store.showEncryptedContent) {
                 PushDiagnostics.record(context, PushOutcome.HIDDEN_BY_SETTING, trace)
@@ -190,7 +206,7 @@ object PushNotifier {
         val (clear, outcome) = decryptedEvent(context, notification, userId, deviceId)
         PushDiagnostics.record(context, outcome, trace)
         if (clear == null) return
-        showDecrypted(context, notification, clear, id, revision, generation, replacing = !quietly)
+        showDecrypted(context, notification, clear, id, revision, generation, replacing = !quietly, activeElsewhere)
     }
 
     private fun showDecrypted(
@@ -201,15 +217,21 @@ object PushNotifier {
         revision: String,
         generation: String,
         replacing: Boolean,
+        activeElsewhere: Boolean,
     ) {
         val store = PushPolicy(context)
         if (!store.notificationsEnabled) return
         val manager = context.getSystemService(NotificationManager::class.java)
         if (isRing(clear)) {
+            attachMedia(context, notification, notification.optString("room_id"), content = null)
             PushNotificationGate.post(context, id, revision) {
                 if (replacing) manager.cancel(id)
                 postIncomingCall(context, notification, clear)
             }
+            return
+        }
+        if (activeElsewhere) {
+            PushDiagnostics.record(context, PushOutcome.ACTIVE_ELSEWHERE, traceOf(notification))
             return
         }
         if (clear.optBoolean(NOISY_KEY)) notification.put(NOISY_KEY, true)
@@ -245,23 +267,26 @@ object PushNotifier {
         content: JSONObject?,
     ) {
         val userId = notification.optString("user_id")
-        val deviceId = PushPolicy(context).deviceIdFor(userId) ?: return
-        val invite = notification.optString("type") == "m.room.member" &&
-            notification.optJSONObject("content")?.optString("membership") == "invite"
-        val sender = notification.optString("sender").takeIf { it.isNotEmpty() && !invite }
+        val deviceId = PushPolicy(context).deviceIdFor(userId).orEmpty()
+        val sender = notification.optString("sender").takeIf { it.isNotEmpty() }
         // Android 9 is where the system grants itself read access to a message's image URI.
         val image = content?.takeIf {
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
                 (it.optString("msgtype") == "m.image" || it.optString("msgtype") == "m.video")
         }
-        if (sender == null && image == null) return
-        val media = PushPayloadDecryptor.media(context, userId, deviceId, roomId, sender, image) ?: return
-        val fields = listOf(
-            "sender" to SENDER_AVATAR_KEY,
-            "room" to ROOM_AVATAR_KEY,
-            "own_avatar" to OWN_AVATAR_KEY,
-            "own_name" to OWN_NAME_KEY,
-        )
+        val media = PushPayloadDecryptor.media(context, userId, deviceId, roomId, sender,
+            notification.optString("sender_display_name"), image) ?: return
+        val fields = if (isInvite(notification)) {
+            listOf("sender_name" to SENDER_NAME_KEY)
+        } else {
+            listOf(
+                "sender_name" to SENDER_NAME_KEY,
+                "sender" to SENDER_AVATAR_KEY,
+                "room" to ROOM_AVATAR_KEY,
+                "own_avatar" to OWN_AVATAR_KEY,
+                "own_name" to OWN_NAME_KEY,
+            )
+        }
         for ((field, key) in fields) {
             if (!media.isNull(field)) notification.put(key, media.getString(field))
         }
@@ -325,6 +350,10 @@ object PushNotifier {
         return event.optJSONObject("content")?.optString("notification_type") == "ring"
     }
 
+    private fun isInvite(event: JSONObject): Boolean =
+        event.optString("type") == "m.room.member" &&
+            event.optJSONObject("content")?.optString("membership") == "invite"
+
     private const val UNKNOWN_SENDER = "Someone"
     private const val GENERATION_KEY = "sable.push.generation"
     private const val ALERTED_AT_KEY = "sable.push.alerted-at"
@@ -348,10 +377,9 @@ object PushNotifier {
     ) {
         val roomId = notification.optString("room_id")
         val eventId = notification.optString("event_id")
-        val sender = notification.optString("sender_display_name")
+        val sender = notification.optString(SENDER_NAME_KEY)
             .ifEmpty { notification.optString("sender") }
-        val isInvite = notification.optString("type") == "m.room.member" &&
-            notification.optJSONObject("content")?.optString("membership") == "invite"
+        val isInvite = isInvite(notification)
         val roomName = notification.optString("room_name")
         val title = if (isInvite) {
             "New Invitation"
@@ -491,9 +519,9 @@ object PushNotifier {
         val roomId = notification.optString("room_id")
         val userId = notification.optString("user_id")
         val eventId = event.optString("event_id").ifEmpty { notification.optString("event_id") }
-        val caller = notification.optString("sender_display_name")
-            .ifEmpty { notification.optString("room_name") }
+        val caller = notification.optString(SENDER_NAME_KEY)
             .ifEmpty { notification.optString("sender") }
+            .ifEmpty { notification.optString("room_name") }
             .ifEmpty { "Unknown caller" }
 
         val notifId = callNotificationId(userId, roomId)

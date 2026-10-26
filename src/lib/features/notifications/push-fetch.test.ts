@@ -3,7 +3,9 @@ import { expect, test, vi } from 'vitest';
 import type { PushFetchView } from '#src/generated/protocol';
 
 import {
+  acknowledgeWebPusher,
   completePushPayload,
+  fetchOwnPresence,
   namesOnlyItsEvent,
   type PushFetcher,
   readPushFetch,
@@ -68,6 +70,25 @@ test('a plaintext event is completed with its sender and room, with the token', 
     headers: { Authorization: 'Bearer token' },
   });
 });
+
+test.each(['', '   ', '\u200b\u2800\ufeff'])(
+  'a hidden push sender name uses the user ID (%j)',
+  async (displayname) => {
+    const completed = await completePushPayload(
+      bare,
+      fetcher({
+        [`${base}/event/$event`]: {
+          type: 'm.room.message',
+          sender: '@alice:example.org',
+          content: { body: 'hello' },
+        },
+        [`${base}/state/m.room.member/@alice:example.org`]: { displayname },
+      })
+    );
+
+    expect(completed?.sender_display_name).toBe('@alice:example.org');
+  }
+);
 
 test.each([false, true])('fetches rich text as plain text (encrypted: %s)', async (encrypted) => {
   const content = {
@@ -198,4 +219,50 @@ test('a tab answer is only trusted in the shape the core sends', () => {
   expect(readPushFetch({ kind: 'unavailable' })).toBeNull();
   expect(readPushFetch({ kind: 'event', event: { type: 'm.room.message' } })).toBeNull();
   expect(readPushFetch(null)).toBeNull();
+});
+
+const session = { userId: '@me:example.org', homeserver: 'https://hs.example/', accessToken: 't' };
+const validation = { app_id: 'moe.sable.webpush', ack_token: 'tok' };
+
+test('the worker acknowledges a web push validation with the stored session', async () => {
+  const send = vi.fn<typeof fetch>(() => Promise.resolve(Response.json({})));
+
+  await expect(acknowledgeWebPusher(session, validation, send)).resolves.toBe(true);
+
+  const [url, init] = send.mock.calls[0] ?? [];
+  expect(url).toBe('https://hs.example/_matrix/client/unstable/org.matrix.msc4174/pushers/ack');
+  expect(init?.method).toBe('POST');
+  expect(new Headers(init?.headers).get('Authorization')).toBe('Bearer t');
+  expect(JSON.parse(init?.body as string)).toEqual(validation);
+});
+
+test('a rejected acknowledgement is final and left for an open tab', async () => {
+  const send = vi.fn(() => Promise.resolve(Response.json({}, { status: 400 })));
+
+  await expect(acknowledgeWebPusher(session, validation, send)).resolves.toBe(false);
+  expect(send).toHaveBeenCalledOnce();
+});
+
+test('an unreachable homeserver is asked again before giving up', async () => {
+  const send = vi
+    .fn<typeof fetch>()
+    .mockRejectedValueOnce(new TypeError('offline'))
+    .mockResolvedValueOnce(Response.json({}, { status: 502 }))
+    .mockResolvedValueOnce(Response.json({}));
+  const pause = vi.fn(() => Promise.resolve());
+
+  await expect(acknowledgeWebPusher(session, validation, send, pause)).resolves.toBe(true);
+  expect(send).toHaveBeenCalledTimes(3);
+  expect(pause).toHaveBeenCalledTimes(2);
+});
+
+test("reads the account's own presence, or null when the server refuses", async () => {
+  const presence = { presence: 'online', last_active_ago: 1000 };
+  const answering = fetcher({ '/_matrix/client/v3/presence/@me:example.org/status': presence });
+  await expect(fetchOwnPresence(answering)).resolves.toEqual(presence);
+  expect(answering.fetch.mock.calls[0]?.[1]).toMatchObject({
+    headers: { Authorization: 'Bearer token' },
+  });
+
+  await expect(fetchOwnPresence(fetcher({}))).resolves.toBeNull();
 });

@@ -57,7 +57,7 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use sable_core::{
-    Core, GalleryAttachment,
+    Core,
     protocol::{CoreEvent, RpcError},
 };
 use tauri::{
@@ -179,6 +179,12 @@ struct Base64Invoke {
 trait Carried {
     fn header(&self, name: &str) -> Option<String>;
     fn bytes(&self) -> Result<Vec<u8>, RpcError>;
+
+    fn metadata<T: serde::de::DeserializeOwned>(&self) -> Result<T, RpcError> {
+        self.header("request")
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .ok_or(RpcError::InvalidMedia)
+    }
 }
 
 impl Carried for Base64Invoke {
@@ -212,11 +218,8 @@ async fn carried_attachment(
     core: &sable_core::Core,
     request: &impl Carried,
 ) -> Result<(), RpcError> {
-    let attachment = request
-        .header("request")
-        .and_then(|json| serde_json::from_str(&json).ok())
-        .ok_or(RpcError::InvalidMedia)?;
-    core.send_attachment(attachment, request.bytes()?).await
+    core.send_attachment(request.metadata()?, request.bytes()?)
+        .await
 }
 
 async fn carried_upload(
@@ -227,13 +230,22 @@ async fn carried_upload(
     core.upload_media(mime, request.bytes()?).await
 }
 
+async fn carried_gallery(core: &sable_core::Core, request: &impl Carried) -> Result<(), RpcError> {
+    core.send_gallery(request.metadata()?, request.bytes()?)
+        .await
+}
+
 #[tauri::command]
-async fn send_gallery(
+async fn send_gallery(state: State<'_, AppState>, request: Request<'_>) -> Result<(), RpcError> {
+    carried_gallery(&state.core, &request).await
+}
+
+#[tauri::command]
+async fn send_gallery_base64(
     state: State<'_, AppState>,
-    request: sable_core::protocol::SendGalleryRequest,
-    items: Vec<GalleryAttachment>,
+    request: Base64Invoke,
 ) -> Result<(), RpcError> {
-    state.core.send_gallery(request, items).await
+    carried_gallery(&state.core, &request).await
 }
 
 #[tauri::command]
@@ -337,6 +349,7 @@ async fn set_notification_encrypted_content(
     notify_once: bool,
     clear_on_read: bool,
     private_receipts: bool,
+    quiet_when_active_elsewhere: bool,
 ) -> Result<(), RpcError> {
     #[cfg(target_os = "android")]
     {
@@ -350,6 +363,7 @@ async fn set_notification_encrypted_content(
                 notify_once,
                 clear_on_read,
                 private_receipts,
+                quiet_when_active_elsewhere,
             })
             .await
             .map_err(|_| RpcError::Unavailable)?;
@@ -362,6 +376,7 @@ async fn set_notification_encrypted_content(
         sounds,
         notify_once,
         clear_on_read,
+        quiet_when_active_elsewhere,
     )
     .map_err(|_| RpcError::Unavailable)?;
     #[cfg(not(target_os = "android"))]
@@ -374,6 +389,7 @@ async fn set_notification_encrypted_content(
         sounds,
         notify_once,
         clear_on_read,
+        quiet_when_active_elsewhere,
     );
     Ok(())
 }
@@ -579,6 +595,7 @@ fn session_store(data_dir: &std::path::Path) -> Box<dyn sable_core::store::Sessi
 #[cfg(mobile)]
 fn set_mobile_activity(core: Arc<Core>, active: bool, stop_delay: std::time::Duration) {
     core.set_app_active(active);
+    core.record_app_activity(active);
     #[cfg(target_os = "ios")]
     let background_task = (!active).then(|| ios::BackgroundTask::begin("Pause sync"));
     tauri::async_runtime::spawn(async move {
@@ -1007,6 +1024,7 @@ pub fn run() {
             import_persona_avatar,
             send_attachment,
             send_gallery,
+            send_gallery_base64,
             send_attachment_base64,
             upload_media,
             upload_media_base64,

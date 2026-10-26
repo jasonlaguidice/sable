@@ -109,7 +109,52 @@ const connectOptions = {
   encryptionKeys: [],
 };
 
-test('classifies missing keys from the LiveKit worker without hiding other encryption errors', () => {
+test('reports missing keys only once they outlast the key rotation grace period', () => {
+  vi.useFakeTimers();
+  const { room } = roomFixture();
+  const failure = vi.fn();
+  const event = vi.fn();
+  const transport = createLivekitTransport({
+    encryptMedia: false,
+    createRoom: () => room,
+    telemetry: { step: (_stage, action) => action(), event, failure },
+  });
+  const alice = { identity: '@alice:example.test:DEVICE' };
+
+  const workerError = structuredClone(new Error('MissingKey: missing key at index 1'));
+  room.emit(RoomEvent.EncryptionError, workerError, alice);
+  vi.advanceTimersByTime(5_000);
+  room.emit(RoomEvent.EncryptionError, workerError, alice);
+  expect(failure).not.toHaveBeenCalled();
+  expect(event).toHaveBeenCalledWith('call.encryption.missing_key_frame', {});
+
+  vi.advanceTimersByTime(5_000);
+  room.emit(RoomEvent.EncryptionError, workerError, alice);
+  room.emit(RoomEvent.EncryptionError, workerError, alice);
+  expect(failure).toHaveBeenCalledExactlyOnceWith('call.encryption.missing_key', workerError, {});
+
+  failure.mockClear();
+  void transport.setEncryptionKey({
+    identity: alice.identity,
+    keyIndex: 2,
+    key: new Uint8Array(16),
+    backendId: 'backend',
+  });
+  room.emit(
+    RoomEvent.EncryptionError,
+    new CryptorError('missing', CryptorErrorReason.MissingKey),
+    alice
+  );
+  vi.advanceTimersByTime(20_000);
+  room.emit(
+    RoomEvent.EncryptionError,
+    new CryptorError('missing', CryptorErrorReason.MissingKey),
+    alice
+  );
+  expect(failure).not.toHaveBeenCalled();
+});
+
+test('reports other encryption errors immediately', () => {
   const { room } = roomFixture();
   const failure = vi.fn();
   createLivekitTransport({
@@ -118,14 +163,9 @@ test('classifies missing keys from the LiveKit worker without hiding other encry
     telemetry: { step: (_stage, action) => action(), event: vi.fn(), failure },
   });
 
-  const workerError = structuredClone(new Error('MissingKey: missing key at index 0'));
-  room.emit(RoomEvent.EncryptionError, workerError);
-  room.emit(RoomEvent.EncryptionError, new CryptorError('missing', CryptorErrorReason.MissingKey));
   room.emit(RoomEvent.EncryptionError, new Error('InternalError: encryption failed'));
 
-  expect(failure).toHaveBeenNthCalledWith(1, 'call.encryption.missing_key', workerError, {});
-  expect(failure).toHaveBeenNthCalledWith(2, 'call.encryption.missing_key', expect.any(Error), {});
-  expect(failure).toHaveBeenNthCalledWith(3, 'call.encryption.error', expect.any(Error), {});
+  expect(failure).toHaveBeenCalledExactlyOnceWith('call.encryption.error', expect.any(Error), {});
 });
 
 beforeEach(() => {
@@ -178,7 +218,7 @@ test('turning simulcast off applies to camera and screen publishing', async () =
   }
 });
 
-test('camera quality applies on join and when enabling the camera later', async () => {
+test('camera quality applies on join and follows changes when re-enabled', async () => {
   preferences.callCameraResolution = '360';
   preferences.callCameraBitrate = '250';
   preferences.callCameraCodec = 'h264';
@@ -201,7 +241,11 @@ test('camera quality applies on join and when enabling the camera later', async 
     preferences.callCameraBitrate = '8000';
     await transport.setCameraEnabled(false);
     await transport.setCameraEnabled(true);
-    expect(fixture.camera).toHaveBeenLastCalledWith(true, capture, publish);
+    expect(fixture.camera).toHaveBeenLastCalledWith(true, capture, {
+      videoEncoding: { maxBitrate: 8_000_000 },
+      videoCodec: 'h264',
+      backupCodec: { codec: 'vp8', encoding: { maxBitrate: 8_000_000 } },
+    });
   } finally {
     preferences.videoInputDevice = '';
     await transport.disconnect();
@@ -239,6 +283,27 @@ test.each([false, true])(
     }
   }
 );
+
+test('screen quality changes apply the next time the screen is shared', async () => {
+  preferences.callScreenCodec = 'vp9';
+  const fixture = roomFixture();
+  const transport = createLivekitTransport({ encryptMedia: false, createRoom: () => fixture.room });
+  try {
+    await transport.connect(connectOptions);
+    await transport.capabilities.screenShare?.setEnabled(true);
+    await transport.capabilities.screenShare?.setEnabled(false);
+    preferences.callScreenCodec = 'av1';
+    preferences.callScreenResolution = '1080';
+    await transport.capabilities.screenShare?.setEnabled(true);
+    expect(fixture.localParticipant.setScreenShareEnabled).toHaveBeenLastCalledWith(
+      true,
+      expect.objectContaining({ resolution: { width: 1920, height: 1080 } }),
+      expect.objectContaining({ videoCodec: 'av1' })
+    );
+  } finally {
+    await transport.disconnect();
+  }
+});
 
 test('a fresh profile shares the screen at 720p and 30 fps', async () => {
   vi.resetModules();

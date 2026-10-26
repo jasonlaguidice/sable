@@ -11,8 +11,8 @@ use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, 
 use matrix_sdk::send_queue::RoomSendQueueUpdate;
 use matrix_sdk_base::event_cache::Event;
 use matrix_sdk_ui::eyeball_im::VectorDiff;
-use matrix_sdk_ui::room_list_service::RoomListLoadingState;
 use matrix_sdk_ui::room_list_service::filters::new_filter_non_left;
+use matrix_sdk_ui::room_list_service::{RoomListItem, RoomListLoadingState};
 use matrix_sdk_ui::timeline::{
     Error as TimelineError, EventSendState, SendTarget, Timeline, TimelineItem,
 };
@@ -99,10 +99,12 @@ impl Core {
                 .clone()
         };
 
+        self.wait_for_stores().await;
         let client = self.client().await?;
         let push_rules = self.push_rules().await?;
         let subscription = self.allocate_subscription();
         let core = self.clone();
+        let mut stores_open = self.stores_open.subscribe();
 
         let task = spawn(async move {
             let room_list = match sync_service.room_list_service().all_rooms().await {
@@ -129,6 +131,22 @@ impl Core {
             loop {
                 let held = batch.wait(Instant::now());
                 let diffs = tokio::select! {
+                    _ = stores_open.changed() => {
+                        if !*stores_open.borrow_and_update() {
+                            continue;
+                        }
+                        let rooms: Vec<_> = room_cache.iter()
+                            .filter(|(_, info)| info.children_stale)
+                            .filter_map(|(room_id, _)| client.get_room(room_id))
+                            .map(RoomListItem::from)
+                            .collect();
+                        view::enrich_rooms(&rooms, &mut room_cache).await;
+                        let diffs = rows.refresh(&rooms, &room_cache, &rules);
+                        if diffs.is_empty() {
+                            continue;
+                        }
+                        diffs
+                    }
                     () = due(held) => {
                         core.emit(CoreEvent::RoomListDiff {
                             subscription,
@@ -228,6 +246,7 @@ impl Core {
             hidden_events,
         }: SubscribeParams,
     ) -> Result<SubscribeOk, RpcError> {
+        self.wait_for_stores().await;
         let subscription = self.allocate_subscription();
         let live = matches!(focus, TimelineFocusView::Live);
         let room = self.room(&room_id).await?;
@@ -243,7 +262,6 @@ impl Core {
             ),
         };
         fill_sender_profiles(&room, &timeline);
-        let relays = Arc::new(room.service_members().unwrap_or_default());
         let overlay = Arc::new(std::sync::Mutex::new(TimelineOverlay::default()));
 
         // The SDK replaces its explicit-room set wholesale. Register before
@@ -290,13 +308,7 @@ impl Core {
             .iter()
             .map(|item| {
                 abort_rejected_redaction(&timeline, item);
-                view::timeline_item(
-                    item,
-                    own_user_id.as_deref(),
-                    &relays,
-                    &highlights,
-                    &local_content,
-                )
+                view::timeline_item(item, own_user_id.as_deref(), &highlights, &local_content)
             })
             .collect();
         // Seeded before the stream starts, so its diffs apply to this snapshot.
@@ -306,7 +318,6 @@ impl Core {
             .reset(items);
         let core = self.clone();
         let stream_user_id = own_user_id.clone();
-        let stream_relays = relays.clone();
         let stream_room = room.clone();
         let stream_timeline = timeline.clone();
         let stream_overlay = overlay.clone();
@@ -337,7 +348,6 @@ impl Core {
                             let value = view::timeline_item(
                                 item,
                                 stream_user_id.as_deref(),
-                                &stream_relays,
                                 &highlights,
                                 &stream_content,
                             );
@@ -390,7 +400,6 @@ impl Core {
                             view::timeline_item(
                                 item,
                                 stream_user_id.as_deref(),
-                                &stream_relays,
                                 &highlights,
                                 &stream_content,
                             )

@@ -41,7 +41,8 @@
   import { MessageDialogs, provideMessageDialogs } from '../messages/message-dialogs.svelte.js';
   import { OpenMessageMenu, provideMessageMenu } from '../messages/message-menu-open.svelte.js';
   import { LoadRetry } from './load-retry';
-  import TimelineItem, { type MessageSourceBadge } from './TimelineItem.svelte';
+  import TimelineItem from './TimelineItem.svelte';
+  import type { MessageSourceBadge } from '#lib/features/merge/merge-source-badges.js';
   import TimelineMemberGroup from './TimelineMemberGroup.svelte';
   import TimelineReadReceipt from './TimelineReadReceipt.svelte';
   import TimelineAnnouncements from './TimelineAnnouncements.svelte';
@@ -433,20 +434,14 @@
     unread.resolve(timeline.items, oldestUnreadLoaded, eventItems);
     if (!reading || !revealed || !focused) return;
     if (unreadInView) unread.observe(unread.firstEventId);
-    else if (
-      live &&
-      windowState.pinned &&
-      opened &&
-      !jumpingUnread &&
-      !unread.background &&
-      !holdAtLatest
-    )
+    else if (live && windowState.pinned && opened && !jumpingUnread && !unread.background)
       unread.reachLatest();
   });
   let holdAtLatest = $state(untrack(() => !preferences.openRoomsAtUnread));
   let hadUnread = untrack(() => hasUnread);
   $effect(() => {
-    if (hadUnread && !hasUnread && unread.initialized) untrack(() => unread.dismiss());
+    if (hadUnread && !hasUnread && unread.initialized && !holdAtLatest)
+      untrack(() => unread.dismiss());
     hadUnread = hasUnread;
   });
   let historyLoading = $derived(
@@ -660,7 +655,7 @@
     filling = true;
     try {
       const notified = landingEntry();
-      const landing = notified ?? (landingPending ? undefined : unreadEntry);
+      const landing = notified ?? (landingPending || holdAtLatest ? undefined : unreadEntry);
       if (landing && !disposed && engine.state.pinned) {
         if (notified) markLanded(landingEventId);
         await engine.jumpTo(landing.key, landing === unreadEntry ? 'start' : 'center');
@@ -883,15 +878,15 @@
   }
   async function markRead(eventId: string): Promise<void> {
     if (windowState.pinned) followingRead = true;
-    const fullyRead = eventId === latestEventId(timeline.items);
+    const fullyRead = !holdAtLatest && eventId === latestEventId(timeline.items);
     await onRead(eventId, fullyRead);
-    readUpTo = eventId;
+    if (!holdAtLatest) readUpTo = eventId;
     if (fullyRead) fullyReadAt = eventId;
     if (disposed) {
       settleFullyRead();
       return;
     }
-    if (eventId === latestEventId(timeline.items)) unread.dismiss();
+    if (!holdAtLatest && eventId === latestEventId(timeline.items)) unread.dismiss();
   }
   async function jumpToUnread(): Promise<void> {
     const engine = controller;

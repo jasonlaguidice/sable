@@ -22,13 +22,12 @@ pub(crate) use errors::ResultExt;
 pub mod image_packs;
 mod inbox;
 mod invites;
+mod key_backup;
 mod link_previews;
 pub mod matrix_html;
 mod media;
 mod media_health;
 mod member_look;
-pub use media::GalleryAttachment;
-mod key_backup;
 mod messages;
 pub mod notifications;
 mod outgoing;
@@ -96,7 +95,7 @@ use matrix_sdk::ruma::events::{AnyGlobalAccountDataEventContent, GlobalAccountDa
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, RoomId};
 use matrix_sdk_ui::timeline::Timeline;
-use tokio::sync::{Mutex, RwLock, mpsc};
+use tokio::sync::{Mutex, RwLock, mpsc, watch};
 use url::Url;
 
 use protocol::{CoreEvent, RpcError, SubscriptionId};
@@ -187,6 +186,7 @@ pub struct Core {
     sync_suspended: AtomicBool,
     shut_down: AtomicBool,
     activity_lock: Mutex<()>,
+    stores_open: watch::Sender<bool>,
     server_search_enabled: AtomicBool,
     read_room: std::sync::Mutex<Option<OwnedRoomId>>,
     search_index: Mutex<search::MessageIndex>,
@@ -302,6 +302,7 @@ impl Core {
             sync_suspended: AtomicBool::new(false),
             shut_down: AtomicBool::new(false),
             activity_lock: Mutex::new(()),
+            stores_open: watch::Sender::new(true),
             server_search_enabled: AtomicBool::new(true),
             read_room: std::sync::Mutex::new(None),
             next_subscription: AtomicU32::new(1),
@@ -466,6 +467,11 @@ impl Core {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    pub fn record_app_activity(&self, active: bool) {
+        notifications::record_app_activity(std::path::Path::new(&self.store_id), active);
+    }
+
     pub async fn apply_app_activity(self: &Arc<Self>, active: bool) {
         let _serial = self.activity_lock.lock().await;
         if self.app_active.load(Ordering::Relaxed) != active {
@@ -481,14 +487,27 @@ impl Core {
             }
             // Starting a running service is a no-op, but from `Offline` it retries at once.
             self.sync_suspended.store(false, Ordering::SeqCst);
+            self.set_sync_presence(presence::state(self.desired_presence()))
+                .await;
             if !self.account_locked.load(Ordering::SeqCst) {
                 sync_service.start().await;
             }
         } else if self.call_sessions.lock().await.is_empty() {
             self.sync_suspended.store(true, Ordering::SeqCst);
+            // Background push fetches must not report the user online.
+            self.set_sync_presence(matrix_sdk::ruma::presence::PresenceState::Offline)
+                .await;
             sync_service.stop().await;
             #[cfg(target_os = "ios")]
             self.close_stores().await;
+        }
+    }
+
+    async fn set_sync_presence(&self, presence: matrix_sdk::ruma::presence::PresenceState) {
+        if let Ok(client) = self.client().await
+            && let Err(error) = client.set_presence(presence, None, false).await
+        {
+            tracing::debug!("sync presence not applied: {error}");
         }
     }
 
@@ -519,6 +538,7 @@ impl Core {
 
     #[cfg(target_os = "ios")]
     async fn close_stores(&self) {
+        self.stores_open.send_replace(false);
         for client in self.store_clients().await {
             if let Err(error) = client.pause().await {
                 tracing::warn!("closing the stores before suspension failed: {error}");
@@ -533,6 +553,11 @@ impl Core {
                 tracing::warn!("reopening the stores after suspension failed: {error}");
             }
         }
+        self.stores_open.send_replace(true);
+    }
+
+    pub(crate) async fn wait_for_stores(&self) {
+        let _ = self.stores_open.subscribe().wait_for(|open| *open).await;
     }
 
     pub(crate) async fn wait_until_active(&self) {

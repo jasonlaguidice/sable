@@ -386,7 +386,7 @@ mod tests {
         assert_eq!(parse_matrix_link(&split.href), Some(room("!opaque")));
         assert_eq!(
             split_via("matrix:roomid/opaque#reserved?via=wrong.example").via,
-            [] as [&str; 0]
+            [] as [std::string::String; 0]
         );
     }
 }

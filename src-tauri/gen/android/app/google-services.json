@@ -1,13 +1,13 @@
 {
   "project_info": {
-    "project_number": "136631010081",
-    "project_id": "sable-d1811",
-    "storage_bucket": "sable-d1811.firebasestorage.app"
+    "project_number": "291157668171",
+    "project_id": "sable-push",
+    "storage_bucket": "sable-push.firebasestorage.app"
   },
   "client": [
     {
       "client_info": {
-        "mobilesdk_app_id": "1:136631010081:android:fed0de8a33c934580b7460",
+        "mobilesdk_app_id": "1:291157668171:android:9efa4478f02734c0ee38ce",
         "android_client_info": {
           "package_name": "moe.sable.client"
         }
@@ -15,7 +15,7 @@
       "oauth_client": [],
       "api_key": [
         {
-          "current_key": "AIzaSyC-0JTo2XFXGqKda6iaUyUGoCI-NIqhMFA"
+          "current_key": "AIzaSyDWOgsLjc6-dYdtiYHvXRIZveRUDaYw_4Y"
         }
       ],
       "services": {
@@ -26,26 +26,7 @@
     },
     {
       "client_info": {
-        "mobilesdk_app_id": "1:136631010081:android:4cfbdacbecff60c00b7460",
-        "android_client_info": {
-          "package_name": "moe.sable.client.nightly"
-        }
-      },
-      "oauth_client": [],
-      "api_key": [
-        {
-          "current_key": "AIzaSyC-0JTo2XFXGqKda6iaUyUGoCI-NIqhMFA"
-        }
-      ],
-      "services": {
-        "appinvite_service": {
-          "other_platform_oauth_client": []
-        }
-      }
-    },
-    {
-      "client_info": {
-        "mobilesdk_app_id": "1:136631010081:android:a8576984128691680b7460",
+        "mobilesdk_app_id": "1:291157668171:android:c10efbe4877e8d27ee38ce",
         "android_client_info": {
           "package_name": "moe.sable.next"
         }
@@ -53,7 +34,7 @@
       "oauth_client": [],
       "api_key": [
         {
-          "current_key": "AIzaSyC-0JTo2XFXGqKda6iaUyUGoCI-NIqhMFA"
+          "current_key": "AIzaSyDWOgsLjc6-dYdtiYHvXRIZveRUDaYw_4Y"
         }
       ],
       "services": {
@@ -64,26 +45,7 @@
     },
     {
       "client_info": {
-        "mobilesdk_app_id": "1:136631010081:android:8a5337115c1800500b7460",
-        "android_client_info": {
-          "package_name": "moe.sable.next.debug"
-        }
-      },
-      "oauth_client": [],
-      "api_key": [
-        {
-          "current_key": "AIzaSyC-0JTo2XFXGqKda6iaUyUGoCI-NIqhMFA"
-        }
-      ],
-      "services": {
-        "appinvite_service": {
-          "other_platform_oauth_client": []
-        }
-      }
-    },
-    {
-      "client_info": {
-        "mobilesdk_app_id": "1:136631010081:android:cf2ab4b2676bc6930b7460",
+        "mobilesdk_app_id": "1:291157668171:android:bdf31f8dc83c1527ee38ce",
         "android_client_info": {
           "package_name": "moe.sable.next.nightly"
         }
@@ -91,7 +53,7 @@
       "oauth_client": [],
       "api_key": [
         {
-          "current_key": "AIzaSyC-0JTo2XFXGqKda6iaUyUGoCI-NIqhMFA"
+          "current_key": "AIzaSyDWOgsLjc6-dYdtiYHvXRIZveRUDaYw_4Y"
         }
       ],
       "services": {

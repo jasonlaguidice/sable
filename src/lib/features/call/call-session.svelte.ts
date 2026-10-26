@@ -98,6 +98,7 @@ const isLivekit = (transport: CallTransport): transport is LivekitTransport =>
 export type CallSessionDeps = {
   createTransport?: (encryptMedia: boolean) => CallTransport;
   e2eeSupported?: () => boolean;
+  roomName?: (roomId: string) => string | null | undefined;
 };
 
 export class CallSession {
@@ -295,7 +296,11 @@ export class CallSession {
         async () =>
           this.#deps.createTransport?.(grant.encryptMedia) ??
           (grant.mode === undefined || grant.mode === 'legacy'
-            ? await createNativeTransport(String(grant.session), grant.identity)
+            ? await createNativeTransport(
+                String(grant.session),
+                grant.identity,
+                this.#deps.roomName?.(roomId) ?? roomId
+              )
             : null) ??
           (grant.backends?.length
             ? (await import('./multi-sfu-transport')).createMultiSfuTransport(
