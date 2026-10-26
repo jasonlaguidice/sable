@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { MediaQuery } from 'svelte/reactivity';
   import { Popover } from 'bits-ui';
   import ArrowsMergeIcon from 'phosphor-svelte/lib/ArrowsMergeIcon';
 
@@ -7,7 +6,7 @@
   import { i18n } from '#lib/i18n.js';
   import { resolveMergeChildIcon } from '#lib/features/merge/merge-child-icon.js';
   import type { MergeChild } from '#lib/rooms/merged-rooms.svelte.js';
-  import { BREAKPOINTS } from '#lib/ui/breakpoints.js';
+  import { AppLayout } from '#lib/ui/app-layout.svelte.js';
   import { overlayLayer } from '#lib/ui/overlay-layer.js';
   import Avatar from '#lib/ui/primitives/Avatar.svelte';
   import BottomSheet from '#lib/ui/primitives/BottomSheet.svelte';
@@ -40,7 +39,7 @@
     onBeforeOpen,
   }: Props = $props();
 
-  const appLayout = new MediaQuery(BREAKPOINTS.appLayout);
+  const appLayout = new AppLayout();
   let desktop = $derived(appLayout.current);
   let open = $state(false);
 

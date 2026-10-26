@@ -44,6 +44,7 @@
   import { Conversation } from './conversation/conversation.svelte.js';
   import { splitVia } from '#lib/rooms/join-address.js';
   import type { MatrixLink } from '#lib/rooms/matrix-link.js';
+  import PageTitle from '#lib/ui/primitives/PageTitle.svelte';
   import MediaViewer, { type MediaItem } from './media/MediaViewer.svelte';
   import { timelineMediaItems } from './media/media-items.js';
   import MembersDrawer from './members/MembersDrawer.svelte';
@@ -617,9 +618,7 @@
   }
 </script>
 
-<svelte:head>
-  <title>{pageTitle}</title>
-</svelte:head>
+<PageTitle title={pageTitle} />
 
 <main class="merged-room" aria-label={i18n.t('timeline.label')} data-inset-owner="top bottom">
   <header class="merged-room-header">
@@ -855,7 +854,7 @@
     display: none;
   }
 
-  @media (width >= 48rem) {
+  @media (--app-layout) {
     .composer-dock {
       box-sizing: border-box;
       display: flex;
