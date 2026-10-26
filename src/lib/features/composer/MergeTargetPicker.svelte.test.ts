@@ -7,6 +7,8 @@ import type { RoomListItemView } from '#src/generated/protocol';
 import type { MergeChild } from '#lib/rooms/merged-rooms.svelte.js';
 import { withCounts } from '#lib/rooms/summary-fixtures.js';
 
+import { BREAKPOINTS } from '#lib/ui/breakpoints.js';
+
 import MergeTargetPicker from './MergeTargetPicker.svelte';
 
 vi.mock('#lib/i18n.js', () => import('#lib/test-support/i18n.js'));
@@ -20,7 +22,7 @@ function stubDesktop(): void {
   vi.stubGlobal(
     'matchMedia',
     vi.fn((query: string) => ({
-      matches: true,
+      matches: query === BREAKPOINTS.wide,
       media: query,
       addEventListener: () => {},
       removeEventListener: () => {},

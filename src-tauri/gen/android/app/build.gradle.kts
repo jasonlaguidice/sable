@@ -161,6 +161,9 @@ configurations.all {
     resolutionStrategy.dependencySubstitution {
         substitute(module("com.google.crypto.tink:tink"))
             .using(module("com.google.crypto.tink:tink-android:1.18.0"))
+        // 3.1.0 asks Play services for the push token over Messenger IPC.
+        substitute(module("org.unifiedpush.android:embedded-fcm-distributor"))
+            .using(module("org.unifiedpush.android:embedded-fcm-distributor:3.1.0"))
     }
 }
 
