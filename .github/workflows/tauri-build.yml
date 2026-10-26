@@ -133,6 +133,8 @@ jobs:
       VITE_SENTRY_DSN: ${{ secrets.VITE_SENTRY_DSN }}
       VITE_SENTRY_ENVIRONMENT: ${{ needs.setup-release.outputs.nightly == 'true' && 'preview' || 'production' }}
       VITE_APP_VERSION: ${{ needs.setup-release.outputs.version }}
+      # Where the app looks for the update manifest the Android job publishes.
+      VITE_SABLE_UPDATE_BASE_URL: ${{ vars.B2_PUBLIC_URL }}
       SABLE_BUILD_FLAVOR: ${{ needs.setup-release.outputs.nightly == 'true' && 'nightly' || 'stable' }}
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       SENTRY_ENABLED: ${{ secrets.SENTRY_AUTH_TOKEN != '' && secrets.SENTRY_ORG != '' && secrets.SENTRY_PROJECT != '' && secrets.VITE_SENTRY_DSN != '' && 'true' || 'false' }}
@@ -330,6 +332,14 @@ jobs:
       VERSION: ${{ needs.setup-release.outputs.version }}
       TAG: ${{ needs.setup-release.outputs.tag }}
       SHA: ${{ github.sha }}
+      # The update feed baked into the app, and where the installers and
+      # manifests are published.
+      VITE_SABLE_UPDATE_BASE_URL: ${{ vars.B2_PUBLIC_URL }}
+      B2_PUBLIC_URL: ${{ vars.B2_PUBLIC_URL }}
+      B2_ENDPOINT: ${{ vars.B2_ENDPOINT }}
+      B2_BUCKET: ${{ vars.B2_BUCKET }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.B2_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.B2_APPLICATION_KEY }}
       # Baked into the main process by electron/build.mjs.
       VITE_SENTRY_DSN: ${{ secrets.VITE_SENTRY_DSN }}
       SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
@@ -574,6 +584,33 @@ jobs:
             -name 'sable-*.apk' -print0)
           [ "${#bundles[@]}" -gt 0 ] || { echo 'No Android bundles found' >&2; exit 1; }
           node scripts/ci/github-release.mjs upload "${bundles[@]}"
+      # The repository is private, so installed apps cannot read its releases.
+      # The manifest and APK go to a public bucket instead.
+      - name: Publish the update manifest
+        if: ${{ vars.B2_BUCKET != '' }}
+        shell: bash
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.B2_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.B2_APPLICATION_KEY }}
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          B2_ENDPOINT: ${{ vars.B2_ENDPOINT }}
+          B2_BUCKET: ${{ vars.B2_BUCKET }}
+          B2_PUBLIC_URL: ${{ vars.B2_PUBLIC_URL }}
+        run: |
+          set -euo pipefail
+          channel=latest
+          [ "$IS_NIGHTLY" = 'true' ] && channel=nightly
+          export AWS_DEFAULT_REGION="$(sed -E 's#^https://s3\.([^.]+)\..*$#\1#' <<<"$B2_ENDPOINT")"
+          apk="src-tauri/gen/android/app/build/outputs/apk/universal/release/sable-${VERSION}-android-universal.apk"
+          public="${B2_PUBLIC_URL%/}/$channel"
+          aws s3 cp "$apk" "s3://$B2_BUCKET/$channel/sable-android.apk" \
+            --endpoint-url "$B2_ENDPOINT" --content-type application/vnd.android.package-archive
+          jq -n --arg version "$VERSION" --arg url "$public/sable-android.apk" \
+            '{version: $version, url: $url}' > latest.json
+          aws s3 cp latest.json "s3://$B2_BUCKET/$channel/latest.json" \
+            --endpoint-url "$B2_ENDPOINT" --content-type application/json \
+            --cache-control 'no-cache'
   # Disabled: a private repository pays for every macOS runner minute, so this
   # job would drain the billing quota without ever shipping a signed app.
   electron-macos:
@@ -591,6 +628,14 @@ jobs:
       VERSION: ${{ needs.setup-release.outputs.version }}
       TAG: ${{ needs.setup-release.outputs.tag }}
       SHA: ${{ github.sha }}
+      # The update feed baked into the app, and where the installers and
+      # manifests are published.
+      VITE_SABLE_UPDATE_BASE_URL: ${{ vars.B2_PUBLIC_URL }}
+      B2_PUBLIC_URL: ${{ vars.B2_PUBLIC_URL }}
+      B2_ENDPOINT: ${{ vars.B2_ENDPOINT }}
+      B2_BUCKET: ${{ vars.B2_BUCKET }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.B2_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.B2_APPLICATION_KEY }}
       # Baked into the main process by electron/build.mjs.
       VITE_SENTRY_DSN: ${{ secrets.VITE_SENTRY_DSN }}
       SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
@@ -660,6 +705,40 @@ jobs:
         run: node scripts/ci/upload-sentry-sourcemaps.mjs electron/dist app:///dist
       - name: Publish Electron bundles and update metadata
         run: node electron/publish-updates.mjs
+  # The bucket serves only the current version of each channel; older version
+  # folders go once every platform has published.
+  prune-update-bucket:
+    name: Prune old update installers
+    needs: [setup-release, electron]
+    if: ${{ needs.setup-release.outputs.skip != 'true' && needs.electron.result == 'success' && vars.B2_BUCKET != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      VERSION: ${{ needs.setup-release.outputs.version }}
+      IS_NIGHTLY: ${{ needs.setup-release.outputs.nightly }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.B2_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.B2_APPLICATION_KEY }}
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+      B2_ENDPOINT: ${{ vars.B2_ENDPOINT }}
+      B2_BUCKET: ${{ vars.B2_BUCKET }}
+    steps:
+      - name: Prune
+        shell: bash
+        run: |
+          set -euo pipefail
+          channel=latest
+          [ "$IS_NIGHTLY" = 'true' ] && channel=nightly
+          export AWS_DEFAULT_REGION="$(sed -E 's#^https://s3\.([^.]+)\..*$#\1#' <<<"$B2_ENDPOINT")"
+          current="$channel/$(jq -rn --arg v "$VERSION" '$v|@uri')/"
+          prefixes="$(aws s3api list-objects-v2 --bucket "$B2_BUCKET" --prefix "$channel/" \
+            --delimiter / --endpoint-url "$B2_ENDPOINT" \
+            --query 'CommonPrefixes[].Prefix' --output text)"
+          for prefix in $prefixes; do
+            [ "$prefix" = None ] && continue
+            [ "$prefix" = "$current" ] && continue
+            aws s3 rm "s3://$B2_BUCKET/$prefix" --recursive --endpoint-url "$B2_ENDPOINT"
+          done
   # Only nightly builds prune: a stable release must never drop a nightly that
   # an update manifest still points at.
   prune-nightlies:

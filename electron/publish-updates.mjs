@@ -2,7 +2,6 @@ import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
-import { repository, server } from '../scripts/lib/github.mjs';
 
 // Use electron-builder's YAML parser.
 const require = createRequire(import.meta.url);
@@ -13,8 +12,13 @@ const { load, dump } = createRequire(builderRequire.resolve('app-builder-lib/pac
 
 const tag = process.env.TAG;
 const version = process.env.VERSION;
-const sha = process.env.SHA;
-if (!tag || !version || !sha) throw new Error('TAG, VERSION and SHA are required');
+const bucket = process.env.B2_BUCKET;
+const endpoint = process.env.B2_ENDPOINT;
+const publicUrl = process.env.B2_PUBLIC_URL?.replace(/\/+$/u, '');
+if (!tag || !version) throw new Error('TAG and VERSION are required');
+if (!bucket || !endpoint || !publicUrl) {
+  throw new Error('B2_BUCKET, B2_ENDPOINT and B2_PUBLIC_URL are required');
+}
 
 const channel = version.includes('-nightly.') ? 'nightly' : 'latest';
 const directory = resolve(process.argv[2] ?? join(import.meta.dirname, 'release'));
@@ -29,17 +33,17 @@ const manifests = files.filter((name) =>
 );
 if (manifests.length === 0) throw new Error(`No ${channel} Electron update manifests found`);
 
-const releaseUrl = `${server}/${repository}/releases/download/${encodeURIComponent(tag)}`;
+// Installers live in a folder per version so the older ones can be dropped.
+const bundleUrl = `${publicUrl}/${channel}/${encodeURIComponent(version)}`;
 const artifactUrl = (value) => {
-  const name = value.startsWith(`${releaseUrl}/`)
-    ? decodeURIComponent(value.slice(releaseUrl.length + 1))
+  const name = value.startsWith(`${bundleUrl}/`)
+    ? decodeURIComponent(value.slice(bundleUrl.length + 1))
     : value;
   if (!artifacts.includes(name))
     throw new Error(`Update manifest references missing artifact: ${name}`);
-  return `${releaseUrl}/${encodeURIComponent(name)}`;
+  return `${bundleUrl}/${encodeURIComponent(name)}`;
 };
 
-// Keep downloads on the versioned release when the channel advances.
 for (const name of manifests) {
   const manifest = load(readFileSync(join(directory, name), 'utf8'));
   if (manifest.version !== version) throw new Error(`Unexpected version in ${name}`);
@@ -48,22 +52,44 @@ for (const name of manifests) {
   writeFileSync(join(directory, name), dump(manifest, { lineWidth: -1, noRefs: true }));
 }
 
-const release = join(import.meta.dirname, '../scripts/ci/github-release.mjs');
-const run = (...args) => execFileSync(process.execPath, [release, ...args], { stdio: 'inherit' });
+const region = /^https:\/\/s3\.([^.]+)\./u.exec(endpoint)?.[1];
+if (!region) throw new Error(`Cannot read the region from B2_ENDPOINT: ${endpoint}`);
+const copy = (file, key, ...options) =>
+  execFileSync(
+    'aws',
+    ['s3', 'cp', file, `s3://${bucket}/${key}`, '--endpoint-url', endpoint, ...options],
+    {
+      stdio: 'inherit',
+      env: {
+        ...process.env,
+        AWS_DEFAULT_REGION: region,
+        AWS_REQUEST_CHECKSUM_CALCULATION: 'when_required',
+        AWS_RESPONSE_CHECKSUM_VALIDATION: 'when_required',
+      },
+    }
+  );
 
 // Upload installers before publishing their manifests.
-run('upload', ...[...artifacts, ...manifests].map((name) => join(directory, name)));
-run(
-  'ensure',
-  '--tag',
-  channel,
-  '--sha',
-  sha,
-  '--prerelease',
-  String(channel === 'nightly'),
-  '--title',
-  channel === 'nightly' ? 'Nightly channel' : 'Latest stable',
-  '--notes',
-  `Electron update metadata for ${version}. Bundles live on the ${tag} release.`
+for (const name of artifacts) {
+  copy(join(directory, name), `${channel}/${version}/${name}`);
+}
+for (const name of manifests) {
+  copy(
+    join(directory, name),
+    `${channel}/${name}`,
+    '--content-type',
+    'text/yaml',
+    '--cache-control',
+    'no-cache'
+  );
+}
+
+// The versioned release keeps the installers for downloading by hand.
+const release = join(import.meta.dirname, '../scripts/ci/github-release.mjs');
+execFileSync(
+  process.execPath,
+  [release, 'upload', ...artifacts.map((name) => join(directory, name))],
+  {
+    stdio: 'inherit',
+  }
 );
-run('upload', '--tag', channel, ...manifests.map((name) => join(directory, name)));

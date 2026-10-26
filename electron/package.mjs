@@ -21,6 +21,11 @@ if (sandboxed) {
   config = 'electron-builder.sandboxed.yml';
   identifier = 'moe.sable.client.sandboxed';
 }
+if (!process.env.VITE_SABLE_UPDATE_BASE_URL) {
+  throw new Error(
+    'VITE_SABLE_UPDATE_BASE_URL is required: it is the update feed baked into the app.'
+  );
+}
 const env = { ...process.env, SABLE_IDENTIFIER: identifier };
 
 execFileSync(process.execPath, [join(here, 'build.mjs'), '--release'], { stdio: 'inherit', env });

@@ -26,10 +26,10 @@ extraResources:
 
 npmRebuild: false
 afterPack: ./after-pack.mjs
-# Generate metadata here; CI uploads it to GitHub.
+# Generate metadata here; CI uploads it to the public update bucket.
 publish:
   provider: generic
-  url: https://github.com/jasonlaguidice/sable/releases/download/${channel}
+  url: ${env.VITE_SABLE_UPDATE_BASE_URL}/${channel}
 
 electronLanguages:
   - bg

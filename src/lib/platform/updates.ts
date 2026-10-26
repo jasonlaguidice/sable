@@ -1,8 +1,6 @@
 import { isTauri } from '@tauri-apps/api/core';
 import { type as osType } from '@tauri-apps/plugin-os';
 
-import { SABLE_UPDATE_MANIFEST_URL } from '#lib/config/links.js';
-
 import { electronBridge } from './electron.js';
 
 export interface AvailableUpdate {
@@ -33,10 +31,20 @@ export function updatePlatform(): 'desktop' | 'mobile' | 'web' {
   return os === 'android' || os === 'ios' ? 'mobile' : 'desktop';
 }
 
+const NIGHTLY_MARKER = '-nightly.';
+
 function versionParts(value: string): number[] | null {
   const parts = value.replace(/^v/u, '').split('-')[0].split('.');
   if (parts.length > 3 || parts.some((part) => !/^\d+$/u.test(part))) return null;
   return [Number(parts[0]), Number(parts[1] || 0), Number(parts[2] || 0)];
+}
+
+/** The build stamp of a nightly such as `2.1.7-nightly.261026160544.abc123`. */
+function nightlyStamp(value: string): number | null {
+  const at = value.indexOf(NIGHTLY_MARKER);
+  if (at < 0) return null;
+  const stamp = value.slice(at + NIGHTLY_MARKER.length).split('.')[0];
+  return /^\d+$/u.test(stamp) ? Number(stamp) : null;
 }
 
 function isNewerVersion(candidate: string, current: string): boolean {
@@ -48,21 +56,36 @@ function isNewerVersion(candidate: string, current: string): boolean {
     const currentPart = currentParts[index] ?? 0;
     if (part !== currentPart) return part > currentPart;
   }
-  return false;
+  const candidateStamp = nightlyStamp(candidate);
+  const currentStamp = nightlyStamp(current);
+  if (candidateStamp !== null && currentStamp !== null) return candidateStamp > currentStamp;
+  // A release outranks the nightlies that lead up to it.
+  return candidateStamp === null && currentStamp !== null;
 }
 
-export async function checkForMobileUpdate(): Promise<boolean> {
-  const current = import.meta.env.VITE_APP_VERSION;
-  if (!current || current === 'dev') return false;
+export interface MobileUpdate {
+  version: string;
+  url: string;
+}
 
-  const response = await fetch(SABLE_UPDATE_MANIFEST_URL, { cache: 'no-store' });
+function manifestUrl(current: string): string {
+  const base = import.meta.env.VITE_SABLE_UPDATE_BASE_URL;
+  if (!base) throw new Error('This build has no update location');
+  const channel = current.includes(NIGHTLY_MARKER) ? 'nightly' : 'latest';
+  return `${base.replace(/\/+$/u, '')}/${channel}/latest.json`;
+}
+
+export async function checkForMobileUpdate(): Promise<MobileUpdate | null> {
+  const current = import.meta.env.VITE_APP_VERSION;
+  if (!current || current === 'dev') return null;
+
+  const response = await fetch(manifestUrl(current), { cache: 'no-store' });
   if (!response.ok) throw new Error(`Update manifest request failed: ${response.status}`);
   const manifest: unknown = await response.json();
-  const latest =
-    typeof manifest === 'object' && manifest !== null && 'version' in manifest
-      ? manifest.version
-      : undefined;
-  return typeof latest === 'string' && isNewerVersion(latest, current);
+  if (typeof manifest !== 'object' || manifest === null) return null;
+  const { version, url } = manifest as { version?: unknown; url?: unknown };
+  if (typeof version !== 'string' || typeof url !== 'string') return null;
+  return isNewerVersion(version, current) ? { version, url } : null;
 }
 let handle: { close: () => Promise<void> } | null = null;
 

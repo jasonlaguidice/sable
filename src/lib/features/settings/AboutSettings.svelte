@@ -11,6 +11,7 @@
   import {
     checkForMobileUpdate,
     checkForUpdate,
+    type MobileUpdate,
     relaunchApp,
     supportsAutoUpdate,
     updatePlatform,
@@ -47,6 +48,7 @@
   let restarting = $state(false);
   let restartFailed = $state(false);
   let checkingForUpdate = $state(false);
+  let mobileUpdate = $state<MobileUpdate | null>(null);
   let updateCheckResult = $state<'available' | 'current' | 'mobile-available' | 'failed' | null>(
     null
   );
@@ -96,12 +98,14 @@
     updateCheckResult = null;
     try {
       const platform = updatePlatform();
+      mobileUpdate = null;
+      if (platform === 'mobile') mobileUpdate = await checkForMobileUpdate();
       const available =
         platform === 'desktop'
           ? Boolean(await checkForUpdate())
           : platform === 'web'
             ? await checkForWebUpdate()
-            : await checkForMobileUpdate();
+            : mobileUpdate !== null;
       updateCheckResult = available
         ? platform === 'mobile'
           ? 'mobile-available'
@@ -260,6 +264,16 @@
       {:else if updateCheckResult === 'mobile-available'}
         <li class="settings-form status" aria-live="polite">
           {i18n.t('settings.aboutMobileUpdateAvailable')}
+          {#if mobileUpdate}
+            <LinkButton
+              href={mobileUpdate.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              size="small"
+            >
+              {i18n.t('settings.aboutMobileUpdateDownload', { version: mobileUpdate.version })}
+            </LinkButton>
+          {/if}
         </li>
       {:else if updateCheckResult === 'failed'}
         <li class="settings-form error" role="alert">

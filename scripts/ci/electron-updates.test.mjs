@@ -29,10 +29,10 @@ const run = promisify(execFile);
 for (const version of ['2.0.3', '2.0.3-nightly.261015175835.07839ca83887']) {
   test(`generates and publishes Electron update metadata for ${version}`, async (t) => {
     const channel = version.includes('-nightly.') ? 'nightly' : 'latest';
+    const bucketUrl = 'https://updates.example/file/sable-fork';
+    process.env.VITE_SABLE_UPDATE_BASE_URL = bucketUrl;
     const tag = channel === 'nightly' ? `nightly-${version}` : `v${version}`;
     const uploads = [];
-    let channelExists = false;
-    let failUploads = false;
     const server = createServer(async (request, response) => {
       try {
         const url = new URL(request.url, 'http://localhost');
@@ -42,26 +42,11 @@ for (const version of ['2.0.3', '2.0.3-nightly.261015175835.07839ca83887']) {
         };
         if (url.pathname.endsWith(`/releases/tags/${tag}`)) {
           send({ id: 1, assets: [] });
-        } else if (url.pathname.endsWith(`/releases/tags/${channel}`)) {
-          send({ id: 2, assets: [] }, channelExists ? 200 : 404);
-        } else if (url.pathname.endsWith('/releases')) {
-          const chunks = [];
-          for await (const chunk of request) chunks.push(chunk);
-          const release = JSON.parse(Buffer.concat(chunks).toString());
-          assert.equal(release.tag_name, channel);
-          assert.equal(release.prerelease, channel === 'nightly');
-          channelExists = true;
-          send({ id: 2, assets: [] }, 201);
-        } else if (/\/releases\/[12]\/assets$/.test(url.pathname)) {
-          if (failUploads) {
-            send({ error: 'Artifact upload failed' }, 500);
-            return;
-          }
+        } else if (url.pathname.endsWith('/releases/1/assets')) {
           // GitHub takes the raw application/octet-stream body, not a form.
           const chunks = [];
           for await (const chunk of request) chunks.push(chunk);
           uploads.push({
-            release: Number(url.pathname.match(/\/releases\/(\d+)/)[1]),
             name: url.searchParams.get('name'),
             body: Buffer.concat(chunks).toString(),
           });
@@ -95,10 +80,7 @@ for (const version of ['2.0.3', '2.0.3-nightly.261015175835.07839ca83887']) {
       const publisher = new PublishManager(info, { publish: 'never' }, new CancellationToken());
       const config = await getAppUpdatePublishConfiguration(packager, null, arch, false);
       assert.equal(config.provider, 'generic');
-      assert.equal(
-        config.url,
-        `https://github.com/jasonlaguidice/sable/releases/download/${channel}`
-      );
+      assert.equal(config.url, `${bucketUrl}/${channel}`);
       const extensions = platform === 'mac' ? ['dmg', 'zip'] : ['AppImage'];
       for (const ext of extensions) {
         const file = join(directory, `Sable Electron-${version}.${ext}`);
@@ -118,47 +100,76 @@ for (const version of ['2.0.3', '2.0.3-nightly.261015175835.07839ca83887']) {
       assert.equal(original.files.length, extensions.length);
       if (platform === 'mac') assert.match(original.path, /\.zip$/);
 
-      const publish = () =>
+      const fakeBin = await mkdtemp(join(tmpdir(), 'sable-fake-aws-'));
+      t.after(() => rm(fakeBin, { recursive: true, force: true }));
+      const calls = join(fakeBin, 'calls.jsonl');
+      const fakeAws = join(fakeBin, 'aws');
+      await writeFile(
+        fakeAws,
+        `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (process.env.FAKE_AWS_FAIL) { console.error('upload failed'); process.exit(1); }
+fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ args, body: fs.readFileSync(args[2], 'utf8'), env: { region: process.env.AWS_DEFAULT_REGION } }) + '\\n');
+`,
+        { mode: 0o755 }
+      );
+      const published = async () =>
+        (await readFile(calls, 'utf8').catch(() => ''))
+          .split('\n')
+          .filter(Boolean)
+          .map((line) => JSON.parse(line));
+      const publish = (extra = {}) =>
         run(process.execPath, [join(electronDir, 'publish-updates.mjs'), directory], {
           env: {
             ...process.env,
+            ...extra,
+            PATH: `${fakeBin}:${process.env.PATH}`,
             GITHUB_API_URL: `${baseUrl}/api`,
             GITHUB_UPLOADS_URL: baseUrl,
             GITHUB_REPOSITORY: 'jasonlaguidice/sable',
             GITHUB_TOKEN: 'test-token',
+            B2_BUCKET: 'sable-fork',
+            B2_ENDPOINT: 'https://s3.us-west-004.backblazeb2.com',
+            B2_PUBLIC_URL: `${bucketUrl}/`,
             TAG: tag,
             VERSION: version,
-            SHA: 'test-revision',
           },
         });
-      const channelUploads = uploads.filter((upload) => upload.release === 2).length;
-      failUploads = true;
-      await assert.rejects(publish(), /failed: 500/);
-      assert.equal(uploads.filter((upload) => upload.release === 2).length, channelUploads);
+      await assert.rejects(publish({ FAKE_AWS_FAIL: '1' }), /upload failed/);
+      assert.deepEqual(await published(), []);
       // Retry after the manifest URLs have been rewritten.
-      failUploads = false;
       await publish();
-      const published = uploads.find((upload) => upload.release === 2 && upload.name === name);
-      const manifest = load(published.body);
+      const calls_ = await published();
+      const keyOf = (call) => call.args[3].slice('s3://sable-fork/'.length);
+      assert.ok(calls_.every((call) => call.env.region === 'us-west-004'));
+      assert.ok(
+        calls_.every((call) => call.args.includes('https://s3.us-west-004.backblazeb2.com'))
+      );
+      const manifestCall = calls_.find((call) => keyOf(call) === `${channel}/${name}`);
+      const manifest = load(manifestCall.body);
       assert.equal(manifest.version, version);
       for (const file of manifest.files) {
         const url = new URL(file.url);
-        assert.ok(url.pathname.startsWith(`/jasonlaguidice/sable/releases/download/${tag}/`));
+        assert.ok(
+          url.pathname.startsWith(`/file/sable-fork/${channel}/${encodeURIComponent(version)}/`)
+        );
         const artifact = decodeURIComponent(url.pathname.split('/').at(-1));
-        const uploaded = uploads.find((upload) => upload.release === 1 && upload.name === artifact);
-        assert.ok(uploads.indexOf(uploaded) < uploads.indexOf(published));
-        assert.equal(file.sha512, createHash('sha512').update(uploaded.body).digest('base64'));
+        const index = calls_.findIndex(
+          (call) => keyOf(call) === `${channel}/${version}/${artifact}`
+        );
+        assert.ok(index >= 0 && index < calls_.indexOf(manifestCall));
+        assert.equal(file.sha512, createHash('sha512').update(calls_[index].body).digest('base64'));
       }
       assert.equal(manifest.path, manifest.files[0].url);
       assert.deepEqual(
         manifest.files.map((file) => file.sha512),
         original.files.map((file) => file.sha512)
       );
+      assert.ok(
+        uploads.some((upload) => extensions.some((ext) => upload.name.endsWith(`.${ext}`)))
+      );
+      assert.ok(uploads.every((upload) => !upload.name.endsWith('.yml')));
     }
-    assert.ok(
-      uploads
-        .filter((upload) => upload.release === 2)
-        .every((upload) => upload.name.endsWith('.yml'))
-    );
   });
 }

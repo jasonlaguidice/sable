@@ -26,37 +26,76 @@ async function load() {
   return import('./updates');
 }
 
+const manifestFetch = (manifest: unknown) => {
+  const fetch = vi.fn().mockResolvedValue({ ok: true, json: () => manifest });
+  vi.stubGlobal('fetch', fetch);
+  return fetch;
+};
+
 test.each(['android', 'ios'])(
-  'mobile checks the release manifest on %s without installing anything',
+  'mobile checks its channel manifest on %s without installing anything',
   async (os) => {
     mocks.osType.mockReturnValue(os);
-    const fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => ({ version: '1.3.0' }),
-    });
-    vi.stubGlobal('fetch', fetch);
+    vi.stubEnv('VITE_SABLE_UPDATE_BASE_URL', 'https://updates.example/file/bucket/');
+    const fetch = manifestFetch({ version: '1.3.0', url: 'https://updates.example/sable.apk' });
 
     const { checkForMobileUpdate, updatePlatform } = await load();
 
     expect(updatePlatform()).toBe('mobile');
-    await expect(checkForMobileUpdate()).resolves.toBe(true);
-    expect(fetch).toHaveBeenCalledWith(
-      expect.stringContaining('/releases/download/latest/latest.json'),
-      { cache: 'no-store' }
-    );
+    await expect(checkForMobileUpdate()).resolves.toEqual({
+      version: '1.3.0',
+      url: 'https://updates.example/sable.apk',
+    });
+    expect(fetch).toHaveBeenCalledWith('https://updates.example/file/bucket/latest/latest.json', {
+      cache: 'no-store',
+    });
   }
 );
 
-test('mobile reports current when the manifest is not newer', async () => {
-  vi.stubGlobal(
-    'fetch',
-    vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => ({ version: '1.2.2' }),
-    })
-  );
+test('mobile reports nothing when the manifest is not newer', async () => {
+  vi.stubEnv('VITE_SABLE_UPDATE_BASE_URL', 'https://updates.example');
+  manifestFetch({ version: '1.2.2', url: 'https://updates.example/sable.apk' });
 
   const { checkForMobileUpdate } = await load();
 
-  await expect(checkForMobileUpdate()).resolves.toBe(false);
+  await expect(checkForMobileUpdate()).resolves.toBeNull();
+});
+
+test('a nightly follows the nightly channel and compares build stamps', async () => {
+  vi.stubEnv('VITE_SABLE_UPDATE_BASE_URL', 'https://updates.example');
+  vi.stubEnv('VITE_APP_VERSION', '2.1.7-nightly.261026060000.aaaaaaaaaaaa');
+  const fetch = manifestFetch({
+    version: '2.1.7-nightly.261026160000.bbbbbbbbbbbb',
+    url: 'https://updates.example/nightly.apk',
+  });
+
+  const { checkForMobileUpdate } = await load();
+
+  await expect(checkForMobileUpdate()).resolves.toMatchObject({
+    version: '2.1.7-nightly.261026160000.bbbbbbbbbbbb',
+  });
+  expect(fetch).toHaveBeenCalledWith('https://updates.example/nightly/latest.json', {
+    cache: 'no-store',
+  });
+});
+
+test('the same nightly build is not an update', async () => {
+  vi.stubEnv('VITE_SABLE_UPDATE_BASE_URL', 'https://updates.example');
+  vi.stubEnv('VITE_APP_VERSION', '2.1.7-nightly.261026160000.bbbbbbbbbbbb');
+  manifestFetch({
+    version: '2.1.7-nightly.261026160000.bbbbbbbbbbbb',
+    url: 'https://updates.example/nightly.apk',
+  });
+
+  const { checkForMobileUpdate } = await load();
+
+  await expect(checkForMobileUpdate()).resolves.toBeNull();
+});
+
+test('a build without an update location cannot check', async () => {
+  vi.stubEnv('VITE_SABLE_UPDATE_BASE_URL', '');
+
+  const { checkForMobileUpdate } = await load();
+
+  await expect(checkForMobileUpdate()).rejects.toThrow('no update location');
 });

@@ -27,6 +27,7 @@ beforeEach(() => {
     platform: 'linux',
     resourcesPath: '/opt/Sable/resources',
   });
+  vi.stubGlobal('__SABLE_UPDATE_BASE_URL__', 'https://updates.example/file/bucket/');
   vi.stubEnv('FLATPAK_ID', '');
   vi.stubEnv('APPIMAGE', '');
   mocks.app.isPackaged = true;
@@ -80,4 +81,19 @@ test('MAS builds do not configure or check for updates', async () => {
   expect(handler).toBeDefined();
   expect(await handler?.[1]({ senderFrame: {} })).toBeNull();
   expect(mocks.checkForUpdates).not.toHaveBeenCalled();
+});
+
+test.each([
+  ['stable', 'https://updates.example/file/bucket/latest/', 'latest'],
+  ['nightly', 'https://updates.example/file/bucket/nightly/', 'nightly'],
+] as const)('the %s channel reads its manifest from the update bucket', (channel, url, folder) => {
+  setUpdateChannel(channel);
+  expect(mocks.setFeedURL).toHaveBeenCalledWith({ provider: 'generic', url, channel: folder });
+});
+
+test('a build without an update location does not update itself', () => {
+  vi.stubGlobal('__SABLE_UPDATE_BASE_URL__', '');
+  expect(supportsAutoUpdate()).toBe(false);
+  setUpdateChannel('stable');
+  expect(mocks.setFeedURL).not.toHaveBeenCalled();
 });

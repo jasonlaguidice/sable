@@ -10,15 +10,20 @@ function notesOf({ releaseNotes }: UpdateInfo): string | undefined {
   return releaseNotes?.map((entry) => entry.note).join('\n') || undefined;
 }
 
-const FEEDS = {
-  stable: 'https://github.com/jasonlaguidice/sable/releases/download/latest/',
-  nightly: 'https://github.com/jasonlaguidice/sable/releases/download/nightly/',
-};
+// Baked in at build time: the public bucket that serves the update manifests.
+declare const __SABLE_UPDATE_BASE_URL__: string;
+
+const FEEDS = { stable: 'latest', nightly: 'nightly' } as const;
 const builtChannel = app.getVersion().includes('-nightly.') ? 'nightly' : 'stable';
+
+function feedUrl(channel: keyof typeof FEEDS): string {
+  return `${__SABLE_UPDATE_BASE_URL__.replace(/\/+$/u, '')}/${FEEDS[channel]}/`;
+}
 
 export function supportsAutoUpdate(): boolean {
   return (
     app.isPackaged &&
+    __SABLE_UPDATE_BASE_URL__ !== '' &&
     !process.mas &&
     !process.env.FLATPAK_ID &&
     (process.platform !== 'linux' ||
@@ -31,7 +36,7 @@ export function setUpdateChannel(channel: keyof typeof FEEDS): void {
   if (!supportsAutoUpdate()) return;
   autoUpdater.setFeedURL({
     provider: 'generic',
-    url: FEEDS[channel],
+    url: feedUrl(channel),
     channel: channel === 'stable' ? 'latest' : 'nightly',
   });
   // Moving from nightly to an older stable is a downgrade to the updater.
