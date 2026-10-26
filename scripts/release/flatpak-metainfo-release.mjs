@@ -1,6 +1,6 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { changelogSection } from '../lib/changelog.mjs';
-import { repository, server } from '../lib/forgejo.mjs';
+import { repository, server } from '../lib/github.mjs';
 import { METAINFO_FILES } from './release-prep.mjs';
 
 const version = process.argv[2];

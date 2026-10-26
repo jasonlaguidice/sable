@@ -3,7 +3,7 @@
 import fc from 'fast-check';
 import MarkdownIt from 'markdown-it';
 import type { Mark, Node as ProseMirrorNode } from 'prosemirror-model';
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 
 import { composerSchema, parseMatrixHtml } from './schema';
 import {
@@ -14,6 +14,10 @@ import {
   serializePlain,
   textDoc,
 } from './serialize';
+
+// Each property replays hundreds of generated documents, which outlasts the 5s default on a
+// shared CI runner.
+vi.setConfig({ testTimeout: 30_000 });
 
 const { strong, em, strike, code, link, spoiler, color, bg_color } = composerSchema.marks;
 const normalizeLink = (url: string): string => new MarkdownIt().normalizeLink(url);

@@ -34,3 +34,6 @@ jobs:
           # are reported as annotations instead of a SARIF upload.
           advanced-security: false
           annotations: true
+          # Low-severity style notes, such as preferring a self-repository action
+          # syntax, would otherwise fail the job.
+          min-severity: medium
