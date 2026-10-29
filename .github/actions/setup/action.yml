@@ -53,7 +53,7 @@ runs:
     - name: Restore WASM bindings
       id: wasm
       if: ${{ inputs.build == 'true' }}
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: src/generated/wasm
         key: wasm-${{ runner.os }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml', '.mise/config.toml', 'scripts/build/build-wasm.mjs') }}
@@ -83,6 +83,15 @@ runs:
       working-directory: ${{ github.workspace }}
       run: pnpm wasm:build
 
+    # The entry goes up as soon as the bindings exist, so a later failing step
+    # does not throw them away.
+    - name: Save WASM bindings
+      if: ${{ inputs.build == 'true' && steps.wasm.outputs.cache-hit != 'true' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: src/generated/wasm
+        key: ${{ steps.wasm.outputs.cache-primary-key }}
+
     - name: Validate error reporting build configuration
       if: ${{ inputs.build == 'true' }}
       shell: bash
@@ -94,6 +103,15 @@ runs:
         : "${SENTRY_ORG:?SENTRY_ORG is required when VITE_SENTRY_DSN is set}"
         : "${SENTRY_PROJECT:?SENTRY_PROJECT is required when VITE_SENTRY_DSN is set}"
         : "${VITE_APP_VERSION:?VITE_APP_VERSION is required when VITE_SENTRY_DSN is set}"
+
+    # vite's buildStart plugin downloads these assets, so a warm cache skips the
+    # download. The Playwright job reaches for the same key.
+    - name: Restore DeepFilterNet assets
+      if: ${{ inputs.build == 'true' }}
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: static/deepfilternet3
+        key: deepfilternet3-${{ hashFiles('scripts/build/fetch-deepfilternet.mjs') }}
 
     # `vite build` rather than `pnpm build`, whose prebuild hook would recompile
     # the bindings the cache just restored.
