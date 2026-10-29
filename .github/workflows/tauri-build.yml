@@ -65,7 +65,7 @@ jobs:
         run: |
           set -euo pipefail
           api="https://api.github.com/repos/$GITHUB_REPOSITORY/releases"
-          releases='[]'
+          nightlies='[]'
           for page in 1 2 3 4 5 6; do
             batch="$(curl --fail --silent --show-error --get \
               --header "Authorization: Bearer $GITHUB_TOKEN" \
@@ -73,11 +73,13 @@ jobs:
               --data-urlencode 'per_page=100' --data-urlencode "page=$page" \
               "$api")"
             if [ -z "$batch" ] || [ "$batch" = '[]' ]; then break; fi
-            releases="$(jq -n --argjson a "$releases" --argjson b "$batch" '$a + $b')"
+            slim="$(printf '%s' "$batch" \
+              | jq '[.[] | select((.tag_name | startswith("nightly-")) and .prerelease)
+                         | {tag_name, created_at}]')"
+            nightlies="$(printf '%s\n%s' "$nightlies" "$slim" | jq -s 'add')"
           done
-          newest="$(printf '%s' "$releases" \
-            | jq -r '[.[] | select((.tag_name | startswith("nightly-")) and .prerelease)]
-                     | sort_by(.created_at) | last // empty | .tag_name')"
+          newest="$(printf '%s' "$nightlies" \
+            | jq -r 'sort_by(.created_at) | last // empty | .tag_name')"
           if [ -z "$newest" ]; then
             echo 'No nightly release yet; building one.'
             exit 0
