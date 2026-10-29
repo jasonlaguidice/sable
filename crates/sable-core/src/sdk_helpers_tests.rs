@@ -170,20 +170,16 @@ async fn persona_mutations_do_not_write_when_the_catalog_read_fails() {
         .mount(server.server())
         .await;
 
-    assert!(
-        core.run(RemoveParams {
-            id: "stale".to_owned()
-        })
-        .await
-        .is_err()
-    );
-    assert!(
-        core.run(ReorderParams {
-            ids: vec!["stale".to_owned()]
-        })
-        .await
-        .is_err()
-    );
+    core.run(RemoveParams {
+        id: "stale".to_owned(),
+    })
+    .await
+    .unwrap_err();
+    core.run(ReorderParams {
+        ids: vec!["stale".to_owned()],
+    })
+    .await
+    .unwrap_err();
 }
 
 #[tokio::test]

@@ -359,6 +359,38 @@ pub fn aggregation_item(
     }
 }
 
+/// The sender's display name and avatar, from the member cache and then from
+/// the state events.
+async fn sender_profile(
+    core: &crate::Core,
+    room: &Room,
+    sender: &UserId,
+) -> (Option<String>, Option<String>) {
+    if let Some(member) = room.get_member_no_sync(sender).await.ok().flatten() {
+        return (
+            member
+                .display_name()
+                .and_then(visible_name)
+                .map(ToOwned::to_owned),
+            member.avatar_url().map(ToString::to_string),
+        );
+    }
+    let content = core
+        .room_state_event_content(
+            room.room_id().to_owned(),
+            "m.room.member".to_owned(),
+            sender.to_string(),
+        )
+        .await
+        .ok()
+        .flatten();
+    let profile = crate::member_look::member_look(content.as_ref(), None);
+    (
+        profile.display_name.and_then(visible_name),
+        profile.avatar_url,
+    )
+}
+
 pub async fn standalone_item(
     core: &crate::Core,
     room: &Room,
@@ -390,31 +422,7 @@ pub async fn standalone_item(
         _ => false,
     };
     let message_profile = per_message_profile(raw.content.as_ref());
-    let (sender_name, sender_avatar) = match room.get_member_no_sync(&sender).await.ok().flatten() {
-        Some(member) => (
-            member
-                .display_name()
-                .and_then(visible_name)
-                .map(ToOwned::to_owned),
-            member.avatar_url().map(ToString::to_string),
-        ),
-        None => {
-            let content = core
-                .room_state_event_content(
-                    room.room_id().to_owned(),
-                    "m.room.member".to_owned(),
-                    sender.to_string(),
-                )
-                .await
-                .ok()
-                .flatten();
-            let profile = crate::member_look::member_look(content.as_ref(), None);
-            (
-                profile.display_name.and_then(visible_name),
-                profile.avatar_url,
-            )
-        }
-    };
+    let (sender_name, sender_avatar) = sender_profile(core, room, &sender).await;
     let original = event
         .raw()
         .deserialize_as_unchecked::<RawFields>()
