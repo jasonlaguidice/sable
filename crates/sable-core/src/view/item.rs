@@ -31,6 +31,7 @@ use crate::protocol::{
 use super::content::{content, raw_formatted_body};
 use super::diff::diff_values;
 use super::forward::{forward_meta, forwarded, original_content};
+use super::media::spoiler_reason;
 use super::previews::{bundled_link_previews, link_previews_removed};
 use super::profile::per_message_profile;
 use super::raw::RawFields;
@@ -89,6 +90,7 @@ impl Highlights {
 struct LocalFields {
     profile: Option<PerMessageProfileView>,
     formatted_body: Option<String>,
+    spoiler: Option<String>,
 }
 
 #[derive(Default)]
@@ -188,8 +190,13 @@ impl LocalContent {
             .map(|content| LocalFields {
                 profile: per_message_profile(Some(&content)),
                 formatted_body: raw_formatted_body(Some(&content)).map(ToOwned::to_owned),
+                spoiler: spoiler_reason(Some(&content)),
             })
-            .filter(|fields| fields.profile.is_some() || fields.formatted_body.is_some());
+            .filter(|fields| {
+                fields.profile.is_some()
+                    || fields.formatted_body.is_some()
+                    || fields.spoiler.is_some()
+            });
         match fields {
             Some(fields) => {
                 self.fields.insert(transaction_id.to_owned(), fields);
@@ -359,38 +366,6 @@ pub fn aggregation_item(
     }
 }
 
-/// The sender's display name and avatar, from the member cache and then from
-/// the state events.
-async fn sender_profile(
-    core: &crate::Core,
-    room: &Room,
-    sender: &UserId,
-) -> (Option<String>, Option<String>) {
-    if let Some(member) = room.get_member_no_sync(sender).await.ok().flatten() {
-        return (
-            member
-                .display_name()
-                .and_then(visible_name)
-                .map(ToOwned::to_owned),
-            member.avatar_url().map(ToString::to_string),
-        );
-    }
-    let content = core
-        .room_state_event_content(
-            room.room_id().to_owned(),
-            "m.room.member".to_owned(),
-            sender.to_string(),
-        )
-        .await
-        .ok()
-        .flatten();
-    let profile = crate::member_look::member_look(content.as_ref(), None);
-    (
-        profile.display_name.and_then(visible_name),
-        profile.avatar_url,
-    )
-}
-
 pub async fn standalone_item(
     core: &crate::Core,
     room: &Room,
@@ -422,7 +397,30 @@ pub async fn standalone_item(
         _ => false,
     };
     let message_profile = per_message_profile(raw.content.as_ref());
-    let (sender_name, sender_avatar) = sender_profile(core, room, &sender).await;
+    let (sender_name, sender_avatar) =
+        if let Some(member) = room.get_member_no_sync(&sender).await.ok().flatten() {
+            (
+                member
+                    .display_name()
+                    .and_then(visible_name)
+                    .map(ToOwned::to_owned),
+                member.avatar_url().map(ToString::to_string),
+            )
+        } else {
+            let content = core
+                .room_state_event_content(
+                    room.room_id().to_owned(),
+                    "m.room.member".to_owned(),
+                    sender.to_string(),
+                )
+                .await
+                .unwrap_or_default();
+            let profile = crate::member_look::member_look(content.as_ref(), None);
+            (
+                profile.display_name.and_then(visible_name),
+                profile.avatar_url,
+            )
+        };
     let original = event
         .raw()
         .deserialize_as_unchecked::<RawFields>()
@@ -433,8 +431,7 @@ pub async fn standalone_item(
             .get_field::<serde_json::Value>("unsigned")
             .ok()
             .flatten()
-            .as_ref()
-            .and_then(bundled_thread_summary)
+            .and_then(|unsigned| bundled_thread_summary(&unsigned))
     });
 
     let mut view_content = content(
@@ -517,6 +514,7 @@ pub fn timeline_item(
                 .and(event.transaction_id())
                 .and_then(|transaction_id| local_content.get(transaction_id));
             raw.echo_formatted_body = local.and_then(|fields| fields.formatted_body.clone());
+            raw.echo_spoiler = local.and_then(|fields| fields.spoiler.clone());
             let message_profile = message_profile(event, &raw, local, local_content);
 
             let mention = mention(event, own_user_id, highlights.holds(&id, event));

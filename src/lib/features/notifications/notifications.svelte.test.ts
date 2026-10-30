@@ -2,7 +2,7 @@
 
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
-import type { NotificationView, RoomListItemView } from '#src/generated/protocol';
+import type { CoreEvent, NotificationView, RoomListItemView } from '#src/generated/protocol';
 
 const mocks = vi.hoisted(() => ({
   retire: vi.fn().mockResolvedValue(undefined),
@@ -47,9 +47,9 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function room(unread: number): RoomListItemView {
+function room(unread: number, roomId = '!room:example.org'): RoomListItemView {
   return withCounts({
-    room_id: '!room:example.org',
+    room_id: roomId,
     state: 'joined',
     unread,
     notifying: unread,
@@ -58,7 +58,10 @@ function room(unread: number): RoomListItemView {
   } as RoomListItemView);
 }
 
-function center(): NotificationCenter {
+function center(
+  open: (roomId: string, eventId: string | null) => void = () => {},
+  subscribeEvents: (listener: (event: CoreEvent) => void) => () => void = () => () => {}
+): NotificationCenter {
   const notifications = new NotificationCenter();
   notifications.start(
     {
@@ -67,12 +70,84 @@ function center(): NotificationCenter {
         push: { ackWebPusher: mocks.ackWebPusher },
         session: { setReadRoom: mocks.setReadRoom },
       },
-      subscribeEvents: () => () => {},
+      subscribeEvents,
     } as unknown as CoreClient,
-    () => {}
+    open
   );
   return notifications;
 }
+
+test('calls post silent system banners even in the open room and close on cancellation or expiry', async () => {
+  vi.useFakeTimers();
+  const close = vi.fn();
+  const show = vi.fn();
+  class BrowserNotification extends EventTarget {
+    static permission = 'granted';
+    constructor(title: string, options: NotificationOptions) {
+      super();
+      show(title, options);
+    }
+    close = close;
+  }
+  vi.stubGlobal('Notification', BrowserNotification);
+  preferences.systemNotifications = true;
+  preferences.notificationContent = true;
+  let emit!: (event: CoreEvent) => void;
+  const notifications = center(
+    () => {},
+    (listener) => {
+      emit = listener;
+      return () => {};
+    }
+  );
+  notifications.readRoom('!room:example.org');
+  const incoming: CoreEvent = {
+    type: 'incoming_call',
+    room_id: '!room:example.org',
+    notification_event_id: '$call',
+    sender: '@bob:example.org',
+    sender_name: 'Bob',
+    room_name: 'Room',
+    ring: true,
+    has_video: false,
+    expires_at_ms: Date.now() + 30000,
+  };
+  emit(incoming);
+  emit(incoming);
+  expect(show).toHaveBeenCalledExactlyOnceWith(
+    'Bob',
+    expect.objectContaining({
+      body: 'Incoming call',
+      silent: true,
+      tag: '@me:example.org !room:example.org:$call',
+    })
+  );
+  expect(mocks.sound).not.toHaveBeenCalled();
+  emit({ type: 'incoming_call_ended', notification_event_id: '$call' });
+  await Promise.resolve();
+  expect(close).toHaveBeenCalledOnce();
+  emit({ ...incoming, notification_event_id: '$next' });
+  await vi.advanceTimersByTimeAsync(30000);
+  expect(close).toHaveBeenCalledTimes(2);
+  notifications.stop();
+});
+
+test('startup removes expired call banners left by background push', async () => {
+  const expired = { data: { call: true, callExpiresAtMs: Date.now() - 1 }, close: vi.fn() };
+  const active = { data: { call: true, callExpiresAtMs: Date.now() + 90000 }, close: vi.fn() };
+  vi.stubGlobal('navigator', {
+    serviceWorker: {
+      getRegistration: () =>
+        Promise.resolve({ getNotifications: () => Promise.resolve([expired, active]) }),
+    },
+  });
+  const notifications = center();
+  await vi.waitFor(() => {
+    expect(expired.close).toHaveBeenCalledOnce();
+  });
+  expect(active.close).not.toHaveBeenCalled();
+  notifications.stop();
+});
 
 test('a room read after it was unread retires its alerts', () => {
   const notifications = center();
@@ -91,6 +166,22 @@ test('a room already read on another device retires a cold notification', () => 
   notifications.retireRead([room(0)]);
 
   expect(mocks.retire).toHaveBeenCalledExactlyOnceWith('@me:example.org', ['!room:example.org']);
+});
+
+test('batched posted alerts retain rooms read before the timer fires', () => {
+  vi.useFakeTimers();
+  const notifications = center();
+
+  notifications.retireRead([room(0, '!one:example.org')]);
+  notifications.retireRead([room(0, '!two:example.org')]);
+  mocks.retireRead.mockClear();
+
+  vi.advanceTimersByTime(1000);
+
+  expect(mocks.retireRead).toHaveBeenCalledExactlyOnceWith('@me:example.org', [
+    '!one:example.org',
+    '!two:example.org',
+  ]);
 });
 
 test('opening a room retires its alerts and tells the core to skip it', () => {
@@ -398,6 +489,44 @@ test('rejecting an invite removes its entry from the SDK non-left room list', ()
 function message(eventId: string): NotificationView {
   return { ...invite(), event_id: eventId, body: 'Hello', noisy: true };
 }
+
+test.each(['browser', 'electron'])(
+  'clicking a %s notification opens its room and message',
+  async (platform) => {
+    const shown: BrowserNotification[] = [];
+    class BrowserNotification extends EventTarget {
+      static permission = 'granted';
+      close = vi.fn();
+      constructor() {
+        super();
+        shown.push(this);
+      }
+    }
+    vi.stubGlobal('Notification', BrowserNotification);
+    const focus = vi.fn();
+    const showWindow = vi.fn();
+    vi.stubGlobal('focus', focus);
+    if (platform === 'electron') vi.stubGlobal('sableElectron', { showWindow });
+    preferences.systemNotifications = true;
+    const open = vi.fn();
+    const notifications = center(open);
+
+    notifications.present(message('$one'));
+    notifications.present({ ...message('$two'), room_id: '!other:example.org' });
+    await vi.waitFor(() => {
+      expect(shown).toHaveLength(2);
+    });
+
+    shown[1].dispatchEvent(new Event('click'));
+
+    expect(showWindow).toHaveBeenCalledTimes(platform === 'electron' ? 1 : 0);
+    expect(focus).toHaveBeenCalledTimes(platform === 'browser' ? 1 : 0);
+    expect(shown[1].close).toHaveBeenCalledOnce();
+    expect(shown[0].close).not.toHaveBeenCalled();
+    expect(open).toHaveBeenCalledExactlyOnceWith('!other:example.org', '$two');
+    notifications.stop();
+  }
+);
 
 test('a message whose rule rings sounds every time, alert standing or not', () => {
   const notifications = center();

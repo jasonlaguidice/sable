@@ -3,7 +3,7 @@ use sable_core::api::push::WebPusherView;
 #[cfg(any(mobile, test))]
 use sable_core::protocol::WebPushKeys;
 use sable_core::protocol::{NotificationView, RpcError};
-use sable_core::ruma::{EventId, owned_room_id, owned_user_id};
+use sable_core::ruma::{EventId, MilliSecondsSinceUnixEpoch, owned_room_id, owned_user_id};
 #[cfg(not(target_os = "android"))]
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -456,6 +456,80 @@ pub async fn show<R: Runtime>(
     show_generic(app, core, view).await;
 }
 
+#[cfg(desktop)]
+pub async fn handle_call<R: Runtime>(
+    app: &AppHandle<R>,
+    core: &sable_core::Core,
+    event: &sable_core::protocol::CoreEvent,
+) {
+    use sable_core::protocol::CoreEvent;
+    match event {
+        CoreEvent::IncomingCall {
+            room_id,
+            notification_event_id,
+            sender,
+            sender_name,
+            ring,
+            expires_at_ms,
+            ..
+        } => {
+            let now = u64::from(MilliSecondsSinceUnixEpoch::now().get());
+            let remaining = expires_at_ms.saturating_sub(now);
+            if !core.notifications_enabled() || remaining == 0 {
+                return;
+            }
+            let id = java_hash(&format!("call:{notification_event_id}"));
+            let title = if core.notification_content() {
+                sender_name.clone().unwrap_or_else(|| sender.to_string())
+            } else {
+                "Sable".to_owned()
+            };
+            let Some(user_id) = core.user_id().await else {
+                return;
+            };
+            let builder = app
+                .notifications()
+                .builder()
+                .id(id)
+                .title(title)
+                .body(if *ring {
+                    "Incoming call"
+                } else {
+                    "Call started"
+                })
+                .silent()
+                .auto_cancel()
+                .extra("user_id", user_id.as_str())
+                .extra("room_id", room_id.as_str());
+            #[cfg(target_os = "linux")]
+            let builder = if let Some(icon) = linux_icon(app) {
+                builder.icon(icon)
+            } else {
+                builder
+            };
+            if let Err(error) = builder.show().await {
+                log::warn!("could not show incoming call: {error}");
+                return;
+            }
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(remaining)).await;
+                remove_posted(&app, vec![id]).await;
+            });
+        }
+        CoreEvent::IncomingCallEnded {
+            notification_event_id,
+        } => {
+            remove_posted(
+                app,
+                vec![java_hash(&format!("call:{notification_event_id}"))],
+            )
+            .await;
+        }
+        _ => {}
+    }
+}
+
 #[cfg(target_os = "android")]
 async fn post_android<R: Runtime>(app: &AppHandle<R>, view: &NotificationView) {
     use tauri_plugin_sable_push::SablePushExt;
@@ -884,13 +958,25 @@ fn registration_gateway<'a>(
 }
 
 #[cfg(mobile)]
-async fn distributor_gateway(
+async fn active_provider<R: Runtime>(app: &AppHandle<R>) -> Option<String> {
+    app.notifications()
+        .push_transport()
+        .await
+        .inspect_err(|error| log::debug!("could not read the push transport: {error}"))
+        .ok()
+        .and_then(|transport| transport.provider)
+}
+
+#[cfg(mobile)]
+async fn distributor_gateway<R: Runtime>(
+    app: &AppHandle<R>,
     core: &Arc<sable_core::Core>,
     registration: &Registration,
     config: &PushConfig,
     server_vapid: Option<&str>,
 ) -> Option<String> {
-    if !asks_distributor_for_gateway(config, registration, server_vapid) {
+    let active = active_provider(app).await;
+    if !asks_distributor_for_gateway(config, registration, server_vapid, active.as_deref()) {
         return None;
     }
     discover_gateway(core, &registration.token).await
@@ -907,8 +993,12 @@ async fn discover_gateway(core: &Arc<sable_core::Core>, endpoint: &str) -> Optio
 }
 
 #[cfg(any(mobile, test))]
-fn prefers_distributor_gateway(config: &PushConfig, registration: &Registration) -> bool {
-    config.provider.as_deref() == Some("unifiedpush")
+fn prefers_distributor_gateway(
+    config: &PushConfig,
+    registration: &Registration,
+    active_provider: Option<&str>,
+) -> bool {
+    (config.provider.as_deref() == Some("unifiedpush") || active_provider == Some("unifiedpush"))
         && !config.gateway_override
         && is_unified_push_endpoint(&registration.token)
 }
@@ -926,9 +1016,10 @@ fn asks_distributor_for_gateway(
     config: &PushConfig,
     registration: &Registration,
     server_vapid: Option<&str>,
+    active_provider: Option<&str>,
 ) -> bool {
     server_vapid.is_none()
-        && (prefers_distributor_gateway(config, registration)
+        && (prefers_distributor_gateway(config, registration, active_provider)
             || is_direct_unified_push(registration, config))
 }
 
@@ -977,7 +1068,8 @@ async fn register_with_distributor<R: Runtime>(
         server_vapid.map_or_else(|| config.vapid_key.clone(), str::to_owned),
     ))
     .await?;
-    let Some(gateway) = distributor_gateway(core, &registration, config, server_vapid).await else {
+    let Some(gateway) = distributor_gateway(app, core, &registration, config, server_vapid).await
+    else {
         return Ok((registration, None));
     };
     Ok((without_keys(register(None).await?), Some(gateway)))
@@ -994,6 +1086,12 @@ pub async fn register_push<R: Runtime>(
     config: PushConfig,
 ) -> Result<(), PushRegistrationError> {
     use sable_core::api::push::{PusherView, SetPusherParams, WebPusherSupportParams};
+    // The extension fetches the event itself, so the gateway never needs its text.
+    #[cfg(target_os = "ios")]
+    let config = PushConfig {
+        event_id_only: true,
+        ..config
+    };
     let _guard = PUSH_REGISTRATION_LOCK.lock().await;
     let root = push_store(app).map_err(|_| PushRegistrationError::Ledger)?;
     let (Some(user_id), Some(device_id)) = (config.user_id.clone(), config.device_id.clone())
@@ -1266,7 +1364,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_chosen_unifiedpush_distributor_offers_its_gateway() {
+    fn only_an_installed_unifiedpush_distributor_offers_its_gateway() {
         let mut config: super::PushConfig = serde_json::from_value(serde_json::json!({
             "gateway_url": "https://sygnal.example/_matrix/push/v1/notify",
             "vapid_key": "key", "web_app_id": "web", "event_id_only": true,
@@ -1278,14 +1376,45 @@ mod tests {
             p256dh: Some("key".to_owned()),
             auth: Some("auth".to_owned()),
         };
-        assert!(super::prefers_distributor_gateway(&config, &registration));
+        assert!(super::prefers_distributor_gateway(
+            &config,
+            &registration,
+            None
+        ));
         config.provider = Some("embedded".to_owned());
-        assert!(!super::prefers_distributor_gateway(&config, &registration));
+        assert!(!super::prefers_distributor_gateway(
+            &config,
+            &registration,
+            None
+        ));
         config.provider = Some("auto".to_owned());
-        assert!(!super::prefers_distributor_gateway(&config, &registration));
+        assert!(!super::prefers_distributor_gateway(
+            &config,
+            &registration,
+            None
+        ));
+        assert!(!super::prefers_distributor_gateway(
+            &config,
+            &registration,
+            Some("fcm")
+        ));
+        assert!(!super::prefers_distributor_gateway(
+            &config,
+            &registration,
+            Some("embedded")
+        ));
+        assert!(super::prefers_distributor_gateway(
+            &config,
+            &registration,
+            Some("unifiedpush")
+        ));
         config.provider = Some("unifiedpush".to_owned());
         config.gateway_override = true;
-        assert!(!super::prefers_distributor_gateway(&config, &registration));
+        assert!(!super::prefers_distributor_gateway(
+            &config,
+            &registration,
+            None
+        ));
     }
 
     #[test]
@@ -1304,17 +1433,20 @@ mod tests {
         assert!(super::asks_distributor_for_gateway(
             &config,
             &registration,
+            None,
             None
         ));
         assert!(!super::asks_distributor_for_gateway(
             &config,
             &registration,
-            Some("server-key")
+            Some("server-key"),
+            None
         ));
         config.provider = Some("embedded".to_owned());
         assert!(!super::asks_distributor_for_gateway(
             &config,
             &registration,
+            None,
             None
         ));
 

@@ -3,6 +3,8 @@
 
   import { useCoreClient } from '#lib/core/context.js';
   import TooltipProvider from '#lib/ui/primitives/TooltipProvider.svelte';
+  import MediaViewer from '#lib/ui/media/MediaViewer.svelte';
+  import { mediaViewerState } from '#lib/ui/media/media-viewer-state.svelte.js';
 
   import MergedRoomPage from './MergedRoomPage.svelte';
   import { EventItems, provideEventItems } from './messages/event-items.svelte.js';
@@ -13,7 +15,6 @@
     provideRoomMediaPreviews,
     RoomMediaPreviews,
   } from './media/room-media-previews.svelte.js';
-  import { provideMediaViewerOpener } from './media/media-viewer-opener.svelte.js';
   import { provideSenderRoles } from './members/sender-roles.js';
   import { RoomAbbreviations, provideRoomAbbreviations } from './room-abbreviations.svelte.js';
   import { RoomCosmetics, provideRoomCosmetics } from '#lib/rooms/room-cosmetics.svelte.js';
@@ -30,7 +31,6 @@
   provideRoomScopes(roomScopes);
   provideRoomCosmetics(new RoomCosmetics(core));
   provideRoomMediaPreviews(new RoomMediaPreviews(() => null));
-  provideMediaViewerOpener(() => {});
   provideRoomAbbreviations(new RoomAbbreviations(core.rpc));
   provideSenderRoles(() => null);
 
@@ -42,4 +42,7 @@
 <TooltipProvider>
   <MergedRoomPage {mergeId} />
   <MessageContextMenu menu={messageMenu} />
+  {#if mediaViewerState.eventId}
+    <MediaViewer />
+  {/if}
 </TooltipProvider>

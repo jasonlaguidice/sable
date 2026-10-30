@@ -195,7 +195,7 @@
     active = true,
     scrollLocked = false,
     nearLatest = $bindable(true),
-    /* eslint-disable-next-line no-useless-assignment, @typescript-eslint/no-unused-vars */
+    /* eslint-disable-next-line no-useless-assignment */
     followingLive = $bindable(false),
     typingUsers = [],
     footTrailing,
@@ -631,11 +631,11 @@
       timeline.readMarkerEventId
     );
     const landingPending = landingEventId !== null && onRequestUnread !== undefined;
-    if (
-      !entries.some(({ value }) => value.item.content.kind === 'read_marker') &&
-      !entryFor(landingEventId) &&
-      !landingPending
-    ) {
+    const markerEntry = () =>
+      unread.active
+        ? entries.find(({ value }) => value.item.content.kind === 'read_marker')
+        : undefined;
+    if (!markerEntry() && !entryFor(landingEventId) && !landingPending) {
       revealed = true;
     }
     await initializingUnread;
@@ -650,7 +650,7 @@
       return;
     }
     const landingEntry = () => entryFor(landingEventId);
-    const unreadEntry = entries.find(({ value }) => value.item.content.kind === 'read_marker');
+    const unreadEntry = markerEntry();
     if (!unreadEntry && !landingEntry() && !landingPending) revealed = true;
     filling = true;
     try {
@@ -806,6 +806,8 @@
     root = false
   ): Promise<boolean> {
     if (!onRequestUnread) return false;
+    // The subscription already tried this context and kept its live snapshot.
+    if (timeline.mode.kind === 'live' && timeline.readMarkerEventId === target) return false;
     switchingToUnread = true;
     try {
       await onRequestUnread(target);
@@ -1110,9 +1112,13 @@
 />
 
 {#if timeline.error && !emptyFailure}
-  <Alert class="timeline-error" variant="critical" role="alert"
-    >{i18n.t('timeline.loadFailed')}</Alert
-  >
+  <Alert class="timeline-error" variant="critical" role="alert">
+    {i18n.t('timeline.loadFailed')}
+    {#if onRetryLoad}
+      <Button type="button" onclick={() => void onRetryLoad?.()}>{i18n.t('common.tryAgain')}</Button
+      >
+    {/if}
+  </Alert>
 {/if}
 {#if resumeFailed}
   <Alert variant="critical" role="alert">

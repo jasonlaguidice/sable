@@ -287,7 +287,7 @@ test('a reply notifies the author it answers', async () => {
   expect(sendMessage).toHaveBeenCalledWith(
     ROOM,
     'sure',
-    expect.objectContaining({ inReplyTo: '$one:example.org', silentReply: false })
+    expect.objectContaining({ in_reply_to: '$one:example.org', silent_reply: false })
   );
 });
 
@@ -333,7 +333,7 @@ test('muting the reply stops the mention', async () => {
   expect(sendMessage).toHaveBeenCalledWith(
     ROOM,
     'sure',
-    expect.objectContaining({ silentReply: true })
+    expect.objectContaining({ silent_reply: true })
   );
 });
 
@@ -367,7 +367,7 @@ test.each([
     );
     const { conversation } = fixture;
     const file = new File(['picture'], 'picture.png', { type: 'image/png' });
-    const mentions = { userIds: ['@bea:example.org'], room: false };
+    const mentions = { user_ids: ['@bea:example.org'], room: false };
 
     for (const kind of ['attachment', 'gallery', 'gif', 'location'] as const) {
       conversation.reply('$one:example.org');
@@ -537,7 +537,7 @@ test('a reply to an earlier version targets the edit and quotes its text', async
   expect(sendMessage).toHaveBeenCalledWith(
     ROOM,
     'typo',
-    expect.objectContaining({ inReplyTo: '$edit:example.org' })
+    expect.objectContaining({ in_reply_to: '$edit:example.org' })
   );
 });
 
@@ -554,7 +554,7 @@ test('editing a pending message uses its transaction ID', async () => {
     ROOM,
     null,
     'corrected',
-    expect.objectContaining({ transactionId: 'transaction-1' })
+    expect.objectContaining({ transaction_id: 'transaction-1' })
   );
 });
 
@@ -586,7 +586,7 @@ test('editing a file caption replaces the caption and keeps the attachment', asy
     ROOM,
     '$file',
     'the new code',
-    expect.objectContaining({ mediaCaption: true })
+    expect.objectContaining({ media_caption: true })
   );
 });
 
@@ -724,7 +724,7 @@ test('a pending edit follows its stable timeline ID after sync drops the transac
     ROOM,
     '$sent',
     'corrected',
-    expect.objectContaining({ transactionId: null })
+    expect.objectContaining({ transaction_id: null })
   );
 });
 
@@ -747,7 +747,7 @@ test('an empty caption edit keeps the attachment', async () => {
     ROOM,
     '$image',
     '',
-    expect.objectContaining({ mediaCaption: true })
+    expect.objectContaining({ media_caption: true })
   );
 });
 
@@ -766,6 +766,11 @@ function proxying() {
         pluralkit: null,
         last_used: null,
         alternate_avatars: null,
+        biography: null,
+        banner_url: null,
+        is_animal: null,
+        has_animal: null,
+        animal_need: null,
       },
     ],
   });
@@ -821,6 +826,11 @@ test('personas off in a room ignore the selection and proxy triggers', async () 
     pluralkit: null,
     last_used: null,
     alternate_avatars: null,
+    biography: null,
+    banner_url: null,
+    is_animal: null,
+    has_animal: null,
+    animal_need: null,
   };
   const select = vi.fn(() => Promise.resolve());
   const { conversation, sendMessage } = setup([], '@kris:example.org', {
@@ -1068,28 +1078,39 @@ test('a dismissed link is not previewed and the dismissal is spent by the send',
   setPreference('encryptedUrlPreviews', true);
   const fixture = setup([], '@kris:example.org');
   fixture.conversation.dismissPreview('https://a.example/');
-  await fixture.conversation.sendMessage(ROOM, 'a b', LINKS);
+  await fixture.conversation.sendMessage(ROOM, 'https://a.example/ https://b.example/', LINKS);
 
   expect(fixture.urlPreview).toHaveBeenCalledTimes(1);
   expect(fixture.urlPreview).toHaveBeenCalledWith({ url: 'https://b.example/', service: null });
   expect(fixture.sendMessage.mock.calls[0]?.[2]).toMatchObject({
-    noLinkPreviews: false,
+    link_previews: [expect.objectContaining({ url: 'https://b.example/', title: null })],
+    no_link_previews: false,
   });
   expect(fixture.conversation.dismissedPreviews).toEqual([]);
 });
 
-test('dismissing every link sends an explicit opt-out', async () => {
+test.each([false, true])(
+  'dismissing every link sends an opt-out with generation=%s',
+  async (enabled) => {
+    setPreference('encryptedUrlPreviews', enabled);
+    const fixture = setup([], '@kris:example.org');
+    fixture.conversation.dismissPreview('https://a.example/');
+    fixture.conversation.dismissPreview('https://b.example/');
+    await fixture.conversation.sendMessage(ROOM, 'https://a.example/ https://b.example/', LINKS);
+
+    expect(fixture.urlPreview).not.toHaveBeenCalled();
+    expect(fixture.sendMessage.mock.calls[0]?.[2]).toMatchObject({
+      link_previews: [],
+      no_link_previews: true,
+    });
+  }
+);
+
+test('does not fetch previews for URLs absent from the body', async () => {
   setPreference('encryptedUrlPreviews', true);
   const fixture = setup([], '@kris:example.org');
-  fixture.conversation.dismissPreview('https://a.example/');
-  fixture.conversation.dismissPreview('https://b.example/');
   await fixture.conversation.sendMessage(ROOM, 'a b', LINKS);
-
   expect(fixture.urlPreview).not.toHaveBeenCalled();
-  expect(fixture.sendMessage.mock.calls[0]?.[2]).toMatchObject({
-    linkPreviews: [],
-    noLinkPreviews: true,
-  });
 });
 
 test.each([false, true])(
@@ -1106,6 +1127,11 @@ test.each([false, true])(
       pluralkit: null,
       last_used: null,
       alternate_avatars: null,
+      biography: null,
+      banner_url: null,
+      is_animal: null,
+      has_animal: null,
+      animal_need: null,
     };
     const h = setup([], '@kris:example.org', {
       personas: [persona],

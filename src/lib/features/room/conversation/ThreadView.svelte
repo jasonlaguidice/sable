@@ -6,6 +6,7 @@
   import BackIcon from 'phosphor-svelte/lib/CaretLeftIcon';
 
   import { page } from '$app/state';
+  import { readText, writeText } from '#lib/platform/local-json.js';
   import { useCoreClient } from '#lib/core/context.js';
   import { personaSpaces } from '#lib/features/composer/persona-spaces.js';
   import { readReceiptIsPrivate } from '#lib/settings/preferences.svelte.js';
@@ -22,8 +23,8 @@
   import ConversationComposer from './ConversationComposer.svelte';
   import InlineEdit from './InlineEdit.svelte';
   import { Conversation } from './conversation.svelte.js';
-  import { timelineMediaItems } from '../media/media-items.js';
-  import MediaViewer from '../media/MediaViewer.svelte';
+  import { timelineMediaItems } from '#lib/ui/media/media-items.js';
+  import { mediaViewerState } from '#lib/ui/media/media-viewer-state.svelte.js';
   import { replyPreviewBody } from '../messages/reply-preview.js';
   import TimelineList from '../timeline/TimelineList.svelte';
   import {
@@ -80,13 +81,12 @@
   let timelineList = $state<TimelineList>();
   let panel = $state<HTMLElement>();
   const widthStorageKey = 'sable-thread-panel-width';
-  const storedWidth = Number.parseFloat(localStorage.getItem(widthStorageKey) ?? '');
+  const storedWidth = Number.parseFloat(readText(widthStorageKey) ?? '');
   let width = $state(Number.isFinite(storedWidth) ? clampThreadPanelWidth(storedWidth) : 27.5);
   const swipe = new SwipeBack({
     width: () => panel?.clientWidth ?? 0,
     onDismiss: () => onClose(),
   });
-  let mediaEventId = $state<string | null>(null);
 
   const core = useCoreClient();
   const personas = usePersonaStore();
@@ -245,7 +245,7 @@
           Number.parseFloat(getComputedStyle(document.documentElement).fontSize)
         )}
       onResize={(next) => (width = clampThreadPanelWidth(next))}
-      onCommit={() => localStorage.setItem(widthStorageKey, String(width))}
+      onCommit={() => writeText(widthStorageKey, String(width))}
     />
   {/if}
 
@@ -261,7 +261,7 @@
     {timeline}
     {focusEventId}
     threadRootId={rootEventId}
-    onRetryLoad={() => timeline.startThread(roomId, rootEventId)}
+    onRetryLoad={() => timeline.retry()}
     onJumpToLive={timeline.mode.kind === 'focused' ? () => void returnToThread() : undefined}
     {roomId}
     {members}
@@ -274,7 +274,10 @@
     {onMatrixLink}
     onMentionUser={(userId, name) => composer?.insertMention(userId, name)}
     {onCopyLink}
-    onOpenMedia={(eventId) => (mediaEventId = eventId)}
+    onOpenMedia={(eventId) =>
+      mediaViewerState.openPanel(timelineMediaItems(timeline.items), eventId, (target) => {
+        timelineList?.jumpToEvent(target);
+      })}
     onRequestHistory={requestHistory}
     onRequestFuture={requestFuture}
     onRead={markRead}
@@ -307,13 +310,6 @@
     />
   </div>
 </section>
-{#if mediaEventId}
-  <MediaViewer
-    items={timelineMediaItems(timeline.items)}
-    selectedEventId={mediaEventId}
-    onClose={() => (mediaEventId = null)}
-  />
-{/if}
 
 <style>
   .thread-view {

@@ -74,7 +74,6 @@
   import {
     draftsDocumentFor,
     mergedRoomsDocument,
-    recentEmojiDocument,
     settingsDocument,
     workspaceDocument,
   } from '#lib/settings/sync-documents.js';
@@ -111,9 +110,10 @@
     screenVolumeKey,
   } from '#lib/features/call/participant-volumes.svelte.js';
   import {
+    boundServerIdentity,
+    currentServerUser,
     forgetPushSessions,
     PUSH_ACTIVATION_TTL_MS,
-    putActiveAt,
     putPushContentPolicy,
     putRoomModes,
     RoomNameWriter,
@@ -138,6 +138,7 @@
   import { hasUnread } from '#lib/rooms/unread.js';
   import { visibleRoomOrder } from '#lib/features/sidebar/visible-rooms.svelte.js';
   import { playSound, type NotificationSound } from '#lib/features/notifications/sound.js';
+  import MediaViewerHost from '#lib/ui/media/MediaViewerHost.svelte';
 
   interface Props {
     children: Snippet;
@@ -327,7 +328,6 @@
     settingsDocument,
     workspaceDocument(spaceSidebar),
     draftsDocumentFor(core.session?.account_id ?? ''),
-    recentEmojiDocument,
     mergedRoomsDocument,
   ]);
 
@@ -564,28 +564,41 @@
     const presence = preferences.sendPresence ? preferences.presence : 'offline';
     const away = presence === 'online' && (!active || idle);
     const status = preferences.sendPresence && message ? message : null;
-    // Other devices stay quiet while this one reports online.
-    const delay =
-      away && !idle && quietWhenActiveElsewhere
-        ? Number(preferences.pushInactiveTimeout) * 60_000
-        : PRESENCE_SETTLE_MS;
     const timer = setTimeout(() => {
       void core.rpc.account
         .setPresence({ presence: away ? 'unavailable' : presence, status_message: status })
         .catch((error: unknown) => {
           console.debug('[sable presence] presence not sent', error);
         });
-    }, delay);
+    }, PRESENCE_SETTLE_MS);
     return () => clearTimeout(timer);
   });
 
   $effect(() => {
-    if (!active) return;
-    void putActiveAt(Date.now());
-    const timer = setInterval(() => void putActiveAt(Date.now()), ACTIVE_AT_INTERVAL_MS);
+    void core.accountRevision;
+    const accountId = core.session?.account_id;
+    if (core.status !== 'ready' || !accountId) return;
+
+    const write = (isActive: boolean): void => {
+      deviceActivityWritten = isActive;
+      void core.rpc.account.setDeviceActivity({ active: isActive }).catch((error: unknown) => {
+        console.warn('[sable activity] device activity not written', error);
+      });
+    };
+    if (preferences.pushInactiveTimeout === 'off') {
+      if (deviceActivityWritten) write(false);
+      return;
+    }
+    if (active && !idle) {
+      write(true);
+      const timer = setInterval(() => write(true), DEVICE_ACTIVITY_INTERVAL_MS);
+      return () => clearInterval(timer);
+    }
+
+    const delay = !active && !idle ? Number(preferences.pushInactiveTimeout) * 60_000 : 0;
+    const timer = setTimeout(() => write(false), delay);
     return () => {
-      clearInterval(timer);
-      void putActiveAt(Date.now());
+      clearTimeout(timer);
     };
   });
 
@@ -594,6 +607,7 @@
   $effect(() => {
     void core.accountRevision;
     void pushDeviceName;
+    void preferences.richPushPayloads;
     if (core.status !== 'ready') return;
     void unregisterVoipPusher(core);
 
@@ -812,11 +826,32 @@
     if (!('serviceWorker' in navigator)) return stop;
 
     const off = on(navigator.serviceWorker, 'message', (event) => {
-      const message = (event as MessageEvent).data as
-        | { type?: string; text?: string; files?: File[] }
+      const workerMessage = event as MessageEvent;
+      const message = workerMessage.data as
+        | { type?: string; serverUserId?: string | null; text?: string; files?: File[] }
         | undefined;
-      if (message?.type === 'sable:share')
-        shareInbox.accept(message.text ?? '', message.files ?? []);
+      if (message?.type === 'sable:server-user') {
+        workerMessage.ports[0]?.postMessage(boundServerIdentity());
+      } else if (
+        message?.type === 'sable:share' &&
+        (!import.meta.env.VITE_SABLE_SERVER_URL ||
+          (message.serverUserId && message.serverUserId === boundServerIdentity()))
+      ) {
+        if (!import.meta.env.VITE_SABLE_SERVER_URL) {
+          shareInbox.accept(message.text ?? '', message.files ?? []);
+        } else {
+          void currentServerUser()
+            .then((identity) => {
+              if (identity === message.serverUserId && identity === boundServerIdentity()) {
+                shareInbox.accept(message.text ?? '', message.files ?? []);
+              }
+            })
+            .catch((error: unknown) => {
+              console.warn('[sable share] shared content could not be verified', error);
+              toasts.error(i18n.t('errors.actionFailed'));
+            });
+        }
+      }
     });
     navigator.serviceWorker.controller?.postMessage({ type: 'sable:share-take' });
 
@@ -899,7 +934,8 @@
 
   const NOTIFIED_ROOM_WAIT_MS = 10_000;
   const PRESENCE_SETTLE_MS = 2_000;
-  const ACTIVE_AT_INTERVAL_MS = 30_000;
+  const DEVICE_ACTIVITY_INTERVAL_MS = 60_000;
+  let deviceActivityWritten = false;
 
   $effect(() => {
     const accountId = core.session?.account_id;
@@ -935,9 +971,7 @@
   let documentVisible = $derived(windowActivity.visible);
   let active = $derived(windowActivity.active);
   let idle = $derived(windowActivity.idle);
-  let quietWhenActiveElsewhere = $derived(
-    preferences.sendPresence && preferences.pushInactiveTimeout !== 'off'
-  );
+  let quietWhenActiveElsewhere = $derived(preferences.pushInactiveTimeout !== 'off');
 
   $effect(() => {
     roomList.setPresentationActive(active);
@@ -1150,6 +1184,7 @@
     <AppShell>
       {@render children()}
     </AppShell>
+    <MediaViewerHost />
     {#if preferences.callScreenPreview && callSession.active && callSession.views === 0 && callSession.rooms.length > 0}
       {#await import('#lib/features/call/ScreenSharePreview.svelte') then { default: ScreenSharePreview }}
         <ScreenSharePreview

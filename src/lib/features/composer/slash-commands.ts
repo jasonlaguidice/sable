@@ -2,6 +2,7 @@ import type {
   MemberView,
   MessageKind,
   PerMessageProfileView,
+  PersonaView,
   SlashInvocation,
   Rpc,
 } from '#src/generated/protocol';
@@ -235,19 +236,26 @@ async function addPersona(
   const avatar = persona.avatar ?? existing?.avatar_url ?? null;
   if (avatar !== null && !MXC_URI.test(avatar)) return usageError(name);
 
+  const next = {
+    id,
+    display_name: persona.name ?? existing?.display_name ?? id,
+    avatar_url: avatar,
+    pronouns: existing?.pronouns ?? [],
+    color_on_light: existing?.color_on_light ?? null,
+    color_on_dark: existing?.color_on_dark ?? null,
+    triggers: existing?.triggers ?? [],
+    pluralkit: existing?.pluralkit ?? null,
+    last_used: existing?.last_used ?? null,
+    alternate_avatars: existing?.alternate_avatars ?? null,
+    biography: existing?.biography ?? null,
+    banner_url: existing?.banner_url ?? null,
+    is_animal: existing?.is_animal ?? null,
+    has_animal: existing?.has_animal ?? null,
+    animal_need: existing?.animal_need ?? null,
+  } satisfies PersonaView;
   await rpc.personas.save({
-    persona: {
-      id,
-      display_name: persona.name ?? existing?.display_name ?? id,
-      avatar_url: avatar,
-      pronouns: existing?.pronouns ?? [],
-      color_on_light: existing?.color_on_light ?? null,
-      color_on_dark: existing?.color_on_dark ?? null,
-      triggers: existing?.triggers ?? [],
-      pluralkit: existing?.pluralkit ?? null,
-      last_used: existing?.last_used ?? null,
-      alternate_avatars: existing?.alternate_avatars ?? null,
-    },
+    persona: next,
+    base_persona: existing ?? next,
     previous_id: existing ? id : null,
   });
   return DONE;
@@ -274,6 +282,7 @@ async function addPersonaProxy(
         },
       ],
     },
+    base_persona: persona,
     previous_id: proxy.id,
   });
   return DONE;

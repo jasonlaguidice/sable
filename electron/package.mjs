@@ -26,7 +26,7 @@ if (!process.env.VITE_SABLE_UPDATE_BASE_URL) {
     'VITE_SABLE_UPDATE_BASE_URL is required: it is the update feed baked into the app.'
   );
 }
-const env = { ...process.env, SABLE_IDENTIFIER: identifier };
+const env = { ...process.env, VITE_APP_VERSION: version, SABLE_IDENTIFIER: identifier };
 
 execFileSync(process.execPath, [join(here, 'build.mjs'), '--release'], { stdio: 'inherit', env });
 execFileSync(

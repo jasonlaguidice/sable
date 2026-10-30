@@ -19,11 +19,6 @@ import {
 import { mergedRooms, parseMerges } from '#lib/rooms/merged-rooms.svelte.js';
 import { adoptQuietRooms, parseQuietRooms, quietRooms } from '#lib/rooms/quiet-rooms.svelte.js';
 import { parseShortcodes, readRecent, writeRecent } from '#lib/emoji/recent-packs.svelte.js';
-import {
-  adoptRecentReactions,
-  parseRecentReactions,
-  recentReactionEntries,
-} from '#lib/emoji/recents.svelte.js';
 import type { SpaceSidebar } from '#lib/spaces/sidebar-layout.svelte.js';
 
 import type { SyncedDocument } from './account-sync.svelte.js';
@@ -39,7 +34,6 @@ import { v1SettingsFallback, v1WorkspaceFallback } from '#lib/migrations/v1/docu
 
 export const WORKSPACE_ACCOUNT_DATA_TYPE = 'moe.sable.next.workspace';
 export const DRAFTS_ACCOUNT_DATA_TYPE = 'moe.sable.next.drafts';
-export const RECENT_EMOJI_ACCOUNT_DATA_TYPE = 'm.recent_emoji';
 export const MERGED_ROOMS_ACCOUNT_DATA_TYPE = 'org.shadowdrake.merged_rooms';
 
 const DOCUMENT_VERSION = 1;
@@ -158,23 +152,6 @@ export const mergedRoomsDocument: SyncedDocument = {
     if (body === null) return Object.keys(mergedRooms.merges).length === 0;
 
     mergedRooms.replace(parseMerges(body.merges));
-    return true;
-  },
-};
-
-export const recentEmojiDocument: SyncedDocument = {
-  eventType: RECENT_EMOJI_ACCOUNT_DATA_TYPE,
-  // Gated on the optional "Sync settings across devices" preference.
-  enabled: () => preferences.settingsSync,
-
-  snapshot: () => ({ content: { recent_emoji: recentReactionEntries() } }),
-
-  adopt(content) {
-    if (content === null || typeof content !== 'object' || Array.isArray(content)) {
-      return recentReactionEntries().length === 0;
-    }
-
-    adoptRecentReactions(parseRecentReactions((content as Record<string, unknown>).recent_emoji));
     return true;
   },
 };

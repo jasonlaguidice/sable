@@ -24,7 +24,9 @@ use crate::{
         RenameDeviceParams, ResetIdentityParams,
     },
     api::packs::{ListAllParams, ListOk, ListParams},
-    api::spaces::{AddParams, SetChildOrderParams, SetChildSuggestedParams, SetSidebarParams},
+    api::spaces::{
+        AddParams, SetChildOrderParams, SetChildSuggestedParams, SetSidebarParams, SidebarParams,
+    },
     api::timeline::{
         SubscribeOk, SubscribeParams, SubscribeRoomListOk, SubscribeRoomListParams,
         UnsubscribeParams,
@@ -36,6 +38,151 @@ use crate::{
 
 async fn core(server: &MatrixMockServer, client: matrix_sdk::Client) -> Arc<Core> {
     core_with_events(server, client).await.0
+}
+
+#[tokio::test]
+async fn preview_thumbnails_are_reuploaded_and_encrypted_for_encrypted_rooms() {
+    use matrix_sdk::ruma::events::room::EncryptedFile;
+
+    for encrypted in [false, true] {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!preview:example.org");
+        server.sync_joined_room(&client, room_id).await;
+        server
+            .mock_authenticated_media_config()
+            .ok_default()
+            .mount()
+            .await;
+        if encrypted {
+            server
+                .mock_room_state_encryption()
+                .encrypted()
+                .mount()
+                .await;
+        } else {
+            server.mock_room_state_encryption().plain().mount().await;
+        }
+        let bytes = b"preview thumbnail";
+        Mock::given(method("GET"))
+            .and(path(
+                "/_matrix/client/v1/media/download/example.org/temporary",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
+            .expect(1)
+            .mount(server.server())
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_matrix/media/v3/upload"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "content_uri": "mxc://example.org/persistent",
+            })))
+            .expect(1)
+            .mount(server.server())
+            .await;
+        let core = core(&server, client).await;
+        let preview = crate::link_previews::url_preview("https://example.org".to_owned(), &json!({
+            "og:title": "Example", "og:image": "mxc://example.org/temporary", "og:image:type": "image/png",
+        })).unwrap();
+        let previews = [preview];
+        let images = core
+            .prepare_preview_images(&room_id.to_owned(), &previews)
+            .await;
+        let bundles =
+            crate::link_previews::bundled_link_previews(&previews, &images, true).unwrap();
+        let legacy =
+            crate::link_previews::bundled_link_previews(&previews, &images, false).unwrap();
+        let requests = server.server().received_requests().await.unwrap();
+        let upload = requests
+            .iter()
+            .find(|request| request.url.path() == "/_matrix/media/v3/upload")
+            .unwrap();
+        if encrypted {
+            assert!(bundles[0].get("og:image").is_none());
+            assert!(legacy[0].get("og:image").is_none());
+            assert_eq!(
+                legacy[0]["beeper:image:encryption"],
+                bundles[0]["matrix:image:encrypted"]
+            );
+            assert!(legacy[0].get("matrix:image:encrypted").is_none());
+            assert!(bundles[0].get("beeper:image:encryption").is_none());
+            let file: EncryptedFile =
+                serde_json::from_value(bundles[0]["matrix:image:encrypted"].clone()).unwrap();
+            assert_eq!(file.url.as_str(), "mxc://example.org/persistent");
+            assert_ne!(upload.body, bytes);
+            let mut cursor = std::io::Cursor::new(&upload.body);
+            let mut reader =
+                matrix_sdk_base::crypto::AttachmentDecryptor::new(&mut cursor, file.into())
+                    .unwrap();
+            let mut decrypted = Vec::new();
+            std::io::Read::read_to_end(&mut reader, &mut decrypted).unwrap();
+            assert_eq!(decrypted, bytes);
+        } else {
+            assert_eq!(bundles[0]["og:image"], "mxc://example.org/persistent");
+            assert_eq!(upload.body, bytes);
+        }
+    }
+}
+
+#[tokio::test]
+async fn preview_thumbnail_failures_omit_images() {
+    for oversized in [false, true] {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!preview:example.org");
+        server.sync_joined_room(&client, room_id).await;
+        server
+            .mock_authenticated_media_config()
+            .ok_default()
+            .mount()
+            .await;
+        server
+            .mock_room_state_encryption()
+            .encrypted()
+            .mount()
+            .await;
+        let bytes = vec![7; if oversized { 1024 * 1024 + 1 } else { 12 }];
+        Mock::given(method("GET"))
+            .and(path(
+                "/_matrix/client/v1/media/download/example.org/temporary",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
+            .expect(1)
+            .mount(server.server())
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_matrix/media/v3/upload"))
+            .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+                "errcode": "M_FORBIDDEN", "error": "Uploads disabled",
+            })))
+            .expect(u64::from(!oversized))
+            .mount(server.server())
+            .await;
+        let core = core(&server, client).await;
+        let preview = crate::link_previews::url_preview(
+            "https://example.org".to_owned(),
+            &json!({
+                "og:title": "Example", "og:image": "mxc://example.org/temporary",
+                "og:image:type": "image/png", "og:image:width": 640,
+            }),
+        )
+        .unwrap();
+        let previews = [preview];
+        let images = core
+            .prepare_preview_images(&room_id.to_owned(), &previews)
+            .await;
+        assert!(images.is_empty());
+        for stable in [false, true] {
+            let bundles =
+                crate::link_previews::bundled_link_previews(&previews, &images, stable).unwrap();
+            assert_eq!(bundles[0]["og:title"], "Example");
+            assert!(bundles[0].get("og:image").is_none());
+            assert!(bundles[0].get("og:image:type").is_none());
+            assert!(bundles[0].get("og:image:width").is_none());
+            assert!(bundles[0].get("matrix:image:encrypted").is_none());
+            assert!(bundles[0].get("beeper:image:encryption").is_none());
+        }
+    }
 }
 
 #[expect(clippy::unwrap_used, reason = "test code")]
@@ -53,6 +200,21 @@ async fn core_with_events(
         oauth: false,
     });
     (core, events)
+}
+
+fn persona_json(id: &str, display_name: &str, avatar_url: Option<&str>) -> serde_json::Value {
+    json!({
+        "id": id,
+        "display_name": display_name,
+        "avatar_url": avatar_url,
+        "pronouns": [],
+        "color_on_light": null,
+        "color_on_dark": null,
+        "triggers": [],
+        "pluralkit": null,
+        "last_used": null,
+        "alternate_avatars": null
+    })
 }
 
 async fn persona_core(server: &MatrixMockServer, response: ResponseTemplate) -> Arc<Core> {
@@ -102,7 +264,8 @@ async fn persona_save_preserves_the_server_catalog_before_sync() {
         .mount(server.server())
         .await;
     let params = serde_json::from_value::<SaveParams>(json!({
-        "persona": { "id": "new", "display_name": "New", "pronouns": [], "triggers": [] }
+        "persona": persona_json("new", "New", None),
+        "base_persona": persona_json("new", "New", None)
     }))
     .unwrap();
     let saved = core.run(params).await.unwrap();
@@ -117,6 +280,44 @@ async fn persona_save_preserves_the_server_catalog_before_sync() {
     let body: serde_json::Value = serde_json::from_slice(&write.body).unwrap();
     assert_eq!(body["profiles"][0]["id"], "remote");
     assert_eq!(body["profiles"][1]["id"], "new");
+}
+
+#[tokio::test]
+async fn persona_save_merges_a_stale_edit_with_the_server_persona() {
+    use crate::api::personas::SaveParams;
+
+    let server = MatrixMockServer::new().await;
+    let core = persona_core(
+        &server,
+        ResponseTemplate::new(200).set_body_json(json!({
+            "profiles": [{
+                "id": "kris",
+                "displayname": "Kris",
+                "avatar_url": "mxc://example.org/new"
+            }]
+        })),
+    )
+    .await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(1)
+        .mount(server.server())
+        .await;
+
+    let params = serde_json::from_value::<SaveParams>(json!({
+        "persona": persona_json("kris", "Kris Renamed", Some("mxc://example.org/old")),
+        "base_persona": persona_json("kris", "Kris", Some("mxc://example.org/old")),
+        "previous_id": "kris"
+    }))
+    .unwrap();
+
+    let saved = core.run(params).await.unwrap();
+
+    assert_eq!(saved[0].display_name, "Kris Renamed");
+    assert_eq!(
+        saved[0].avatar_url.as_deref(),
+        Some("mxc://example.org/new")
+    );
 }
 
 #[tokio::test]
@@ -666,6 +867,101 @@ async fn next_room_list_diff(
     })
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn local_read_waits_for_open_stores() {
+    let server = MatrixMockServer::new().await;
+    let store = tempfile::tempdir().unwrap();
+    let client = space_client(&server, store.path()).await;
+    let core = core(&server, client.clone()).await;
+    core.stores_open.send_replace(false);
+    client.pause().await.unwrap();
+    let ran = std::sync::atomic::AtomicBool::new(false);
+
+    let pending = core.with_open_stores(async || {
+        assert!(*core.stores_open.borrow());
+        core.activity_lock.try_lock().unwrap_err();
+        ran.store(true, std::sync::atomic::Ordering::SeqCst);
+        client.state_store().get_custom_value(b"missing").await
+    });
+    tokio::pin!(pending);
+    tokio::time::timeout(std::time::Duration::from_millis(200), &mut pending)
+        .await
+        .expect_err("the read waits for reopened stores");
+    assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+
+    client.resume().await.unwrap();
+    core.stores_open.send_replace(true);
+    assert_eq!(pending.await.unwrap(), None);
+    assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
+    drop(core.activity_lock.try_lock().unwrap());
+}
+
+#[tokio::test]
+async fn space_sidebar_waits_for_stores_to_reopen() {
+    let server = MatrixMockServer::new().await;
+    let store = tempfile::tempdir().unwrap();
+    let client = space_client(&server, store.path()).await;
+    server
+        .mock_sync()
+        .ok_and_run(&client, |builder| {
+            builder.add_custom_global_account_data(json!({
+                "type": "in.cinny.spaces",
+                "content": { "sidebar": ["!second:example.org", "!space:example.org"] }
+            }));
+        })
+        .await;
+    let core = core(&server, client.clone()).await;
+    core.stores_open.send_replace(false);
+    client.pause().await.unwrap();
+
+    let pending = core.run(SidebarParams {});
+    tokio::pin!(pending);
+    tokio::time::timeout(std::time::Duration::from_millis(200), &mut pending)
+        .await
+        .expect_err("the layout read waits for reopened stores");
+
+    client.resume().await.unwrap();
+    core.stores_open.send_replace(true);
+    let items = pending.await.unwrap();
+    assert_eq!(
+        items,
+        vec![
+            crate::protocol::SidebarItemView::Space {
+                room_id: "!second:example.org".into(),
+            },
+            crate::protocol::SidebarItemView::Space {
+                room_id: "!space:example.org".into(),
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn space_sidebar_does_not_read_while_stores_are_closing() {
+    let server = MatrixMockServer::new().await;
+    let store = tempfile::tempdir().unwrap();
+    let client = space_client(&server, store.path()).await;
+    let core = core(&server, client.clone()).await;
+    let activity = core.activity_lock.lock().await;
+
+    let pending = core.run(SidebarParams {});
+    tokio::pin!(pending);
+    tokio::time::timeout(std::time::Duration::from_millis(200), &mut pending)
+        .await
+        .expect_err("the layout read waits for the activity transition");
+
+    core.stores_open.send_replace(false);
+    client.pause().await.unwrap();
+    drop(activity);
+    tokio::time::timeout(std::time::Duration::from_millis(200), &mut pending)
+        .await
+        .expect_err("the layout read waits for reopened stores");
+
+    client.resume().await.unwrap();
+    core.stores_open.send_replace(true);
+    assert_eq!(pending.await.unwrap(), []);
 }
 
 #[tokio::test]

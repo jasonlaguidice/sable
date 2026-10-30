@@ -19,7 +19,7 @@ import { CoreError } from '#src/transport';
 
 const core = Object.assign(baseCore, {
   session: { user_id: '@me:example.org' },
-  userRelations: vi.fn<() => Promise<{ mutualRooms: MutualRoomView[]; ignored: boolean }>>(),
+  userRelations: vi.fn<() => Promise<{ mutual_rooms: MutualRoomView[]; ignored: boolean }>>(),
   setUserIgnored: vi.fn<() => Promise<void>>(),
 });
 Object.assign(core.rpc.rooms, { createDm: vi.fn<() => Promise<string>>() });
@@ -67,6 +67,7 @@ import { preferences } from '#lib/settings/preferences.svelte.js';
 
 import MentionProfileCard from './MentionProfileCard.svelte';
 import MemberIdentityRow from './MemberIdentityRow.svelte';
+import { mediaViewerState } from '#lib/ui/media/media-viewer-state.svelte.ts';
 
 const emptyProfile: ProfileView = {
   user_id: '@alice:example.org',
@@ -87,7 +88,7 @@ const emptyProfile: ProfileView = {
   legacy_fields: [],
 };
 
-core.userRelations.mockResolvedValue({ mutualRooms: [], ignored: false });
+core.userRelations.mockResolvedValue({ mutual_rooms: [], ignored: false });
 
 const user = userEvent.setup();
 
@@ -246,7 +247,7 @@ test('leaves out the bio and metadata panels when the profile has neither', asyn
 });
 
 test('opens a profile avatar through viewer callback', async () => {
-  const onAvatarClick = vi.fn();
+  const openStandaloneSpy = vi.spyOn(mediaViewerState, 'openStandalone');
   core.fetchMedia.mockResolvedValue(new Uint8Array(new ArrayBuffer()));
   render(MentionProfileCard, {
     props: {
@@ -254,16 +255,15 @@ test('opens a profile avatar through viewer callback', async () => {
       roomId: '!room:example.org',
       member: null,
       profile: { ...emptyProfile, display_name: 'Alice', avatar_url: 'mxc://example.org/avatar' },
-      onAvatarClick,
     },
   });
   await tick();
 
-  const avatarButton = screen.getByRole('button', { name: 'View Alice’s avatar' });
+  const avatarButton = screen.getByRole('button', { name: 'View avatar of Alice' });
   expect(avatarButton.querySelector('.avatar-root')).toHaveAttribute('aria-hidden', 'true');
   await user.click(avatarButton);
 
-  expect(onAvatarClick).toHaveBeenCalledWith('mxc://example.org/avatar', 'Alice');
+  expect(openStandaloneSpy).toHaveBeenCalledWith('mxc://example.org/avatar', 'Alice');
 });
 
 test('loads a member card avatar from the original media', async () => {
@@ -961,7 +961,7 @@ test('asks before lowering your own role', async () => {
 
 test('lists mutual rooms in a menu of their own, with direct messages last', async () => {
   core.userRelations.mockResolvedValueOnce({
-    mutualRooms: [
+    mutual_rooms: [
       { room_id: '!dm:example.org', name: 'Alice', is_space: false },
       { room_id: '!general:example.org', name: 'General', is_space: false },
       { room_id: '!space:example.org', name: 'Space', is_space: true },

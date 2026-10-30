@@ -46,6 +46,7 @@ pub mod protocol;
 pub mod push_check;
 pub mod push_rules;
 mod qr_login;
+mod reaction_history;
 mod reactions;
 mod registration;
 mod room_keys;
@@ -78,6 +79,9 @@ mod watchers;
 pub mod webpush;
 
 pub use matrix_sdk::{Client as MatrixClient, reqwest, ruma};
+
+/// User-Agent for native HTTP requests.
+pub const USER_AGENT: &str = concat!("Sable/", env!("SABLE_APP_VERSION"));
 
 mod widgets;
 
@@ -182,6 +186,7 @@ pub struct Core {
     search_network: search::CrawlNetwork,
     search_foreground: AtomicBool,
     app_active: AtomicBool,
+    app_activity_revision: AtomicU64,
     app_wake: tokio::sync::Notify,
     sync_suspended: AtomicBool,
     shut_down: AtomicBool,
@@ -298,6 +303,7 @@ impl Core {
             search_network: search::CrawlNetwork::default(),
             search_foreground: AtomicBool::new(true),
             app_active: AtomicBool::new(true),
+            app_activity_revision: AtomicU64::new(0),
             app_wake: tokio::sync::Notify::new(),
             sync_suspended: AtomicBool::new(false),
             shut_down: AtomicBool::new(false),
@@ -390,6 +396,10 @@ impl Core {
         self.notification_content.load(Ordering::Relaxed)
     }
 
+    pub async fn user_id(&self) -> Option<ruma::OwnedUserId> {
+        self.client().await.ok()?.user_id().map(ToOwned::to_owned)
+    }
+
     #[must_use]
     pub fn notification_encrypted_content(&self) -> bool {
         self.notification_encrypted_content.load(Ordering::Relaxed)
@@ -460,20 +470,30 @@ impl Core {
         self.foreground_paginations.load(Ordering::Relaxed)
     }
 
-    pub fn set_app_active(&self, active: bool) {
+    pub fn set_app_active(&self, active: bool) -> u64 {
         self.app_active.store(active, Ordering::Relaxed);
+        let revision = self.app_activity_revision.fetch_add(1, Ordering::SeqCst) + 1;
         if active {
             self.app_wake.notify_waiters();
         }
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    pub fn record_app_activity(&self, active: bool) {
-        notifications::record_app_activity(std::path::Path::new(&self.store_id), active);
+        revision
     }
 
     pub async fn apply_app_activity(self: &Arc<Self>, active: bool) {
+        self.apply_activity(active, None).await;
+    }
+
+    pub async fn apply_app_activity_if_current(self: &Arc<Self>, active: bool, revision: u64) {
+        self.apply_activity(active, Some(revision)).await;
+    }
+
+    async fn apply_activity(self: &Arc<Self>, active: bool, revision: Option<u64>) {
         let _serial = self.activity_lock.lock().await;
+        if revision
+            .is_some_and(|revision| self.app_activity_revision.load(Ordering::SeqCst) != revision)
+        {
+            return;
+        }
         if self.app_active.load(Ordering::Relaxed) != active {
             return;
         }
@@ -558,6 +578,18 @@ impl Core {
 
     pub(crate) async fn wait_for_stores(&self) {
         let _ = self.stores_open.subscribe().wait_for(|open| *open).await;
+    }
+
+    /// Only short local reads belong here; network work would delay iOS suspension. Never call it
+    /// from a sync event handler: suspension holds the lock while it waits for sync to stop.
+    pub(crate) async fn with_open_stores<T>(&self, read: impl AsyncFnOnce() -> T) -> T {
+        loop {
+            self.wait_for_stores().await;
+            let _activity = self.activity_lock.lock().await;
+            if *self.stores_open.borrow() {
+                return read().await;
+            }
+        }
     }
 
     pub(crate) async fn wait_until_active(&self) {
@@ -689,9 +721,11 @@ impl Core {
 
     pub(crate) async fn account_data_types(&self) -> Result<Vec<String>, RpcError> {
         let client = self.client().await?;
-        let store = client.state_store();
         let mut types = self.account_data_types.lock().await.clone();
-        types.extend(account_data::stored_types(&client).await);
+        types.extend(
+            self.with_open_stores(async || account_data::stored_types(&client).await)
+                .await,
+        );
         match account_data::server_types(&client, presence::state(self.desired_presence())).await {
             Ok(listed) => {
                 for event_type in listed {
@@ -707,7 +741,15 @@ impl Core {
             if types.contains(*candidate) {
                 continue;
             }
-            if let Ok(Some(_)) = store.get_account_data_event((*candidate).into()).await {
+            if let Ok(Some(_)) = self
+                .with_open_stores(async || {
+                    client
+                        .state_store()
+                        .get_account_data_event((*candidate).into())
+                        .await
+                })
+                .await
+            {
                 types.insert((*candidate).to_owned());
             }
         }
@@ -782,7 +824,9 @@ impl Core {
         if let Some(rules) = cached.as_ref() {
             return Ok(rules.clone());
         }
-        let rules = push_rules::PushRules::load(&client).await;
+        let rules = self
+            .with_open_stores(async || push_rules::PushRules::load(&client).await)
+            .await;
         *cached = Some(rules.clone());
         Ok(rules)
     }
@@ -1199,6 +1243,9 @@ mod tests {
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod sdk_timeline_tests;
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod sdk_spoiler_tests;
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod sdk_notification_tests;

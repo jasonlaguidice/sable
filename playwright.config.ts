@@ -38,7 +38,7 @@ export default defineConfig({
     {
       name: 'chromium',
       dependencies: ['setup'],
-      testIgnore: /(?:global\.(?:setup|teardown)|v1-migration\.spec|\.test)\.ts/,
+      testIgnore: /(?:global\.(?:setup|teardown)|v1-migration\.spec|ws-server\.spec|\.test)\.ts/,
       use: devices['Desktop Chrome'],
     },
     {
@@ -47,7 +47,7 @@ export default defineConfig({
       name: 'webkit',
       dependencies: ['setup'],
       testMatch:
-        /(?:^|\/)(?:a11y-auth|app-shell|login|navigation|window-activity|thread-links|last-room|csp)\.spec\.ts$/,
+        /(?:^|\/)(?:a11y-auth|app-shell|login|navigation|window-activity|thread-links|last-room|csp|reaction-history)\.spec\.ts$/,
       use: devices['Desktop Safari'],
     },
     {

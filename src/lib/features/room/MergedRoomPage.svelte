@@ -23,6 +23,7 @@
     mergeHasUnread,
   } from '#lib/features/merge/merge-actions.js';
   import { childEventBefore, childRoomIdForEvent } from '#lib/rooms/merge-event-lookup.js';
+
   import { combineMergeMembers } from '#lib/rooms/merge-member-list.js';
   import { MergeMemberLoader } from '#lib/rooms/merge-members.svelte.js';
   import { mentionCount as accountMentionCount } from '#lib/rooms/merge-mention-count.js';
@@ -45,8 +46,7 @@
   import { splitVia } from '#lib/rooms/join-address.js';
   import type { MatrixLink } from '#lib/rooms/matrix-link.js';
   import PageTitle from '#lib/ui/primitives/PageTitle.svelte';
-  import MediaViewer, { type MediaItem } from './media/MediaViewer.svelte';
-  import { timelineMediaItems } from './media/media-items.js';
+  import { mediaViewerState } from '#lib/ui/media/media-viewer-state.svelte.js';
   import MembersDrawer from './members/MembersDrawer.svelte';
   import MentionProfile from './members/MentionProfile.svelte';
   import MergeHeaderMenu from './MergeHeaderMenu.svelte';
@@ -110,9 +110,6 @@
 
   let composer = $state<ConversationComposer>();
   let timelineList = $state<TimelineList>();
-  let mediaEventId = $state<string | null>(null);
-  let profileAvatarItem = $state<MediaItem | null>(null);
-  let profileAvatarSequence = 0;
   // Set by clicking a reply preview, to scroll the already-loaded merged
   // feed to that message. A merged timeline only ever loads its live tail
   // (MergedTimeline.start takes no anchor), so this stays local component
@@ -123,42 +120,6 @@
     void mergeId;
     focusEventId = null;
   });
-
-  let mediaItems = $derived(
-    profileAvatarItem ? [profileAvatarItem] : timelineMediaItems(timeline.items)
-  );
-
-  function openMedia(eventId: string): void {
-    profileAvatarItem = null;
-    mediaEventId = eventId;
-  }
-
-  function openProfileAvatar(source: string, displayName: string): void {
-    const eventId = `profile-avatar-${String(++profileAvatarSequence)}`;
-    profileAvatarItem = {
-      kind: 'image',
-      filename: displayName,
-      caption: null,
-      html: null,
-      source,
-      mime: null,
-      width: null,
-      height: null,
-      size: null,
-      blurhash: null,
-      thumbnail: null,
-      spoiler: null,
-      animated: null,
-      eventId,
-      sender: displayName,
-    };
-    mediaEventId = eventId;
-  }
-
-  function closeMedia(): void {
-    mediaEventId = null;
-    profileAvatarItem = null;
-  }
 
   function mentionUser(userId: string, name: string): void {
     composer?.insertMention(userId, name);
@@ -696,7 +657,8 @@
       {onReply}
       {onEdit}
       onJumpToEvent={jumpToEvent}
-      onOpenMedia={openMedia}
+      onOpenMedia={(eventId: string) =>
+        mediaViewerState.open(eventId, () => timeline.items, jumpToEvent)}
       onVotePoll={conversation.votePoll}
       onEndPoll={conversation.endPoll}
       readOnly={permissions ? !permissions.can_post : false}
@@ -754,10 +716,6 @@
       {/key}
     </div>
   {/if}
-
-  {#if mediaEventId}
-    <MediaViewer items={mediaItems} selectedEventId={mediaEventId} onClose={closeMedia} />
-  {/if}
 </main>
 
 <DialogFrame bind:open={membersOpen} variant="drawer">
@@ -785,7 +743,6 @@
   roomId={profileRoomId}
   {profile}
   failed={profileFailed}
-  onAvatarClick={openProfileAvatar}
   onMatrixLink={handleMatrixLink}
 />
 

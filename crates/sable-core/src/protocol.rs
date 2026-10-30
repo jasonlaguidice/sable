@@ -4,6 +4,9 @@ use matrix_sdk::ruma::{
     OwnedUserId,
 };
 pub use sable_model::calendar::{CalendarRsvpView, RsvpStatusView};
+pub use sable_model::emote_picker::{
+    ImageSourcePackView, ImageUsageView, PackImageInfoView, PackImageView,
+};
 pub use sable_model::event_preview::ReplyFallbackView;
 pub use sable_model::markdown::{ComposerContent, ComposerMentions, ComposerPill};
 pub use sable_model::member_look::{FieldEdit, PronounView};
@@ -232,6 +235,10 @@ pub enum CoreEvent {
         subscription: SubscriptionId,
         diffs: Vec<VectorDiff<TimelineItemView>>,
     },
+    ThreadsChanged {
+        #[cfg_attr(feature = "typegen", specta(type = String))]
+        room_id: OwnedRoomId,
+    },
     TimelinePagination {
         subscription: SubscriptionId,
         loading: bool,
@@ -278,6 +285,8 @@ pub enum CoreEvent {
     AccountDataChanged {
         event_type: String,
     },
+
+    PersonasChanged,
 
     SpaceSidebarChanged {
         items: Vec<SidebarItemView>,
@@ -1412,6 +1421,14 @@ pub struct PerMessageProfileView {
     /// cannot read the profile.
     #[serde(default)]
     pub has_fallback: bool,
+    /// A (hopefully) short biography of this PMP (overrides extended profile)
+    pub biography: Option<String>,
+    /// A profile banner for this PMP (overrides extended profile)
+    pub banner_url: Option<String>,
+    /// Animal identity stuff (overrides extended profile)
+    pub is_animal: Option<String>,
+    pub has_animal: Option<String>,
+    pub animal_need: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1430,6 +1447,11 @@ pub struct PersonaView {
     #[cfg_attr(feature = "typegen", specta(type = Option<specta_typescript::Number>))]
     pub last_used: Option<u64>,
     pub alternate_avatars: Option<Vec<PersonaAlternateAvatarView>>,
+    pub biography: Option<String>,
+    pub banner_url: Option<String>,
+    pub is_animal: Option<String>,
+    pub has_animal: Option<String>,
+    pub animal_need: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2049,6 +2071,7 @@ pub struct RegisteredPusherView {
     /// Some pusher kinds validate through a handshake; absent elsewhere.
     pub activated: Option<bool>,
     pub gateway: Option<String>,
+    pub endpoint: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -2067,7 +2090,9 @@ pub enum ShareHistoryView {
 pub enum DiagnosticPushView {
     NoPusher,
     NoGateway,
+    Refused,
     Rejected,
+    Unforwarded,
     Sent {
         event_id: String,
         accepted: Option<bool>,
@@ -2264,17 +2289,6 @@ pub enum ImagePackOriginView {
     Space,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[cfg_attr(feature = "typegen", derive(specta::Type))]
-pub struct PackImageView {
-    pub shortcode: String,
-    pub url: String,
-    pub body: Option<String>,
-    pub usage: Vec<ImageUsageView>,
-    pub info: Option<PackImageInfoView>,
-    pub source_pack: Option<ImageSourcePackView>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "typegen", derive(specta::Type))]
 pub struct ReactionShortcodeView {
@@ -2284,39 +2298,9 @@ pub struct ReactionShortcodeView {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "typegen", derive(specta::Type))]
-pub struct ImageSourcePackView {
-    pub room_id: String,
-    pub state_key: String,
-    pub shortcode: String,
-    pub via: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "typegen", derive(specta::Type))]
 pub struct ImageSourcePackReferenceView {
     pub url: String,
     pub source: ImageSourcePackView,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "typegen", derive(specta::Type))]
-#[serde(default)]
-pub struct PackImageInfoView {
-    #[cfg_attr(feature = "typegen", specta(type = Option<specta_typescript::Number>))]
-    pub width: Option<u32>,
-    #[cfg_attr(feature = "typegen", specta(type = Option<specta_typescript::Number>))]
-    pub height: Option<u32>,
-    pub mimetype: Option<String>,
-    #[cfg_attr(feature = "typegen", specta(type = Option<specta_typescript::Number>))]
-    pub size: Option<u32>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[cfg_attr(feature = "typegen", derive(specta::Type))]
-#[serde(rename_all = "snake_case")]
-pub enum ImageUsageView {
-    Emoticon,
-    Sticker,
 }
 
 #[derive(Debug, Clone, Serialize)]

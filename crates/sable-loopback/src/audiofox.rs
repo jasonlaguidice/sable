@@ -283,20 +283,23 @@ fn linux_sources(
             }
         })
         .register();
-    settle(&mainloop, &core)?;
-    let nodes = nodes.borrow();
-    let clients = clients.borrow();
-    Ok(allowed_names(&nodes, &clients, root_pid, processes))
+    sync_linux_registry(&mainloop, &core)?;
+    Ok(filter_linux_sources(
+        root_pid,
+        processes,
+        &nodes.borrow(),
+        &clients.borrow(),
+    ))
 }
 
 #[cfg(target_os = "linux")]
-fn settle(
+fn sync_linux_registry(
     mainloop: &pipewire::main_loop::MainLoopRc,
     core: &pipewire::core::CoreRc,
 ) -> Result<(), String> {
-    use pipewire as pw;
     use std::cell::Cell;
     use std::rc::Rc;
+
     for _ in 0..2 {
         let done = Rc::new(Cell::new(false));
         let pending = core.sync(0).map_err(|error| error.to_string())?;
@@ -306,7 +309,7 @@ fn settle(
                 let done = done.clone();
                 let mainloop = mainloop.clone();
                 move |id, seq| {
-                    if id == pw::core::PW_ID_CORE && seq == pending {
+                    if id == pipewire::core::PW_ID_CORE && seq == pending {
                         done.set(true);
                         mainloop.quit();
                     }
@@ -321,11 +324,11 @@ fn settle(
 }
 
 #[cfg(target_os = "linux")]
-fn allowed_names(
-    nodes: &HashMap<u32, LinuxNode>,
-    clients: &HashMap<u32, u32>,
+fn filter_linux_sources(
     root_pid: u32,
     processes: &HashMap<u32, Process>,
+    nodes: &HashMap<u32, LinuxNode>,
+    clients: &HashMap<u32, u32>,
 ) -> HashMap<String, HashSet<u32>> {
     let mut names: HashMap<String, HashSet<u32>> = HashMap::new();
     let mut blocked = HashSet::new();

@@ -82,7 +82,7 @@
 {:else if hiddenChildMergeId}
   <!-- Redirect to render nothing rather than flashing the hidden child
        content first. -->
-{:else if eventTimeline}
+{:else if eventTimeline || page.url.searchParams.has('event') || page.state.notified}
   <RoomPage />
 {:else if room?.room_kind === 'forum'}
   <ForumPage {roomId} />

@@ -59,7 +59,7 @@ const coreStub = (() => {
     markRead: vi.fn((..._args: unknown[]) => Promise.resolve()),
     fetchMedia: vi.fn((): Promise<Uint8Array> => new Promise(() => {})),
     userProfile: vi.fn(() => Promise.reject(new Error('no profile'))),
-    userRelations: vi.fn(() => Promise.resolve({ mutualRooms: [], ignored: false })),
+    userRelations: vi.fn(() => Promise.resolve({ mutual_rooms: [], ignored: false })),
     // MergedRoomPage calls pinnedEvents.loadMany on mount, needed so a
     // real PinnedEvents(core.commands) doesn't throw.
     pinnedEvents: vi.fn((..._args: unknown[]) => Promise.resolve<string[]>([])),

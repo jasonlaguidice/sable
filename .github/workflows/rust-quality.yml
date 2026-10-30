@@ -68,7 +68,7 @@ jobs:
         run: cargo clippy --locked --workspace --exclude app --all-targets --all-features -- -D warnings
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+        uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
         with:
           tool: cargo-nextest@0.9.146
 
@@ -102,7 +102,7 @@ jobs:
         run: cargo clippy --locked -p app --all-targets -- -D warnings
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+        uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
         with:
           tool: cargo-nextest@0.9.146
 
@@ -178,14 +178,13 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
-          toolchain: 1.99.0
+          toolchain: 1.99.1
           components: rustfmt
 
       - name: Set up mise
-        uses: jdx/mise-action@9b200bcecbfd6303e69a4a261b2e09e3757440a7 # v5.2.0
+        uses: jdx/mise-action@8418fedb1110381a0d3ba51a7a415d7c1b884550 # v5.2.2
         with:
-          version: '2026.10.11'
-          github_token: ''
+          version: '2026.10.17'
           cache: true
           env: false
           install: false
@@ -195,7 +194,7 @@ jobs:
 
       # Prebuilt, rather than a `cargo install` that compiles it every run.
       - name: Check dependency policy
-        run: mise exec aqua:EmbarkStudios/cargo-deny@0.20.2 -- cargo-deny check
+        run: mise exec aqua:EmbarkStudios/cargo-deny@0.20.2 -- cargo-deny --config .cargo/deny.toml check
 
       - name: Check Rust formatting
         if: ${{ !cancelled() }}

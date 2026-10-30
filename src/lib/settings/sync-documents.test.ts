@@ -17,14 +17,12 @@ import {
 import { adoptRoomIconOverrides, roomIconOverrides } from '#lib/rooms/room-appearance.svelte.js';
 import { adoptQuietRooms, quietRooms } from '#lib/rooms/quiet-rooms.svelte.js';
 import { readRecent, writeRecent } from '#lib/emoji/recent-packs.svelte.js';
-import { adoptRecentReactions, recentReactionEntries } from '#lib/emoji/recents.svelte.js';
 import { mergedRooms } from '#lib/rooms/merged-rooms.svelte.js';
 import { SpaceSidebar } from '#lib/spaces/sidebar-layout.svelte.js';
 
 import {
   draftsDocumentFor,
   mergedRoomsDocument,
-  recentEmojiDocument,
   settingsDocument,
   workspaceDocument,
 } from './sync-documents';
@@ -50,7 +48,6 @@ function reset(): void {
   adoptRecentGifs([]);
   adoptRoomIconOverrides([]);
   adoptQuietRooms([]);
-  adoptRecentReactions([]);
   clearDrafts();
   localStorage.clear();
 }
@@ -190,21 +187,6 @@ describe('the drafts document', () => {
   });
 });
 
-describe('the recent emoji document', () => {
-  it('writes the shape the spec defines', () => {
-    adoptRecentReactions([{ emoji: '🐈', total: 3 }]);
-
-    expect(recentEmojiDocument.snapshot().content).toEqual({
-      recent_emoji: [{ emoji: '🐈', total: 3 }],
-    });
-  });
-
-  it('reads what an older client wrote as pairs', () => {
-    expect(recentEmojiDocument.adopt({ recent_emoji: [['🐈', 3]] })).toBe(true);
-    expect(recentReactionEntries()).toEqual([{ emoji: '🐈', total: 3 }]);
-  });
-});
-
 describe('per-document sync gating', () => {
   // The bug: every document shared one gate, !preferences.settingsSync,
   // around accountSync.start(), so merges, scheduled messages, and drafts
@@ -217,16 +199,14 @@ describe('per-document sync gating', () => {
     preferences.settingsSync = settingsSyncBefore;
   });
 
-  it('gates settings/workspace/recent-emoji behind settingsSync, on and off', () => {
+  it('gates settings/workspace behind settingsSync, on and off', () => {
     preferences.settingsSync = false;
     expect(settingsDocument.enabled?.()).toBe(false);
     expect(workspaceDocument(new SpaceSidebar()).enabled?.()).toBe(false);
-    expect(recentEmojiDocument.enabled?.()).toBe(false);
 
     preferences.settingsSync = true;
     expect(settingsDocument.enabled?.()).toBe(true);
     expect(workspaceDocument(new SpaceSidebar()).enabled?.()).toBe(true);
-    expect(recentEmojiDocument.enabled?.()).toBe(true);
   });
 
   it('never gates merges on settingsSync, since a merge has no other home', () => {

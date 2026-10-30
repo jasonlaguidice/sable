@@ -2,23 +2,85 @@
 // `Window.setStatusBarColor` is a no-op from API 35.
 // Tauri does not populate ndk-context, so MainActivity hands us the JavaVM on create.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use jni::objects::{JObject, JValue};
+use jni::objects::{Global, JClass, JObject, JValue};
 use jni::signature::MethodSignature;
 use jni::strings::JNIString;
 use jni::{EnvUnowned, JavaVM, jni_sig, jni_str};
 
 static JAVA_VM: OnceLock<JavaVM> = OnceLock::new();
+static MAIN_ACTIVITY: OnceLock<Global<JClass<'static>>> = OnceLock::new();
+static ACTIVITY: Mutex<(bool, Option<Weak<sable_core::Core>>)> = Mutex::new((true, None));
+
+pub(crate) fn attach_activity(core: &Arc<sable_core::Core>) {
+    let mut activity = ACTIVITY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    activity.1 = Some(Arc::downgrade(core));
+    crate::set_mobile_activity(core.clone(), activity.0);
+}
+
+#[unsafe(no_mangle)]
+#[expect(unsafe_code, reason = "JNI entry point")]
+pub extern "system" fn Java_moe_sable_client_AppLifecycle_nativeActivityChanged(
+    _env: EnvUnowned,
+    _this: JObject,
+    active: jni::sys::jboolean,
+) {
+    let core = {
+        let mut activity = ACTIVITY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        activity.0 = active;
+        activity.1.as_ref().and_then(Weak::upgrade)
+    };
+    if let Some(core) = core {
+        crate::set_mobile_activity(core, active);
+    }
+}
+
+#[tauri::command]
+pub async fn open_in_app_auth_url(url: String) -> Result<(), String> {
+    let parsed = tauri::Url::parse(&url).map_err(|_| "invalid authentication URL")?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err("authentication requires an HTTP or HTTPS URL".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let vm = JAVA_VM.get().ok_or("java vm not initialized")?;
+        let class = MAIN_ACTIVITY
+            .get()
+            .ok_or("activity class not initialized")?;
+        vm.attach_current_thread(|env| {
+            let url = env.new_string(parsed.as_str())?;
+            let result = env.call_static_method(
+                class,
+                jni_str!("openAuthUrlNative"),
+                jni_sig!("(Ljava/lang/String;)V"),
+                &[JValue::Object(&url)],
+            );
+            if result.is_err() {
+                env.exception_clear();
+            }
+            result.map(|_| ())
+        })
+        .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
 
 #[tauri::command]
 pub async fn copy_image_to_clipboard(image: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let vm = JAVA_VM.get().ok_or("java vm not initialized")?;
+        let class = MAIN_ACTIVITY
+            .get()
+            .ok_or("activity class not initialized")?;
         vm.attach_current_thread(|env| {
             let image = env.new_string(image)?;
             let result = env.call_static_method(
-                jni_str!("moe/sable/client/MainActivity"),
+                class,
                 jni_str!("copyImageToClipboardNative"),
                 jni_sig!("(Ljava/lang/String;)V"),
                 &[JValue::Object(&image)],
@@ -54,13 +116,18 @@ pub extern "system" fn Java_moe_sable_client_MainActivity_nativeNetworkChanged(
 )]
 pub extern "system" fn Java_moe_sable_client_MainActivity_nativeInitSystemBars(
     mut env: EnvUnowned,
-    _this: JObject,
+    this: JObject,
 ) {
-    let _ = env.with_env(|env| {
+    env.with_env(|env| {
         let vm = env.get_java_vm()?;
+        // Native worker threads cannot look up application classes by name.
+        let class = env.get_object_class(&this)?;
+        let class = env.new_global_ref(class)?;
+        let _ = MAIN_ACTIVITY.set(class);
         let _ = JAVA_VM.set(vm);
         Ok::<_, jni::errors::Error>(())
-    });
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
 }
 
 /// `light` asks for the icon treatment a light background needs: dark icons.
@@ -108,13 +175,11 @@ fn call_activity(
     value: JValue,
 ) -> Result<(), String> {
     let vm = JAVA_VM.get().ok_or("java vm not initialized")?;
+    let class = MAIN_ACTIVITY
+        .get()
+        .ok_or("activity class not initialized")?;
     vm.attach_current_thread(|env| {
-        let result = env.call_static_method(
-            jni_str!("moe/sable/client/MainActivity"),
-            JNIString::new(method),
-            signature,
-            &[value],
-        );
+        let result = env.call_static_method(class, JNIString::new(method), signature, &[value]);
         if result.is_err() {
             env.exception_clear();
         }

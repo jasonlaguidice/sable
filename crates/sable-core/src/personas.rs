@@ -32,6 +32,14 @@ const SELECTION_PREFIX: &str = "fyi.cisnt.permessageprofile";
 
 pub(crate) const PER_MESSAGE_PROFILE: &str = "com.beeper.per_message_profile";
 
+pub(crate) fn is_persona_event(event_type: &str) -> bool {
+    event_type == CATALOG_V3
+        || event_type == CATALOG_V2
+        || event_type
+            .strip_prefix(SELECTION_PREFIX)
+            .is_some_and(|scope| scope.starts_with('.'))
+}
+
 fn selection_event(scope: &str) -> GlobalAccountDataEventType {
     GlobalAccountDataEventType::from(format!("{SELECTION_PREFIX}.{scope}"))
 }
@@ -209,6 +217,21 @@ struct PersonaIn {
     last_used: Option<u64>,
     #[serde(default, rename = "net.f0rest.alternate_avatars")]
     alternate_avatars: Option<Vec<AlternateAvatarIn>>,
+    #[serde_as(deserialize_as = "DefaultOnError")]
+    #[serde(default, rename = "net.f0rest.biography")]
+    biography: Option<String>,
+    #[serde_as(deserialize_as = "DefaultOnError")]
+    #[serde(default, rename = "net.f0rest.banner_url")]
+    banner_url: Option<String>,
+    #[serde_as(deserialize_as = "DefaultOnError")]
+    #[serde(default, rename = "net.f0rest.is_animal")]
+    pub is_animal: Option<String>,
+    #[serde_as(deserialize_as = "DefaultOnError")]
+    #[serde(default, rename = "net.f0rest.has_animal")]
+    pub has_animal: Option<String>,
+    #[serde_as(deserialize_as = "DefaultOnError")]
+    #[serde(default, rename = "net.f0rest.animal_need")]
+    pub animal_need: Option<String>,
 }
 
 impl PersonaIn {
@@ -240,6 +263,11 @@ impl PersonaIn {
             pluralkit: self.pluralkit.and_then(PluralkitIn::into_view),
             last_used: self.last_used,
             alternate_avatars,
+            biography: self.biography,
+            banner_url: self.banner_url,
+            is_animal: self.is_animal,
+            has_animal: self.has_animal,
+            animal_need: self.animal_need,
         })
     }
 }
@@ -311,13 +339,53 @@ struct LookOut {
     pronouns: Vec<PronounOut>,
     #[serde(rename = "eu.she-a.color", skip_serializing_if = "Option::is_none")]
     colors: Option<ColorsOut>,
+    #[serde(
+        rename = "net.f0rest.biography",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub biography: Option<String>,
+    #[serde(
+        rename = "net.f0rest.banner_url",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub banner_url: Option<String>,
+    #[serde(
+        rename = "net.f0rest.is_animal",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub is_animal: Option<String>,
+    #[serde(
+        rename = "net.f0rest.has_animal",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub has_animal: Option<String>,
+    #[serde(
+        rename = "net.f0rest.animal_need",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub animal_need: Option<String>,
 }
 
 impl LookOut {
-    fn new(pronouns: &[PronounView], on_light: Option<&str>, on_dark: Option<&str>) -> Self {
+    #[expect(clippy::too_many_arguments, reason = "mirrors the protocol fields")]
+    fn new(
+        pronouns: &[PronounView],
+        on_light: Option<&str>,
+        on_dark: Option<&str>,
+        biography: Option<&str>,
+        banner_url: Option<&str>,
+        is_animal: Option<&str>,
+        has_animal: Option<&str>,
+        animal_need: Option<&str>,
+    ) -> Self {
         Self {
             pronouns: pronouns.iter().map(Into::into).collect(),
             colors: ColorsOut::new(on_light.map(str::to_owned), on_dark.map(str::to_owned)),
+            biography: biography.map(str::to_owned),
+            banner_url: banner_url.map(str::to_owned),
+            is_animal: is_animal.map(str::to_owned),
+            has_animal: has_animal.map(str::to_owned),
+            animal_need: animal_need.map(str::to_owned),
         }
     }
 }
@@ -421,6 +489,11 @@ impl From<&PersonaView> for PersonaOut {
                 &persona.pronouns,
                 persona.color_on_light.as_deref(),
                 persona.color_on_dark.as_deref(),
+                persona.biography.as_deref(),
+                persona.banner_url.as_deref(),
+                persona.is_animal.as_deref(),
+                persona.has_animal.as_deref(),
+                persona.animal_need.as_deref(),
             ),
             pluralkit: persona.pluralkit.as_ref().map(Into::into),
             triggers: persona.triggers.iter().map(Into::into).collect(),
@@ -469,6 +542,8 @@ struct SelectionOut {
     profile_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     valid_until: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alternate_avatar_id: Option<String>,
 }
 
 impl From<&PersonaSelectionView> for SelectionOut {
@@ -476,6 +551,7 @@ impl From<&PersonaSelectionView> for SelectionOut {
         Self {
             profile_id: selection.persona_id.clone(),
             valid_until: selection.valid_until,
+            alternate_avatar_id: selection.alternate_avatar_id.clone(),
         }
     }
 }
@@ -597,6 +673,11 @@ pub(crate) fn profile_value(profile: &PerMessageProfileView) -> Value {
             &profile.pronouns,
             profile.color_on_light.as_deref(),
             profile.color_on_dark.as_deref(),
+            profile.biography.as_deref(),
+            profile.banner_url.as_deref(),
+            profile.is_animal.as_deref(),
+            profile.has_animal.as_deref(),
+            profile.animal_need.as_deref(),
         ),
         has_fallback: profile.has_fallback,
     };
@@ -720,6 +801,34 @@ fn catalog_from_backup(backup: &str) -> Option<Value> {
 }
 
 #[cfg(not(target_family = "wasm"))]
+async fn space_associations(
+    client: &matrix_sdk::Client,
+    room_id: &matrix_sdk::ruma::RoomId,
+    associations: &BTreeMap<String, RoomAssociation>,
+) -> Vec<RoomAssociation> {
+    let mut rooms = vec![room_id.to_owned()];
+    let mut seen = BTreeSet::new();
+    let mut selections = Vec::new();
+    for _ in 0..=4 {
+        let mut parents = Vec::new();
+        for room in rooms {
+            if !seen.insert(room.clone()) {
+                continue;
+            }
+            if let Some(association) = associations.get(room.as_str()) {
+                selections.push(association.clone());
+            }
+            parents.extend(crate::view::listing_spaces(None, client, &room).await);
+        }
+        rooms = parents;
+        if rooms.is_empty() {
+            break;
+        }
+    }
+    selections
+}
+
+#[cfg(not(target_family = "wasm"))]
 pub(crate) async fn notification_profile(
     client: &matrix_sdk::Client,
     room_id: &matrix_sdk::ruma::RoomId,
@@ -763,25 +872,7 @@ pub(crate) async fn notification_profile(
         .as_ref()
         .map(personas_from_catalog)
         .unwrap_or_default();
-    let mut rooms = vec![room_id.to_owned()];
-    let mut seen = BTreeSet::new();
-    let mut selections = Vec::new();
-    for _ in 0..=4 {
-        let mut parents = Vec::new();
-        for room in rooms {
-            if !seen.insert(room.clone()) {
-                continue;
-            }
-            if let Some(association) = associations.get(room.as_str()) {
-                selections.push(association.clone());
-            }
-            parents.extend(crate::view::listing_spaces(client, &room).await);
-        }
-        rooms = parents;
-        if rooms.is_empty() {
-            break;
-        }
-    }
+    let mut selections = space_associations(client, room_id, &associations).await;
     selections.extend(account.map(RoomAssociation::Persona));
     let now = u64::from(matrix_sdk::ruma::MilliSecondsSinceUnixEpoch::now().0);
     for association in selections {
@@ -818,6 +909,11 @@ pub(crate) async fn notification_profile(
                 color_on_light: persona.color_on_light.clone(),
                 color_on_dark: persona.color_on_dark.clone(),
                 has_fallback: false,
+                biography: None,
+                banner_url: None,
+                is_animal: None,
+                has_animal: None,
+                animal_need: None,
             }));
         }
     }
@@ -825,18 +921,18 @@ pub(crate) async fn notification_profile(
 }
 
 impl Core {
-    pub(crate) async fn edit_local_with_persona(
+    pub(crate) async fn edit_local_message(
         &self,
         room: &Room,
         transaction_id: &TransactionId,
         message: RoomMessageEventContentWithoutRelation,
-        profile: &PerMessageProfileView,
+        profile: Option<&PerMessageProfileView>,
     ) -> Result<bool, RpcError> {
         let (echoes, _updates) = room
             .send_queue()
             .subscribe()
             .await
-            .or_failed(self, "edit_local_with_persona")?;
+            .or_failed(self, "edit_local_message")?;
 
         let Some((serialized, handle)) = echoes.into_iter().find_map(|echo| {
             if echo.transaction_id != *transaction_id {
@@ -858,24 +954,31 @@ impl Core {
             .raw()
             .0
             .deserialize_as_unchecked::<Value>()
-            .or_failed(self, "edit_local_with_persona")?;
-        let mut value =
-            serde_json::to_value(&message).or_failed(self, "edit_local_with_persona")?;
-        if let Some(object) = value.as_object_mut()
-            && let Some(relation) = previous.get("m.relates_to")
-        {
-            object.insert("m.relates_to".to_owned(), relation.clone());
+            .or_failed(self, "edit_local_message")?;
+        let mut value = serde_json::to_value(&message).or_failed(self, "edit_local_message")?;
+        if let Some(object) = value.as_object_mut() {
+            for key in [
+                "m.relates_to",
+                crate::link_previews::BUNDLED_LINK_PREVIEWS,
+                crate::link_previews::LEGACY_BUNDLED_LINK_PREVIEWS,
+            ] {
+                if let Some(retained) = previous.get(key) {
+                    object.insert(key.to_owned(), retained.clone());
+                }
+            }
         }
-        stamp_profile(&mut value, profile);
+        if let Some(profile) = profile {
+            stamp_profile(&mut value, profile);
+        }
         ensure_empty_mentions(&mut value);
 
         let raw = Raw::<AnyMessageLikeEventContent>::from_json_string(value.to_string())
-            .or_failed(self, "edit_local_with_persona")?;
+            .or_failed(self, "edit_local_message")?;
 
         handle
             .edit_raw(raw, "m.room.message".to_owned())
             .await
-            .or_failed(self, "edit_local_with_persona")
+            .or_failed(self, "edit_local_message")
     }
 
     pub(crate) async fn edit_with_persona(
@@ -1046,6 +1149,7 @@ impl Core {
         &self,
         SaveParams {
             persona,
+            base_persona,
             previous_id,
         }: SaveParams,
     ) -> Result<Vec<PersonaView>, RpcError> {
@@ -1055,7 +1159,10 @@ impl Core {
 
         personas.retain(|existing| existing.id != persona.id || existing.id == replaced);
         match personas.iter_mut().find(|existing| existing.id == replaced) {
-            Some(existing) => *existing = persona.clone(),
+            Some(existing) => {
+                merge_persona(existing, &base_persona, &persona);
+                existing.id.clone_from(&persona.id);
+            }
             None => personas.push(persona.clone()),
         }
 
@@ -1217,6 +1324,24 @@ impl Core {
     }
 }
 
+fn merge_persona(current: &mut PersonaView, base: &PersonaView, incoming: &PersonaView) {
+    let (Ok(Value::Object(base)), Ok(Value::Object(incoming)), Ok(Value::Object(mut merged))) = (
+        serde_json::to_value(base),
+        serde_json::to_value(incoming),
+        serde_json::to_value(&*current),
+    ) else {
+        return;
+    };
+    for (field, value) in incoming {
+        if base.get(&field) != Some(&value) {
+            merged.insert(field, value);
+        }
+    }
+    if let Ok(persona) = serde_json::from_value(Value::Object(merged)) {
+        *current = persona;
+    }
+}
+
 fn ensure_empty_mentions(content: &mut Value) {
     if let Some(object) = content.as_object_mut() {
         object
@@ -1258,6 +1383,18 @@ mod tests {
             .expect("a persona")
     }
 
+    #[test]
+    fn persona_catalog_and_selection_events_are_persona_events() {
+        assert!(super::is_persona_event(
+            "fi.mau.msc4461.per_message_profiles.v3"
+        ));
+        assert!(super::is_persona_event(
+            "fyi.cisnt.permessageprofile.roomassociation"
+        ));
+        assert!(!super::is_persona_event("fyi.cisnt.permessageprofileother"));
+        assert!(!super::is_persona_event("m.direct"));
+    }
+
     fn profile(display_name: &str, has_fallback: bool) -> PerMessageProfileView {
         PerMessageProfileView {
             id: Some("kris".to_owned()),
@@ -1267,6 +1404,11 @@ mod tests {
             color_on_light: None,
             color_on_dark: None,
             has_fallback,
+            biography: None,
+            banner_url: None,
+            is_animal: None,
+            has_animal: None,
+            animal_need: None,
         }
     }
 

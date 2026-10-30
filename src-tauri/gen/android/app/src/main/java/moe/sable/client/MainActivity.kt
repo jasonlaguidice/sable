@@ -25,7 +25,9 @@ import androidx.core.view.WindowInsetsControllerCompat
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 import moe.sable.push.ConversationShortcuts
 import org.json.JSONArray
 import org.json.JSONObject
@@ -35,6 +37,7 @@ class MainActivity : TauriActivity() {
   private external fun nativeNetworkChanged(unmetered: Boolean)
   private var networkCallback: ConnectivityManager.NetworkCallback? = null
   private var fullscreenClient: FullscreenChromeClient? = null
+  private val authBrowser = AuthBrowser(this)
   private val fullscreenBackCallback = object : OnBackPressedCallback(false) {
     override fun handleOnBackPressed() {
       fullscreenClient?.exitFullscreen()
@@ -47,7 +50,10 @@ class MainActivity : TauriActivity() {
     super.onCreate(savedInstanceState)
     instance = this
     onBackPressedDispatcher.addCallback(this, fullscreenBackCallback)
-    runCatching { nativeInitSystemBars() }
+    runCatching { nativeInitSystemBars() }.onFailure {
+      Log.e("Sable", "Could not initialize the native Activity bridge", it)
+    }
+    AppLifecycle.start()
     startNetworkMonitor()
     stageShareIntent(intent)
   }
@@ -213,6 +219,7 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onDestroy() {
+    authBrowser.close()
     networkCallback?.let {
       runCatching {
         getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it)
@@ -231,6 +238,22 @@ class MainActivity : TauriActivity() {
     private var hiddenBarsDepth = 0
     private var shownBarsBehavior: Int? = null
 
+    @Keep
+    @JvmStatic
+    fun openAuthUrlNative(url: String) {
+      val activity = checkNotNull(instance) { "Activity is unavailable" }
+      val result = CompletableFuture<Unit>()
+      activity.runOnUiThread {
+        runCatching {
+          activity.authBrowser.open(Uri.parse(url)) { opened ->
+            opened.fold(result::complete) { result.completeExceptionally(it) }
+          }
+        }.onFailure { result.completeExceptionally(it) }
+      }
+      result.get(10, TimeUnit.SECONDS)
+    }
+
+    @Keep
     @JvmStatic
     fun hapticFeedbackNative(strong: Boolean) {
       val activity = instance ?: return
@@ -244,6 +267,7 @@ class MainActivity : TauriActivity() {
 
     // The bars stay transparent under edge-to-edge and the webview paints them,
     // so only the icon contrast is left. setStatusBarColor is a no-op from API 35.
+    @Keep
     @JvmStatic
     fun setStatusBarLightNative(light: Boolean) {
       val activity = instance ?: return
@@ -257,6 +281,7 @@ class MainActivity : TauriActivity() {
     // The inset host pads the webview's parent to the keyboard's final height as
     // soon as the IME animation starts, and that band shows the window
     // background, which follows the system theme rather than the app's.
+    @Keep
     @JvmStatic
     fun setWindowBackgroundNative(color: Int) {
       val activity = instance ?: return
@@ -287,6 +312,7 @@ class MainActivity : TauriActivity() {
       }
     }
 
+    @Keep
     @JvmStatic
     fun setNavigationBarLightNative(light: Boolean) {
       val activity = instance ?: return
@@ -297,6 +323,7 @@ class MainActivity : TauriActivity() {
       }
     }
 
+    @Keep
     @JvmStatic
     fun setSystemBarsHiddenNative(hidden: Boolean) {
       val activity = instance ?: return
@@ -320,6 +347,7 @@ class MainActivity : TauriActivity() {
       }
     }
 
+    @Keep
     @JvmStatic
     fun setSentryEnabledNative(enabled: Boolean) {
       val activity = instance ?: return

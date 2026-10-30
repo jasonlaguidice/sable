@@ -30,23 +30,23 @@ runs:
     - name: Set up Rust
       uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
       with:
-        toolchain: 1.99.0
+        toolchain: 1.99.1
         components: ${{ inputs.components }}
         targets: ${{ inputs.targets }}
 
     # GitHub's own cache service replaces the self-hosted S3 compile cache; one
     # entry per dependency tree, restored on every run that reuses the key.
     - name: Cache Rust artifacts
-      uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         shared-key: ${{ inputs.cache-key }}
         cache-on-failure: true
 
     - name: Set up mise
       if: ${{ inputs.mise == 'true' }}
-      uses: jdx/mise-action@9b200bcecbfd6303e69a4a261b2e09e3757440a7 # v5.2.0
+      uses: jdx/mise-action@8418fedb1110381a0d3ba51a7a415d7c1b884550 # v5.2.2
       with:
-        version: '2026.10.11'
+        version: '2026.10.17'
         cache: true
         env: false
 

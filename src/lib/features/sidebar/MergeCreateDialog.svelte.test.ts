@@ -7,8 +7,20 @@ import type { RoomListItemView } from '#src/generated/protocol';
 
 const roomsFixture = vi.hoisted(() => ({ rooms: [] as RoomListItemView[] }));
 
-vi.mock('$app/navigation', () => ({ goto: () => Promise.resolve() }));
-vi.mock('$app/state', () => ({ page: { url: { pathname: '/' }, params: {}, state: {} } }));
+// A shallow goto stores its state on the page, as SvelteKit does, so a
+// DialogFrame's back guard sees its own history entry and stays open.
+const pageStub = vi.hoisted(() => ({
+  url: { pathname: '/' },
+  params: {} as Record<string, string>,
+  state: {} as Record<string, unknown>,
+}));
+vi.mock('$app/navigation', () => ({
+  goto: vi.fn((_url: string, options?: { state?: Record<string, unknown> }) => {
+    if (options?.state) pageStub.state = options.state;
+    return Promise.resolve();
+  }),
+}));
+vi.mock('$app/state', () => ({ page: pageStub }));
 vi.mock('#lib/i18n.js', () => ({
   i18n: {
     t: (key: string, options?: Record<string, unknown>) =>
