@@ -40,6 +40,12 @@ pre-commit:
       glob: '*.{js,mjs,cjs}'
       run: pnpm exec oxlint {staged_files}
 
+    - name: docs-and-config
+      glob: '*.{md,json,jsonc,yml,yaml,toml}'
+      # Staged files that oxfmt ignores (lockfiles, generated output) leave it no targets.
+      run: pnpm exec oxfmt --no-error-on-unmatched-pattern {staged_files}
+      stage_fixed: true
+
     - name: css
       glob: '*.css'
       run: pnpm exec stylelint --fix --max-warnings 0 {staged_files}

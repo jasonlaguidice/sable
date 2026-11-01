@@ -84,7 +84,8 @@ jobs:
   checks:
     name: Lint, typecheck and tests
     # ESLint runs with projectService, so it needs the generated WASM bindings.
-    needs: build
+    # A formatting failure stops the slower checks from starting.
+    needs: [build, format]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
