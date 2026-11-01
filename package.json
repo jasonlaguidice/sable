@@ -29,6 +29,7 @@
     "stylelint:fix": "stylelint \"src/**/*.{css,svelte}\" --fix",
     "fmt": "oxfmt .",
     "fmt:check": "oxfmt --check .",
+    "verify": "pnpm fmt:check && pnpm stylelint && pnpm lint && pnpm check",
     "knope": "mise run knope --",
     "document-change": "mise run knope:document-change",
     "wasm:build": "node scripts/build/build-wasm.mjs --release",

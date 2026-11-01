@@ -218,8 +218,7 @@ async fn carried_attachment(
     core: &sable_core::Core,
     request: &impl Carried,
 ) -> Result<(), RpcError> {
-    core.send_attachment(request.metadata()?, request.bytes()?)
-        .await
+    Box::pin(core.send_attachment(request.metadata()?, request.bytes()?)).await
 }
 
 async fn carried_upload(

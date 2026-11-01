@@ -124,6 +124,9 @@ jobs:
 
       - name: Run svelte-check
         if: ${{ !cancelled() }}
+        # The default Node heap (about 2 GB) is too small for the type graph.
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
         run: pnpm check
 
       - name: Run Vitest with coverage thresholds
