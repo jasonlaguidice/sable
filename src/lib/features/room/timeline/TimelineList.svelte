@@ -2,6 +2,7 @@
   import { page } from '$app/state';
   import { onDestroy, untrack, type Snippet } from 'svelte';
   import { on } from 'svelte/events';
+  import { SvelteMap } from 'svelte/reactivity';
   import { fade, fly } from 'svelte/transition';
   import { cubicOut } from 'svelte/easing';
   import ArrowDownIcon from 'phosphor-svelte/lib/ArrowDownIcon';
@@ -251,8 +252,24 @@
   );
   // `itemRoomIds` is only ever populated for a merged timeline, so this
   // falls straight through to the plain `roomId` prop for a real room.
+  // visibleTimelineItems clones an item when it absorbs hidden read receipts,
+  // so a clone resolves by its event id instead of its object identity.
+  let roomIdByEventId = $derived.by(() => {
+    if (!itemRoomIds) return null;
+    const byEventId = new SvelteMap<string, string>();
+    for (const item of timeline.items) {
+      const itemRoomId = itemRoomIds.get(item);
+      if (itemRoomId !== undefined && item.event_id !== null) {
+        byEventId.set(item.event_id, itemRoomId);
+      }
+    }
+    return byEventId;
+  });
   function resolveItemRoomId(item: TimelineItemView): string | undefined {
-    return itemRoomIds?.get(item) ?? roomId;
+    const byIdentity = itemRoomIds?.get(item);
+    if (byIdentity !== undefined) return byIdentity;
+    const byEventId = item.event_id !== null ? roomIdByEventId?.get(item.event_id) : undefined;
+    return byEventId ?? roomId;
   }
   function resolveItemMembers(itemRoomId: string | undefined): readonly MemberView[] {
     return membersFor && itemRoomId !== undefined ? membersFor(itemRoomId) : members;

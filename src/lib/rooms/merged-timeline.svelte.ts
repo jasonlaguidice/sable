@@ -1,4 +1,4 @@
-import type { SubscriptionId, TimelineItemView } from '#src/generated/protocol';
+import type { TimelineItemView } from '#src/generated/protocol';
 
 import type { CoreClient } from '#lib/core/client.svelte.js';
 
@@ -44,6 +44,17 @@ function anchoredSortKeys(items: readonly TimelineItemView[]): readonly number[]
   return keys.map((key) => key ?? 0);
 }
 
+// Timestamp of the oldest real item a child holds, or +Infinity when it holds none.
+function oldestLoadedTimestamp(items: readonly TimelineItemView[]): number {
+  const oldest = items.find(
+    (item) =>
+      item.content.kind !== 'read_marker' &&
+      item.content.kind !== 'timeline_start' &&
+      item.content.kind !== 'date_divider'
+  );
+  return oldest?.timestamp ?? Number.POSITIVE_INFINITY;
+}
+
 // Combines one RoomTimeline per child room into a single live view shaped
 // like TimelineSnapshot, so TimelineList.svelte can render a merge the same
 // way it renders a real room's timeline.
@@ -52,14 +63,8 @@ function anchoredSortKeys(items: readonly TimelineItemView[]): readonly number[]
 // unique within one room's own timeline, so two children's items can share
 // an id
 export class MergedTimeline implements TimelineSnapshot {
-  items = $state.raw<readonly TimelineItemView[]>([]);
-  // Extra field beyond TimelineSnapshot. RoomTimeline has no equivalent.
-  itemRoomIds = $state.raw<WeakMap<TimelineItemView, string>>(new WeakMap());
   loading = $state(false);
   hasSnapshot = $state(false);
-  // Set explicitly in paginateBackward/stop, since mirroring children's own
-  // pagination state would fight each child's settle-timer flicker guard.
-  backwardPagination = $state<BackwardPaginationState>('idle');
   forwardPagination = $state<ForwardPaginationState>('idle');
   error = $state<string | null>(null);
   readonly mode: TimelineMode = MERGED_MODE;
@@ -69,23 +74,44 @@ export class MergedTimeline implements TimelineSnapshot {
   readonly canResumeLive = false;
   readonly reachesLatest = true;
 
-  private children: readonly ChildEntry[] = [];
-  private stopCoreEvents: (() => void) | null = null;
+  private children = $state.raw<readonly ChildEntry[]>([]);
+  private paginating = $state(false);
   private session = 0;
+
+  // Derived from the children's own items, so the merge always reflects what
+  // each child currently holds regardless of the order diffs are applied in.
+  // items and itemRoomIds come from the same computation.
+  private readonly view = $derived.by(() => this.computeView());
 
   constructor(private readonly core: CoreClient) {}
 
+  // Items at or after the frontier: older history that some child has not
+  // paginated far enough to cover is held back.
+  get items(): readonly TimelineItemView[] {
+    return this.view.items;
+  }
+
+  // Extra field beyond TimelineSnapshot. RoomTimeline has no equivalent.
+  get itemRoomIds(): WeakMap<TimelineItemView, string> {
+    return this.view.itemRoomIds;
+  }
+
+  // 'loading' while a pagination round is in flight, 'end' once every child
+  // is exhausted. Not mirrored from the children, which would fight each
+  // child's settle-timer flicker guard.
+  get backwardPagination(): BackwardPaginationState {
+    if (this.paginating) return 'loading';
+    return this.allChildrenAtEnd() ? 'end' : 'idle';
+  }
+
   async start(childRoomIds: readonly string[], hiddenEvents = false): Promise<void> {
     const session = ++this.session;
-    this.detachCoreListener();
     const previousChildren = this.children;
     this.children = [];
-    this.items = [];
-    this.itemRoomIds = new WeakMap();
+    this.paginating = false;
     this.loading = true;
     this.error = null;
     this.hasSnapshot = false;
-    this.backwardPagination = 'idle';
     this.forwardPagination = 'idle';
 
     await Promise.all(previousChildren.map(([, timeline]) => timeline.stop()));
@@ -135,26 +161,23 @@ export class MergedTimeline implements TimelineSnapshot {
       return;
     }
 
-    this.attachCoreListener();
-    this.recompute();
     this.hasSnapshot = true;
     this.loading = false;
   }
 
   async paginateBackward(count: number): Promise<boolean> {
-    if (this.backwardPagination === 'end') return true;
-    if (this.children.length === 0) return true;
+    if (this.children.length === 0 || this.allChildrenAtEnd()) return true;
 
     const session = this.session;
-    this.backwardPagination = 'loading';
+    this.paginating = true;
 
     try {
+      const before = this.items.length;
       for (let round = 0; round < MAX_BACKWARD_RETARGET_ROUNDS; round += 1) {
-        const target = this.oldestNonEndChild();
+        const target = this.shallowestNonEndChild();
         if (!target) break;
 
         const [roomId, timeline] = target;
-        const before = this.items.length;
         try {
           await timeline.paginateBackward(count);
         } catch (error) {
@@ -167,12 +190,10 @@ export class MergedTimeline implements TimelineSnapshot {
         if (session !== this.session) return false;
 
         const revealed = this.items.length - before;
-        if (this.allChildrenAtEnd() || revealed >= count) break;
+        if (this.allChildrenAtEnd() || (revealed >= count && !this.hasHeldBackItems())) break;
       }
     } finally {
-      if (session === this.session) {
-        this.backwardPagination = this.allChildrenAtEnd() ? 'end' : 'idle';
-      }
+      if (session === this.session) this.paginating = false;
     }
     return this.backwardPagination === 'end';
   }
@@ -183,20 +204,20 @@ export class MergedTimeline implements TimelineSnapshot {
 
   async stop(): Promise<void> {
     this.session += 1;
-    this.detachCoreListener();
     const children = this.children;
     this.children = [];
-    this.items = [];
-    this.itemRoomIds = new WeakMap();
+    this.paginating = false;
     this.loading = false;
     this.hasSnapshot = false;
-    this.backwardPagination = 'idle';
     this.forwardPagination = 'idle';
     this.error = null;
     await Promise.all(children.map(([, timeline]) => timeline.stop()));
   }
 
-  private recompute(): void {
+  private computeView(): {
+    items: readonly TimelineItemView[];
+    itemRoomIds: WeakMap<TimelineItemView, string>;
+  } {
     const pairs: Array<readonly [item: TimelineItemView, roomId: string, sortKey: number]> = [];
     for (const [roomId, timeline] of this.children) {
       const items = timeline.items;
@@ -205,41 +226,43 @@ export class MergedTimeline implements TimelineSnapshot {
     }
     pairs.sort((a, b) => a[2] - b[2]);
 
+    const frontier = this.frontier();
     const merged: TimelineItemView[] = [];
     const roomIds = new WeakMap<TimelineItemView, string>();
-    for (const [item, roomId] of pairs) {
+    for (const [item, roomId, sortKey] of pairs) {
+      if (sortKey < frontier) continue;
       merged.push(item);
       roomIds.set(item, roomId);
     }
-    this.items = merged;
-    this.itemRoomIds = roomIds;
+    return { items: merged, itemRoomIds: roomIds };
   }
 
-  private attachCoreListener(): void {
-    this.detachCoreListener();
-    const subscriptionIds = this.children
-      .map(([, timeline]) => timeline.subscriptionId)
-      .filter((id): id is SubscriptionId => id !== null);
-    this.stopCoreEvents = this.core.subscribeEvents((event) => {
-      if (event.type !== 'timeline_diff') return;
-      if (!subscriptionIds.includes(event.subscription)) return;
-      this.recompute();
-    });
+  // The newest of the non-exhausted children's oldest loaded items. History
+  // older than this still has an unfetched gap in at least one child. A
+  // non-exhausted child with nothing loaded has an unfetched gap everywhere.
+  private frontier(): number {
+    let frontier = Number.NEGATIVE_INFINITY;
+    for (const [, timeline] of this.children) {
+      if (timeline.backwardPagination === 'end') continue;
+      frontier = Math.max(frontier, oldestLoadedTimestamp(timeline.items));
+    }
+    return frontier;
   }
 
-  private detachCoreListener(): void {
-    this.stopCoreEvents?.();
-    this.stopCoreEvents = null;
+  private hasHeldBackItems(): boolean {
+    let total = 0;
+    for (const [, timeline] of this.children) total += timeline.items.length;
+    return total > this.items.length;
   }
 
-  private oldestNonEndChild(): ChildEntry | null {
+  private shallowestNonEndChild(): ChildEntry | null {
     let best: ChildEntry | null = null;
-    let bestTimestamp = Number.POSITIVE_INFINITY;
+    let bestTimestamp = Number.NEGATIVE_INFINITY;
     for (const entry of this.children) {
       const [, timeline] = entry;
       if (timeline.backwardPagination === 'end') continue;
-      const timestamp = timeline.items[0]?.timestamp ?? Number.NEGATIVE_INFINITY;
-      if (best === null || timestamp < bestTimestamp) {
+      const timestamp = oldestLoadedTimestamp(timeline.items);
+      if (best === null || timestamp > bestTimestamp) {
         bestTimestamp = timestamp;
         best = entry;
       }
@@ -248,7 +271,7 @@ export class MergedTimeline implements TimelineSnapshot {
   }
 
   private allChildrenAtEnd(): boolean {
-    if (this.children.length === 0) return true;
+    if (this.children.length === 0) return false;
     return this.children.every(([, timeline]) => timeline.backwardPagination === 'end');
   }
 }

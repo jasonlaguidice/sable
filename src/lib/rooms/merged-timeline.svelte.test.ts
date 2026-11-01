@@ -151,9 +151,18 @@ class FakeCore {
       return Promise.resolve({ direction, reached_end: true });
     }
 
-    this.emit({ type: 'timeline_pagination', subscription, loading: false, reached_start: true });
+    this.emit({
+      type: 'timeline_pagination',
+      subscription,
+      loading: false,
+      reached_start: true,
+    });
     for (const value of page)
-      this.emit({ type: 'timeline_diff', subscription, diffs: [{ op: 'push_front', value }] });
+      this.emit({
+        type: 'timeline_diff',
+        subscription,
+        diffs: [{ op: 'push_front', value }],
+      });
     return Promise.resolve({ direction, reached_end: pages.length === 0 });
   }
 
@@ -183,6 +192,13 @@ class FakeCore {
   }
 }
 
+// Children with no queued history report their start on the first pagination,
+// which lifts the merge's frontier so every loaded item shows.
+async function startExhausted(merged: MergedTimeline, roomIds: string[]): Promise<void> {
+  await merged.start(roomIds);
+  await merged.paginateBackward(1);
+}
+
 function core(): CoreClient {
   return new FakeCore() as unknown as CoreClient;
 }
@@ -193,7 +209,7 @@ test('merges items from every child into one timestamp-ordered array', async () 
   fake.itemsByRoom.set('!b:example.org', [item('b-1', 10), item('b-4', 40)]);
   const merged = new MergedTimeline(fake as unknown as CoreClient);
 
-  await merged.start(['!a:example.org', '!b:example.org']);
+  await startExhausted(merged, ['!a:example.org', '!b:example.org']);
 
   expect(merged.items.map((entry) => entry.id)).toEqual(['b-1', 'a-2', 'a-3', 'b-4']);
   expect(merged.hasSnapshot).toBe(true);
@@ -215,7 +231,7 @@ test('a child room read_marker merges in next to its own neighbors, not at times
   ]);
   const merged = new MergedTimeline(fake as unknown as CoreClient);
 
-  await merged.start(['!a:example.org', '!b:example.org']);
+  await startExhausted(merged, ['!a:example.org', '!b:example.org']);
 
   expect(merged.items.map((entry) => entry.id)).toEqual([
     'b-old',
@@ -236,7 +252,7 @@ test('itemRoomIds attributes every item to its real child room, collision-safe',
   fake.itemsByRoom.set('!b:example.org', [item('dup', 20, '$b-event')]);
   const merged = new MergedTimeline(fake as unknown as CoreClient);
 
-  await merged.start(['!a:example.org', '!b:example.org']);
+  await startExhausted(merged, ['!a:example.org', '!b:example.org']);
 
   const fromA = merged.items.find((entry) => entry.event_id === '$a-event');
   const fromB = merged.items.find((entry) => entry.event_id === '$b-event');
@@ -269,58 +285,141 @@ test('hasSnapshot only flips once every child has reported its own snapshot', as
   expect(merged.loading).toBe(true);
   expect(merged.hasSnapshot).toBe(false);
 
-  pendingA.resolve({ subscription: 1, items: [item('a-1', 10)], aggregations: [] });
+  pendingA.resolve({
+    subscription: 1,
+    items: [item('a-1', 10)],
+    aggregations: [],
+  });
   await Promise.resolve();
   await Promise.resolve();
   expect(merged.hasSnapshot).toBe(false);
 
-  pendingB.resolve({ subscription: 2, items: [item('b-1', 20)], aggregations: [] });
+  pendingB.resolve({
+    subscription: 2,
+    items: [item('b-1', 20)],
+    aggregations: [],
+  });
   await start;
+  fake.subscriptionRoomIds.set(1, '!a:example.org');
+  fake.subscriptionRoomIds.set(2, '!b:example.org');
+  await merged.paginateBackward(1);
 
   expect(merged.hasSnapshot).toBe(true);
   expect(merged.items).toHaveLength(2);
 });
 
-test('backward pagination targets the child with the oldest loaded item and stops once satisfied', async () => {
+test('backward pagination targets the child whose oldest loaded item is the newest', async () => {
   const fake = new FakeCore();
   fake.itemsByRoom.set('!a:example.org', [item('a-recent', 1000)]);
   fake.itemsByRoom.set('!b:example.org', [item('b-recent', 100)]);
-  // B currently holds the oldest boundary (100 < 1000) and has a page ready.
-  fake.historyByRoom.set('!b:example.org', [[item('b-old', 50)]]);
+  // A is the shallowest child (its oldest loaded item is 1000, newer than B's 100).
+  fake.historyByRoom.set('!a:example.org', [[item('a-old', 50)]]);
   const merged = new MergedTimeline(fake as unknown as CoreClient);
   await merged.start(['!a:example.org', '!b:example.org']);
 
-  const reachedEnd = await merged.paginateBackward(1);
+  expect(merged.items.map((entry) => entry.id)).toEqual(['a-recent']);
 
-  expect(fake.paginateCalls.map((call) => call.roomId)).toEqual(['!b:example.org']);
-  expect(merged.items.map((entry) => entry.id)).toEqual(['b-old', 'b-recent', 'a-recent']);
-  // B is exhausted (its only page came back with no more pages queued) but A
-  // was never touched, so the merge as a whole is not at 'end' yet.
-  expect(reachedEnd).toBe(false);
-  expect(merged.backwardPagination).toBe('idle');
+  await merged.paginateBackward(1);
+
+  // A is exhausted after its page, but a-old predates B's loaded depth, so B
+  // is paginated next and a-old is revealed once B reports its start.
+  expect(fake.paginateCalls.map((call) => call.roomId)).toEqual([
+    '!a:example.org',
+    '!b:example.org',
+  ]);
+  expect(merged.items.map((entry) => entry.id)).toEqual(['a-old', 'b-recent', 'a-recent']);
 });
 
-test('backward pagination re-targets to the next-oldest child across multiple rounds', async () => {
+test('backward pagination re-targets to the next-shallowest child across multiple rounds', async () => {
   const fake = new FakeCore();
   fake.itemsByRoom.set('!a:example.org', [item('a-recent', 1000)]);
   fake.itemsByRoom.set('!b:example.org', [item('b-recent', 900)]);
-  // B starts as the older boundary; once its single page is exhausted the
-  // merge must re-target to A rather than stopping or re-asking B.
-  fake.historyByRoom.set('!b:example.org', [[item('b-old', 500)]]);
   fake.historyByRoom.set('!a:example.org', [[item('a-old', 400)]]);
+  fake.historyByRoom.set('!b:example.org', [[item('b-old', 500)]]);
   const merged = new MergedTimeline(fake as unknown as CoreClient);
   await merged.start(['!a:example.org', '!b:example.org']);
 
-  // Ask for more than either child's single page holds, forcing a second round.
   const reachedEnd = await merged.paginateBackward(5);
 
   expect(fake.paginateCalls.map((call) => call.roomId)).toEqual([
-    '!b:example.org',
     '!a:example.org',
+    '!b:example.org',
   ]);
   expect(merged.items.map((entry) => entry.id)).toEqual(['a-old', 'b-old', 'b-recent', 'a-recent']);
   expect(reachedEnd).toBe(true);
   expect(merged.backwardPagination).toBe('end');
+});
+
+test('items older than the frontier stay hidden until the shallow child is paginated past them', async () => {
+  const fake = new FakeCore();
+  fake.itemsByRoom.set('!a:example.org', [item('a-700', 700), item('a-1000', 1000)]);
+  fake.itemsByRoom.set('!b:example.org', [item('b-100', 100), item('b-900', 900)]);
+  fake.historyByRoom.set('!a:example.org', [[item('a-500', 500)], [item('a-200', 200)]]);
+  const merged = new MergedTimeline(fake as unknown as CoreClient);
+  await merged.start(['!a:example.org', '!b:example.org']);
+
+  expect(merged.items.map((entry) => entry.id)).toEqual(['a-700', 'b-900', 'a-1000']);
+
+  const reachedEnd = await merged.paginateBackward(1);
+
+  expect(fake.paginateCalls.map((call) => call.roomId)).toEqual([
+    '!a:example.org',
+    '!a:example.org',
+  ]);
+  expect(merged.items.map((entry) => entry.id)).toEqual([
+    'b-100',
+    'a-200',
+    'a-500',
+    'a-700',
+    'b-900',
+    'a-1000',
+  ]);
+  expect(reachedEnd).toBe(false);
+  expect(merged.backwardPagination).toBe('idle');
+});
+
+test('backwardPagination reads loading while a pagination round is in flight', async () => {
+  const fake = new FakeCore();
+  fake.itemsByRoom.set('!a:example.org', [item('a-1', 10)]);
+  const pending = deferred<{ direction: 'backward'; reached_end: boolean }>();
+  fake.paginate = (subscription, _direction) => {
+    fake.paginateCalls.push({ subscription, roomId: '!a:example.org' });
+    return pending.promise;
+  };
+  const merged = new MergedTimeline(fake as unknown as CoreClient);
+  await merged.start(['!a:example.org']);
+
+  const done = merged.paginateBackward(5);
+  expect(merged.backwardPagination).toBe('loading');
+  pending.resolve({ direction: 'backward', reached_end: true });
+  await done;
+
+  expect(merged.backwardPagination).toBe('end');
+});
+
+test('merged items reflect a child diff regardless of listener registration order', async () => {
+  const fake = new FakeCore();
+  fake.itemsByRoom.set('!a:example.org', [item('a-1', 10)]);
+  fake.itemsByRoom.set('!b:example.org', [item('b-1', 20)]);
+  const merged = new MergedTimeline(fake as unknown as CoreClient);
+  await startExhausted(merged, ['!a:example.org', '!b:example.org']);
+
+  // A listener registered before any child applies its diff reads the merge
+  // while the child state is mid-update.
+  const seen: string[][] = [];
+  fake.subscribeEvents(() => {
+    seen.push(merged.items.map((entry) => entry.id));
+  });
+  const incoming = item('b-2', 30);
+  fake.emit({
+    type: 'timeline_diff',
+    subscription: 2,
+    diffs: [{ op: 'push_back', value: incoming }],
+  });
+
+  expect(merged.items.map((entry) => entry.id)).toEqual(['a-1', 'b-1', 'b-2']);
+  expect(merged.itemRoomIds.get(incoming)).toBe('!b:example.org');
+  expect(merged.items.every((entry) => merged.itemRoomIds.has(entry))).toBe(true);
 });
 
 test('a failing child is excluded with a warning but does not break the merge', async () => {
@@ -413,7 +512,11 @@ test('stopping while a child subscription is still in flight leaves nothing leak
   fake.subscribeTimeline = (_roomId, _focus, _hiddenEvents) => {
     call += 1;
     if (call === 1) {
-      return Promise.resolve({ subscription: 1, items: [item('a-1', 10)], aggregations: [] });
+      return Promise.resolve({
+        subscription: 1,
+        items: [item('a-1', 10)],
+        aggregations: [],
+      });
     }
     return pendingB.promise;
   };
@@ -424,7 +527,11 @@ test('stopping while a child subscription is still in flight leaves nothing leak
   await Promise.resolve();
 
   const stop = merged.stop();
-  pendingB.resolve({ subscription: 2, items: [item('b-1', 20)], aggregations: [] });
+  pendingB.resolve({
+    subscription: 2,
+    items: [item('b-1', 20)],
+    aggregations: [],
+  });
   await Promise.all([start, stop]);
 
   expect(merged.items).toEqual([]);
