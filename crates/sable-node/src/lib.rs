@@ -278,7 +278,7 @@ impl SableCore {
         env.spawn_future(async move {
             let request = serde_json::from_str(&request)
                 .map_err(|error| js_err(&core.failed("send_attachment", error)))?;
-            core.send_attachment(request, bytes)
+            Box::pin(core.send_attachment(request, bytes))
                 .await
                 .map_err(|error| js_err(&error))
         })
