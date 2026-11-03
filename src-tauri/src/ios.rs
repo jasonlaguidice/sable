@@ -19,7 +19,11 @@ use objc2_photos::{
 };
 
 #[tauri::command]
-pub async fn open_in_app_auth_url(window: tauri::WebviewWindow, url: String) -> Result<(), String> {
+pub(crate) async fn open_in_app_auth_url(
+    window: tauri::WebviewWindow,
+    id: String,
+    url: String,
+) -> Result<(), String> {
     let parsed = tauri::Url::parse(&url).map_err(|_| "invalid authentication URL")?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         return Err("authentication requires an HTTP or HTTPS URL".into());
@@ -39,14 +43,17 @@ pub async fn open_in_app_auth_url(window: tauri::WebviewWindow, url: String) -> 
                 return;
             };
             let value = NSString::from_str(parsed.as_str());
+            let id = NSString::from_str(&id);
             let Some(url) = NSURL::URLWithString(&value) else {
                 return;
             };
-            // with_webview runs on the main thread and owns the view controller.
+            // SAFETY: with_webview runs on the main thread and view_controller() is the live UIViewController owned by the webview
+            let controller: &AnyObject = unsafe { &*webview.view_controller().cast::<AnyObject>() };
+            // SAFETY: SableAuthBrowser declares presentURL:id:from:completion: as (NSURL, NSString, UIViewController, void block) returning void, all arguments are live objects
             unsafe {
-                let controller: &AnyObject = &*webview.view_controller().cast();
                 let _: () = msg_send![class,
                     presentURL: &*url,
+                    id: &*id,
                     from: controller,
                     completion: &*completion
                 ];
@@ -63,6 +70,22 @@ pub async fn open_in_app_auth_url(window: tauri::WebviewWindow, url: String) -> 
     }
 }
 
+#[tauri::command]
+pub(crate) async fn close_in_app_auth_window(
+    window: tauri::WebviewWindow,
+    id: String,
+) -> Result<(), String> {
+    window
+        .with_webview(move |_| {
+            if let Some(class) = AnyClass::get(c"SableAuthBrowser") {
+                let id = NSString::from_str(&id);
+                // SAFETY: SableAuthBrowser declares dismissWithId: taking an NSString and returning void
+                let _: () = unsafe { msg_send![class, dismissWithId: &*id] };
+            }
+        })
+        .map_err(|error| error.to_string())
+}
+
 pub(crate) fn watch_network(core: &std::sync::Arc<sable_core::Core>) -> Result<(), String> {
     let class = AnyClass::get(c"SableNetwork").ok_or("network monitor bridge is unavailable")?;
     let core = std::sync::Arc::downgrade(core);
@@ -71,18 +94,18 @@ pub(crate) fn watch_network(core: &std::sync::Arc<sable_core::Core>) -> Result<(
             core.set_search_network_unmetered(unmetered.as_bool());
         }
     });
-    unsafe {
-        let _: () = msg_send![class, startWithHandler: &*handler];
-    }
+    // SAFETY: SableNetwork declares startWithHandler: taking a (BOOL) block and returning void, and the callee copies the block
+    let _: () = unsafe { msg_send![class, startWithHandler: &*handler] };
     Ok(())
 }
 
 /// Synchronizes the native SDK with the webview's telemetry preference.
-pub fn set_sentry_enabled(enabled: bool) -> Result<(), String> {
+pub(crate) fn set_sentry_enabled(enabled: bool) -> Result<(), String> {
     let class = AnyClass::get(c"SableSentry").ok_or("Sentry Cocoa bridge is unavailable")?;
     let dsn = NSString::from_str(option_env!("SENTRY_DSN").unwrap_or_default());
     let environment = NSString::from_str(option_env!("SENTRY_ENVIRONMENT").unwrap_or_default());
     let release = NSString::from_str(option_env!("SENTRY_APP_VERSION").unwrap_or_default());
+    // SAFETY: SableSentry declares setEnabled:dsn:environment:release: as (BOOL, NSString, NSString, NSString) returning void, all strings are live
     unsafe {
         let _: () = msg_send![class,
             setEnabled: enabled,
@@ -112,8 +135,19 @@ fn share_sentry_consent(enabled: bool) -> Result<(), String> {
 }
 
 /// # Errors
+/// When the Info.plist lacks `SableKeychainGroup`.
+pub(crate) fn keychain_group() -> Result<String, String> {
+    use objc2_foundation::NSBundle;
+    NSBundle::mainBundle()
+        .objectForInfoDictionaryKey(&NSString::from_str("SableKeychainGroup"))
+        .and_then(|value| value.downcast::<NSString>().ok())
+        .map(|group| group.to_string())
+        .ok_or_else(|| "missing SableKeychainGroup in Info.plist".to_owned())
+}
+
+/// # Errors
 /// When the signed app has no accessible App Group container.
-pub fn shared_store_dir() -> Result<std::path::PathBuf, String> {
+pub(crate) fn shared_store_dir() -> Result<std::path::PathBuf, String> {
     use objc2_foundation::{NSBundle, NSFileManager};
     let bundle = NSBundle::mainBundle();
     let identifier = bundle
@@ -132,25 +166,24 @@ pub fn shared_store_dir() -> Result<std::path::PathBuf, String> {
 }
 
 /// # Errors
+/// When the attribute cannot be set.
+pub(crate) fn exclude_from_backup(path: &std::path::Path) -> Result<(), String> {
+    use objc2_foundation::{NSNumber, NSURL, NSURLIsExcludedFromBackupKey};
+    let url =
+        NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&path.to_string_lossy()), true);
+    let excluded = NSNumber::numberWithBool(true);
+    // SAFETY: the backup exclusion key takes an NSNumber holding a boolean.
+    unsafe { url.setResourceValue_forKey_error(Some(&excluded), NSURLIsExcludedFromBackupKey) }
+        .map_err(|error| error.to_string())
+}
+
+/// # Errors
 /// When the shared policy cannot be written.
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "persisted notification preferences"
-)]
-pub fn write_push_policy(
-    enabled: bool,
-    content: bool,
-    encrypted_content: bool,
-    sounds: bool,
-    notify_once: bool,
-    clear_on_read: bool,
-    quiet_when_active_elsewhere: bool,
-) -> Result<(), String> {
+pub(crate) fn write_push_policy(policy: crate::NotificationPolicy) -> Result<(), String> {
     let root = shared_store_dir()?;
-    let value = serde_json::json!({"enabled":enabled,"content":content,"encrypted_content":encrypted_content,"sounds":sounds,"notify_once":notify_once,"clear_on_read":clear_on_read,"quiet_when_active_elsewhere":quiet_when_active_elsewhere});
-    let temporary = root.join("push-policy.json.tmp");
-    std::fs::write(&temporary, value.to_string()).map_err(|error| error.to_string())?;
-    std::fs::rename(temporary, root.join("push-policy.json")).map_err(|error| error.to_string())
+    let value = serde_json::to_vec(&policy).map_err(|error| error.to_string())?;
+    sable_core::store::write_atomic(&root.join("push-policy.json"), &value)
+        .map_err(|error| error.to_string())
 }
 
 #[link(name = "Photos", kind = "framework")]
@@ -161,6 +194,7 @@ fn allowed(status: PHAuthorizationStatus) -> bool {
 }
 
 fn authorize_blocking() -> Result<(), String> {
+    // SAFETY: a class method that only reads the current authorization and is callable from any thread
     let status =
         unsafe { PHPhotoLibrary::authorizationStatusForAccessLevel(PHAccessLevel::AddOnly) };
     if allowed(status) {
@@ -179,6 +213,7 @@ fn authorize_blocking() -> Result<(), String> {
             let _ = sender.send(status);
         }
     });
+    // SAFETY: the handler block takes one PHAuthorizationStatus as the API requires, Photos copies it, and it may run on any queue because it only sends on a Mutex-guarded channel
     unsafe {
         PHPhotoLibrary::requestAuthorizationForAccessLevel_handler(
             PHAccessLevel::AddOnly,
@@ -218,28 +253,30 @@ fn write_to_photos(
         leaf.to_string_lossy()
     ));
     std::fs::write(&path, bytes).map_err(|error| format!("failed to write photo: {error}"))?;
-    let result = unsafe {
-        let path = NSString::from_str(&path.to_string_lossy());
-        let url = NSURL::fileURLWithPath(&path);
-        let change: RcBlock<dyn Fn()> = RcBlock::new(move || {
-            let request = PHAssetCreationRequest::creationRequestForAsset();
-            request.addResourceWithType_fileURL_options(resource_type, &url, None);
+    let file = NSString::from_str(&path.to_string_lossy());
+    let url = NSURL::fileURLWithPath(&file);
+    let change: RcBlock<dyn Fn()> = RcBlock::new(move || {
+        // SAFETY: creation requests are only valid inside a performChanges block, which this closure is
+        let request = unsafe { PHAssetCreationRequest::creationRequestForAsset() };
+        // SAFETY: url is a live file URL to a file that exists until after performChangesAndWait returns
+        unsafe { request.addResourceWithType_fileURL_options(resource_type, &url, None) };
+    });
+    // SAFETY: sharedPhotoLibrary has no preconditions
+    let library = unsafe { PHPhotoLibrary::sharedPhotoLibrary() };
+    // SAFETY: change is a live no-argument block that runs synchronously before this call returns
+    let result =
+        unsafe { library.performChangesAndWait_error(RcBlock::as_ptr(&change)) }.map_err(|error| {
+            format!(
+                "failed to save media to Photos: {}",
+                error.localizedDescription()
+            )
         });
-        PHPhotoLibrary::sharedPhotoLibrary()
-            .performChangesAndWait_error(RcBlock::as_ptr(&change))
-            .map_err(|error| {
-                format!(
-                    "failed to save media to Photos: {}",
-                    error.localizedDescription()
-                )
-            })
-    };
     let _ = std::fs::remove_file(path);
     result
 }
 
 #[tauri::command]
-pub async fn save_media_to_photos(request: tauri::ipc::Request<'_>) -> Result<(), String> {
+pub(crate) async fn save_media_to_photos(request: tauri::ipc::Request<'_>) -> Result<(), String> {
     let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
         return Err("the media bytes must ride the request body".into());
     };
@@ -260,19 +297,27 @@ pub async fn save_media_to_photos(request: tauri::ipc::Request<'_>) -> Result<()
 }
 
 // WKWebView cannot hide the form accessory bar, so swap WKContentView's class for a subclass whose inputAccessoryView is nil.
-extern "C-unwind" fn input_accessory_view_nil(_this: &AnyObject, _cmd: Sel) -> *mut AnyObject {
+const extern "C-unwind" fn input_accessory_view_nil(
+    _this: &AnyObject,
+    _cmd: Sel,
+) -> *mut AnyObject {
     std::ptr::null_mut()
 }
 
-pub fn hide_form_accessory_bar(window: &tauri::WebviewWindow) {
-    let _ = window.with_webview(|webview| unsafe {
-        let webview: *mut AnyObject = webview.inner().cast();
-        let scroll_view: *mut AnyObject = msg_send![&*webview, scrollView];
-        let subviews: *mut AnyObject = msg_send![&*scroll_view, subviews];
-        let count: usize = msg_send![&*subviews, count];
+pub(crate) fn hide_form_accessory_bar(window: &tauri::WebviewWindow) {
+    let _ = window.with_webview(|webview| {
+        // SAFETY: with_webview runs on the main thread and inner() is the live WKWebView
+        let webview: &AnyObject = unsafe { &*webview.inner().cast::<AnyObject>() };
+        // SAFETY: WKWebView.scrollView is a non-nil UIScrollView
+        let scroll_view: &AnyObject = unsafe { msg_send![webview, scrollView] };
+        // SAFETY: UIView.subviews returns a non-nil NSArray
+        let subviews: &AnyObject = unsafe { msg_send![scroll_view, subviews] };
+        // SAFETY: NSArray.count returns NSUInteger
+        let count: usize = unsafe { msg_send![subviews, count] };
         for index in 0..count {
-            let subview: *mut AnyObject = msg_send![&*subviews, objectAtIndex: index];
-            let class = (*subview).class();
+            // SAFETY: index is below count, so objectAtIndex: returns a live element
+            let subview: &AnyObject = unsafe { msg_send![subviews, objectAtIndex: index] };
+            let class = subview.class();
             if !class.name().to_bytes().starts_with(b"WKContent") {
                 continue;
             }
@@ -282,31 +327,44 @@ pub fn hide_form_accessory_bar(window: &tauri::WebviewWindow) {
                 continue;
             };
             // Registered once per process; a second window finds it by name.
-            let subclass = match AnyClass::get(&name) {
-                Some(subclass) => subclass,
-                None => {
-                    let Some(mut builder) = ClassBuilder::new(&name, class) else {
-                        continue;
-                    };
+            let subclass = if let Some(subclass) = AnyClass::get(&name) {
+                subclass
+            } else {
+                let Some(mut builder) = ClassBuilder::new(&name, class) else {
+                    continue;
+                };
+                // SAFETY: the function takes (self, _cmd) and returns an object pointer, matching the inputAccessoryView signature
+                unsafe {
                     builder.add_method(
                         sel!(inputAccessoryView),
                         input_accessory_view_nil as extern "C-unwind" fn(_, _) -> _,
                     );
-                    builder.register()
                 }
+                builder.register()
             };
-            AnyObject::set_class(&*subview, subclass);
+            // SAFETY: subclass derives from the view's current class and adds no ivars, so the layout is unchanged
+            unsafe { AnyObject::set_class(subview, subclass) };
         }
     });
 }
 
 #[tauri::command]
-pub fn set_system_bars_hidden(window: tauri::WebviewWindow, hidden: bool) -> Result<(), String> {
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "tauri extracts command arguments by value"
+)]
+pub(crate) fn set_system_bars_hidden(
+    window: tauri::WebviewWindow,
+    hidden: bool,
+) -> Result<(), String> {
     window
-        .with_webview(move |webview| unsafe {
-            let controller: *mut AnyObject = webview.view_controller().cast();
-            let _: () = msg_send![&*controller, setPrefersStatusBarHidden: hidden];
-            let _: () = msg_send![&*controller, setPrefersHomeIndicatorAutoHidden: hidden];
+        .with_webview(move |webview| {
+            // SAFETY: with_webview runs on the main thread and view_controller() is the live UIViewController
+            let controller: &AnyObject = unsafe { &*webview.view_controller().cast::<AnyObject>() };
+            // SAFETY: UIViewController declares setPrefersStatusBarHidden: taking a BOOL
+            let _: () = unsafe { msg_send![controller, setPrefersStatusBarHidden: hidden] };
+            // SAFETY: UIViewController declares setPrefersHomeIndicatorAutoHidden: taking a BOOL
+            let _: () = unsafe { msg_send![controller, setPrefersHomeIndicatorAutoHidden: hidden] };
         })
         .map_err(|error| error.to_string())
 }
@@ -324,6 +382,7 @@ const UI_APPLICATION_STATE_BACKGROUND: isize = 2;
 
 /// A push or call wake launches the app here without it ever resigning active.
 pub(crate) fn in_background() -> bool {
+    // SAFETY: UIApplication.applicationState returns a UIApplicationState (NSInteger)
     let state: isize = unsafe { msg_send![shared_application(), applicationState] };
     state == UI_APPLICATION_STATE_BACKGROUND
 }
@@ -339,9 +398,12 @@ pub(crate) enum Lifecycle {
 /// tao's `Focused` follows the key window, which also changes in the background.
 pub(crate) fn observe_lifecycle(handler: impl Fn(Lifecycle) + 'static) {
     let handler = std::rc::Rc::new(handler);
+    // SAFETY: +defaultCenter returns the non-nil shared NSNotificationCenter
     let center: &AnyObject =
         unsafe { msg_send![objc2::class!(NSNotificationCenter), defaultCenter] };
+    // SAFETY: +mainQueue returns the non-nil main NSOperationQueue
     let queue: &AnyObject = unsafe { msg_send![objc2::class!(NSOperationQueue), mainQueue] };
+    // SAFETY: UIKit notification names are immutable constants initialized when the framework loads
     let observed = unsafe {
         [
             (
@@ -365,6 +427,7 @@ pub(crate) fn observe_lifecycle(handler: impl Fn(Lifecycle) + 'static) {
     for (name, change) in observed {
         let handler = handler.clone();
         let block = RcBlock::new(move |_: *mut AnyObject| (*handler)(change));
+        // SAFETY: addObserverForName:object:queue:usingBlock: takes (NSString, nil, NSOperationQueue, block) and returns a retained observer, the block is copied and the handler is only run on the main queue
         let _: objc2::rc::Retained<AnyObject> = unsafe {
             msg_send![center,
                 addObserverForName: name,
@@ -381,15 +444,18 @@ pub(crate) struct BackgroundTask(Arc<AtomicUsize>);
 
 impl BackgroundTask {
     pub(crate) fn is_active(&self) -> bool {
+        // SAFETY: UIBackgroundTaskInvalid is an immutable constant initialized when UIKit loads
         self.0.load(Ordering::SeqCst) != unsafe { UIBackgroundTaskInvalid }
     }
 
     /// Call on the main thread so the expiration handler cannot run before the identifier is stored.
     pub(crate) fn begin(name: &str) -> Self {
+        // SAFETY: UIBackgroundTaskInvalid is an immutable constant initialized when UIKit loads
         let task = Arc::new(AtomicUsize::new(unsafe { UIBackgroundTaskInvalid }));
         let expired = task.clone();
         let handler = RcBlock::new(move || end_background_task(&expired));
         let name = NSString::from_str(name);
+        // SAFETY: beginBackgroundTaskWithName:expirationHandler: takes (NSString, void block) and returns a UIBackgroundTaskIdentifier (NSUInteger), the block is copied
         let identifier: usize = unsafe {
             msg_send![shared_application(), beginBackgroundTaskWithName: &*name, expirationHandler: &*handler]
         };
@@ -405,27 +471,35 @@ impl Drop for BackgroundTask {
 }
 
 fn shared_application() -> &'static AnyObject {
+    // SAFETY: +sharedApplication returns the non-nil singleton, which lives for the whole process
     unsafe { msg_send![objc2::class!(UIApplication), sharedApplication] }
 }
 
 fn end_background_task(task: &AtomicUsize) {
+    // SAFETY: UIBackgroundTaskInvalid is an immutable constant initialized when UIKit loads
     let invalid = unsafe { UIBackgroundTaskInvalid };
     let identifier = task.swap(invalid, Ordering::SeqCst);
     if identifier != invalid {
-        unsafe {
-            let _: () = msg_send![shared_application(), endBackgroundTask: identifier];
-        }
+        // SAFETY: identifier came from beginBackgroundTask and the swap above ensures it is ended only once
+        let _: () = unsafe { msg_send![shared_application(), endBackgroundTask: identifier] };
     }
 }
 
 #[tauri::command]
-pub fn haptic_feedback(app: tauri::AppHandle, strong: bool) -> Result<(), String> {
-    app.run_on_main_thread(move || unsafe {
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "tauri extracts command arguments by value"
+)]
+pub(crate) fn haptic_feedback(app: tauri::AppHandle, strong: bool) -> Result<(), String> {
+    app.run_on_main_thread(move || {
+        // SAFETY: +alloc returns a fresh allocation that is initialized exactly once below
         let allocated: objc2::rc::Allocated<AnyObject> =
-            msg_send![objc2::class!(UIImpactFeedbackGenerator), alloc];
+            unsafe { msg_send![objc2::class!(UIImpactFeedbackGenerator), alloc] };
+        // SAFETY: initWithStyle: takes a UIImpactFeedbackStyle (NSInteger) and runs on the main thread as UIKit requires
         let generator: objc2::rc::Retained<AnyObject> =
-            msg_send![allocated, initWithStyle: isize::from(strong)];
-        let _: () = msg_send![&*generator, impactOccurred];
+            unsafe { msg_send![allocated, initWithStyle: isize::from(strong)] };
+        // SAFETY: impactOccurred takes no arguments and returns void
+        let _: () = unsafe { msg_send![&*generator, impactOccurred] };
     })
     .map_err(|error| error.to_string())
 }

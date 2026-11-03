@@ -3,7 +3,6 @@ import { describe, expect, test } from 'vitest';
 import {
   isExpectedCoreFailure,
   isReportableCoreWarning,
-  isUndecryptableToDevice,
   wasmErrorFingerprint,
   wasmErrorTitle,
   wasmLogLevel,
@@ -27,22 +26,6 @@ describe('wasmLogLevel', () => {
   });
 });
 
-describe('isUndecryptableToDevice', () => {
-  test('reads an Olm decryption warning as a lost to-device message', () => {
-    const line =
-      'WARN sync_once{conn_id="encryption"}:receive_sync_changes: matrix_sdk_crypto::olm::account: Failed to decrypt a non-pre-key message with all available sessions';
-    expect(isUndecryptableToDevice(line)).toBe(true);
-    expect(wasmErrorTitle(line)).toMatch(/^sync_once/);
-  });
-
-  test('leaves other crypto warnings alone', () => {
-    expect(isUndecryptableToDevice('WARN matrix_sdk_crypto::machine: careful')).toBe(false);
-    expect(
-      isUndecryptableToDevice('INFO matrix_sdk_crypto::olm::account: uploaded one-time keys')
-    ).toBe(false);
-  });
-});
-
 describe('wasmErrorTitle', () => {
   test('drops the level and scrubs identifiers', () => {
     const title = wasmErrorTitle('ERROR sable_core: no event $abcdefghijkl for @alice:example.org');
@@ -57,6 +40,15 @@ describe('wasmErrorTitle', () => {
     );
     expect(title).toBe(
       'matrix_sdk_ui::sync_service: Error while processing room list: Some( Http( Timeout, ), )'
+    );
+  });
+
+  test('drops the span chain so the message and its fields fit', () => {
+    const title = wasmErrorTitle(
+      'WARN next_sync_with_lock:sync_once{conn_id="encryption" timeout=30000}:handle_response:receive_to_device_event{sender="@a:b.org"}: matrix_sdk_crypto::olm::account: Failed to decrypt a non-pre-key message with all available sessions errors_by_olm_session=[("Xc2bUfTFHxJ0Ycs5kd8CmWyDJM5aRjMTXCVqU7yjNmE", Decryption(InvalidMAC(MacError)))]'
+    );
+    expect(title).toBe(
+      'matrix_sdk_crypto::olm::account: Failed to decrypt a non-pre-key message with all available sessions errors_by_olm_session=[("[KEY]", Decryption(InvalidMAC(MacError)))]'
     );
   });
 });
@@ -85,10 +77,10 @@ describe('wasmErrorFingerprint', () => {
 describe('isReportableCoreWarning', () => {
   test('reports the warnings that explain a failed decryption', () => {
     for (const line of [
-      'WARN sable_core::utd: unable to decrypt a message cause=Unknown',
-      'WARN sable_core::calls::runtime: no call media key has arrived from a member in the call',
-      'WARN sable_core::calls::keys: call member device is unknown, cannot send it a media key',
+      'WARN sable_core::utd: unable to decrypt a message reported=true cause=Unknown',
+      'WARN sable_core::calls::runtime: no call media key has arrived reported=true',
       'WARN matrix_sdk_crypto::session_manager::sessions: Failed to claim one-time keys',
+      'WARN sync_once{conn_id="encryption"}:receive_sync_changes: matrix_sdk_crypto::olm::account: Failed to decrypt a non-pre-key message with all available sessions',
     ]) {
       expect(isReportableCoreWarning(line)).toBe(true);
     }
@@ -96,13 +88,33 @@ describe('isReportableCoreWarning', () => {
 
   test('ignores other warnings and the same text at a lower level', () => {
     expect(isReportableCoreWarning('WARN sable_core: slow call')).toBe(false);
-    expect(isReportableCoreWarning('INFO sable_core::utd: unable to decrypt a message')).toBe(
+    expect(isReportableCoreWarning('WARN sable_core::utd: unable to decrypt a message')).toBe(
       false
     );
+    expect(isReportableCoreWarning('WARN matrix_sdk_crypto::machine: careful')).toBe(false);
+    expect(
+      isReportableCoreWarning('INFO sable_core::utd: unable to decrypt a message reported=true')
+    ).toBe(false);
+  });
+
+  test('keeps the marker out of the title', () => {
+    expect(
+      wasmErrorTitle(
+        'WARN sable_core::utd: unable to decrypt a message reported=true cause=Unknown'
+      )
+    ).toBe('sable_core::utd: unable to decrypt a message cause=Unknown');
   });
 });
 
 describe('isExpectedCoreFailure', () => {
+  test('recognizes a latest event update for a room the client dropped', () => {
+    expect(
+      isExpectedCoreFailure(
+        'ERROR matrix_sdk::latest_events::room_latest_events: Room is unknown room=WeakRoom { client: WeakClient { client: (Weak) }, room_id: "!a:b.org" }'
+      )
+    ).toBe(true);
+  });
+
   test('recognizes a sync request that never reached the server', () => {
     expect(
       isExpectedCoreFailure(
@@ -121,6 +133,7 @@ describe('isExpectedCoreFailure', () => {
   test('recognizes native connection failures, rate limits and unavailable servers', () => {
     for (const line of [
       'ERROR sable_core::errors: error sending request for url (https://hs.example/_matrix/client/v3/room_keys/version) log_id="e3"',
+      'ERROR sable_core::errors: error sending request log_id="e1" context="sealed_account_data"',
       'ERROR sync: Http( Reqwest( reqwest::Error { kind: Request, source: hyper_util::client::legacy::Error(Connect, ConnectError("tcp connect error", 1.2.3.4:443)) } ) )',
       'ERROR sync: MatrixError( Error { status_code: 429, body: Standard( StandardErrorBody { kind: Unknown } ) } )',
       'ERROR sable_core::errors: the server returned an error: [503] <non-json bytes> log_id="e1" context="room_members"',

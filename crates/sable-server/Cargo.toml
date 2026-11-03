@@ -23,9 +23,11 @@ openidconnect = "4.0.1"
 rpassword = "7.5.4"
 sable-core = { path = "../sable-core", version = "0.1.0" }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 time.workspace = true
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["net", "signal", "time"] }
+tokio-util = "0.7.20"
 tower = { version = "0.5.3", features = ["limit"] }
 tower_governor = { version = "0.8.0", default-features = false, features = ["axum"] }
 tower-http = { version = "0.7.1", features = ["fs", "limit", "set-header", "timeout"] }
@@ -38,7 +40,6 @@ yawc = { version = "0.5.0", default-features = false, features = ["axum"] }
 
 [dev-dependencies]
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
-tempfile = "3"
 tokio-tungstenite = "0.30.0"
 
 [lints]

@@ -294,12 +294,26 @@ fn personas_from_catalog(content: &Value) -> Vec<PersonaView> {
         .and_then(|catalog| catalog.profiles)
         .or_else(|| Wrapped::deserialize(content).ok()?.content?.profiles);
 
-    let mut seen = BTreeSet::new();
-    profiles
+    let personas: Vec<_> = profiles
         .into_iter()
         .flatten()
         .filter_map(PersonaIn::into_view)
-        .filter(|persona| seen.insert(persona.id.clone()))
+        .collect();
+    let mut taken: BTreeSet<_> = personas.iter().map(|persona| persona.id.clone()).collect();
+    let mut seen = BTreeSet::new();
+    personas
+        .into_iter()
+        .map(|mut persona| {
+            if !seen.insert(persona.id.clone()) {
+                let mut n = 2;
+                while taken.contains(&format!("{}-{n}", persona.id)) {
+                    n += 1;
+                }
+                persona.id = format!("{}-{n}", persona.id);
+                taken.insert(persona.id.clone());
+            }
+            persona
+        })
         .collect()
 }
 
@@ -366,26 +380,36 @@ struct LookOut {
     pub animal_need: Option<String>,
 }
 
-impl LookOut {
-    #[expect(clippy::too_many_arguments, reason = "mirrors the protocol fields")]
-    fn new(
-        pronouns: &[PronounView],
-        on_light: Option<&str>,
-        on_dark: Option<&str>,
-        biography: Option<&str>,
-        banner_url: Option<&str>,
-        is_animal: Option<&str>,
-        has_animal: Option<&str>,
-        animal_need: Option<&str>,
-    ) -> Self {
+impl From<&PersonaView> for LookOut {
+    fn from(persona: &PersonaView) -> Self {
         Self {
-            pronouns: pronouns.iter().map(Into::into).collect(),
-            colors: ColorsOut::new(on_light.map(str::to_owned), on_dark.map(str::to_owned)),
-            biography: biography.map(str::to_owned),
-            banner_url: banner_url.map(str::to_owned),
-            is_animal: is_animal.map(str::to_owned),
-            has_animal: has_animal.map(str::to_owned),
-            animal_need: animal_need.map(str::to_owned),
+            pronouns: persona.pronouns.iter().map(Into::into).collect(),
+            colors: ColorsOut::new(
+                persona.color_on_light.clone(),
+                persona.color_on_dark.clone(),
+            ),
+            biography: persona.biography.clone(),
+            banner_url: persona.banner_url.clone(),
+            is_animal: persona.is_animal.clone(),
+            has_animal: persona.has_animal.clone(),
+            animal_need: persona.animal_need.clone(),
+        }
+    }
+}
+
+impl From<&PerMessageProfileView> for LookOut {
+    fn from(profile: &PerMessageProfileView) -> Self {
+        Self {
+            pronouns: profile.pronouns.iter().map(Into::into).collect(),
+            colors: ColorsOut::new(
+                profile.color_on_light.clone(),
+                profile.color_on_dark.clone(),
+            ),
+            biography: profile.biography.clone(),
+            banner_url: profile.banner_url.clone(),
+            is_animal: profile.is_animal.clone(),
+            has_animal: profile.has_animal.clone(),
+            animal_need: profile.animal_need.clone(),
         }
     }
 }
@@ -485,16 +509,7 @@ impl From<&PersonaView> for PersonaOut {
             id: persona.id.clone(),
             displayname: persona.display_name.clone(),
             avatar_url: persona.avatar_url.clone(),
-            look: LookOut::new(
-                &persona.pronouns,
-                persona.color_on_light.as_deref(),
-                persona.color_on_dark.as_deref(),
-                persona.biography.as_deref(),
-                persona.banner_url.as_deref(),
-                persona.is_animal.as_deref(),
-                persona.has_animal.as_deref(),
-                persona.animal_need.as_deref(),
-            ),
+            look: persona.into(),
             pluralkit: persona.pluralkit.as_ref().map(Into::into),
             triggers: persona.triggers.iter().map(Into::into).collect(),
             last_used: persona.last_used,
@@ -669,16 +684,7 @@ pub(crate) fn profile_value(profile: &PerMessageProfileView) -> Value {
             .filter(|name| !name.is_empty())
             .map(clamp_field),
         avatar_url: profile.avatar_url.clone(),
-        look: LookOut::new(
-            &profile.pronouns,
-            profile.color_on_light.as_deref(),
-            profile.color_on_dark.as_deref(),
-            profile.biography.as_deref(),
-            profile.banner_url.as_deref(),
-            profile.is_animal.as_deref(),
-            profile.has_animal.as_deref(),
-            profile.animal_need.as_deref(),
-        ),
+        look: profile.into(),
         has_fallback: profile.has_fallback,
     };
     // Strings, bools and lists of them always serialize.
@@ -1598,19 +1604,26 @@ mod tests {
     }
 
     #[test]
-    fn a_repeated_id_keeps_its_first_entry() {
+    fn a_repeated_id_is_kept_under_a_free_id() {
         let catalog = json!({
             "profiles": [
                 { "id": "kris", "displayname": "Kris" },
-                { "id": "sam", "displayname": "Sam" },
+                { "id": "kris-2", "displayname": "Sam" },
                 { "id": "kris", "displayname": "Other Kris" },
             ],
         });
-        let names: Vec<_> = personas_from_catalog(&catalog)
+        let ids: Vec<_> = personas_from_catalog(&catalog)
             .into_iter()
-            .map(|persona| persona.display_name)
+            .map(|persona| (persona.id, persona.display_name))
             .collect();
-        assert_eq!(names, vec!["Kris", "Sam"]);
+        assert_eq!(
+            ids,
+            vec![
+                ("kris".to_owned(), "Kris".to_owned()),
+                ("kris-2".to_owned(), "Sam".to_owned()),
+                ("kris-3".to_owned(), "Other Kris".to_owned()),
+            ]
+        );
     }
 
     #[test]

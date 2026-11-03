@@ -7,7 +7,7 @@
   pnpm_12,
   pnpmConfigHook,
   nodejs_26,
-  wasm-bindgen-cli_0_2_129,
+  sable-wasm-bindgen-cli,
   binaryen,
   lld,
   sable-deepfilternet-assets,
@@ -26,14 +26,14 @@ stdenv.mkDerivation (finalAttrs: {
 
   cargoDeps = rustPlatform.fetchCargoVendor {
     inherit (finalAttrs) src;
-    hash = "sha256-j5Lvvbf8d2Mo+E4gU/cYCDZUc6zDUzMjjPpkvNHSaXw=";
+    hash = "sha256-JEPMdbY05/heDteq3ryRIQFriYgehF6x5GpSCGOBc1g=";
   };
 
   pnpmDeps = fetchPnpmDeps {
     inherit (finalAttrs) pname version src;
     inherit pnpm;
     fetcherVersion = 4;
-    hash = "sha256-jrBXY0neV/36TvzbqA/YoBMnBViLcoaWss+yq13x/OM=";
+    hash = "sha256-Az3aORaRBJ5Xi+SGHF7mVfEPaGG7/5qZEyMKgZBpAXA=";
   };
 
   postPatch = ''
@@ -44,7 +44,7 @@ stdenv.mkDerivation (finalAttrs: {
     pnpm
     (pnpmConfigHook.override { inherit pnpm; })
     nodejs_26
-    wasm-bindgen-cli_0_2_129
+    sable-wasm-bindgen-cli
     binaryen
     lld
     rustPlatform.rust.rustc

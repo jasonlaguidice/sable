@@ -51,8 +51,7 @@ function failed(blocked: NonNullable<TimelineItemView['send_state']>): TimelineI
       kind: 'message',
       body: 'hello',
       html: 'hello',
-      emote: false,
-      notice: false,
+      msgtype: 'text',
       edited: false,
       jumbo: null,
     },
@@ -69,6 +68,7 @@ function failed(blocked: NonNullable<TimelineItemView['send_state']>): TimelineI
     mention: 'none',
     forwarded: null,
     forum_title: null,
+    shield: null,
   });
 }
 

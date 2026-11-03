@@ -1,6 +1,6 @@
 import { createWriteStream } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { basename, join } from 'node:path';
+import { basename, join, posix } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -80,11 +80,12 @@ async function listAssets(tag) {
 
 const downloadUrl = (asset) => `/releases/assets/${asset.id}`;
 
-async function downloadAssets(tag, pattern, directory) {
-  const matcher = new RegExp(
-    `^${pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`
-  );
-  const assets = (await listAssets(tag)).filter((asset) => matcher.test(asset.name));
+async function downloadAssets(tag, pattern, directory, optional) {
+  const assets = (await listAssets(tag)).filter((asset) => posix.matchesGlob(asset.name, pattern));
+  if (assets.length === 0) {
+    if (optional) return;
+    throw new Error(`No asset of ${tag ?? 'the current release'} matches ${pattern}`);
+  }
   for (const asset of assets) {
     // Account-protected assets only answer with their metadata unless asked for the
     // raw bytes, and GitHub redirects the download to a signed bucket URL.
@@ -159,23 +160,26 @@ async function waitForAssets(tag, names, attempts, intervalMs) {
 }
 
 const { values: flags, positionals } = parseArgs({
-  options: Object.fromEntries(
-    [
-      'tag',
-      'sha',
-      'title',
-      'notes',
-      'prerelease',
-      'attempts',
-      'interval',
-      'names',
-      'pattern',
-      'dir',
-      'asset',
-      'keep',
-      'protect',
-    ].map((name) => [name, { type: 'string' }])
-  ),
+  options: {
+    optional: { type: 'boolean' },
+    ...Object.fromEntries(
+      [
+        'tag',
+        'sha',
+        'title',
+        'notes',
+        'prerelease',
+        'attempts',
+        'interval',
+        'names',
+        'pattern',
+        'dir',
+        'asset',
+        'keep',
+        'protect',
+      ].map((name) => [name, { type: 'string' }])
+    ),
+  },
   allowPositionals: true,
 });
 const [command, ...files] = positionals;
@@ -202,7 +206,7 @@ switch (command) {
     await uploadAssets(tag, files);
     break;
   case 'download':
-    await downloadAssets(tag, flags.pattern, flags.dir ?? '.');
+    await downloadAssets(tag, flags.pattern, flags.dir ?? '.', flags.optional);
     break;
   case 'edit':
     await editRelease(tag, {

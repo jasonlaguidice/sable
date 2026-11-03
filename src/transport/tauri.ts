@@ -4,9 +4,10 @@ import { Channel, invoke } from '@tauri-apps/api/core';
 
 import type { RpcError, CoreEvent } from '#src/generated/protocol';
 import { CoreError, type Transport } from './index';
+import { recordDebugLog } from '#lib/observability/debug-log.svelte.js';
+import { wasmLogLevel } from '#lib/observability/wasm-log.js';
 import { rawInvoke } from '#lib/platform/raw-invoke.js';
 import { resetWebStorage } from '#lib/platform/session-storage.js';
-import { migrateV1 } from '#lib/migrations/v1/migration.js';
 
 async function carry<T>(
   command: string,
@@ -44,10 +45,17 @@ export function createTauriTransport(): Transport {
 
   const ready = invoke<unknown>('subscribe_events', { channel });
 
+  const logs = new Channel<string[]>();
+  logs.onmessage = (lines) => {
+    for (const line of lines) {
+      const level = wasmLogLevel(line);
+      recordDebugLog(level, level === 'error' ? 'error' : 'general', 'core', line.trim());
+    }
+  };
+
   return {
     async call(method, params) {
       await ready;
-      await migrateV1();
       try {
         return await invoke<unknown>('call', { method, params });
       } catch (error) {
@@ -118,11 +126,14 @@ export function createTauriTransport(): Transport {
       await carry('send_gallery', attachmentBytes(gallery.attachments), {
         request: JSON.stringify({
           room_id: gallery.roomId,
-          attachments: gallery.attachments.map(({ filename, mime, info = null }) => ({
-            filename,
-            mime,
-            info,
-          })),
+          attachments: gallery.attachments.map(
+            ({ filename, mime, info = null, spoiler = false }) => ({
+              filename,
+              mime,
+              info,
+              spoiler,
+            })
+          ),
           caption: gallery.caption ?? null,
           formatted_caption: gallery.formattedCaption ?? null,
           mentions: gallery.mentions ?? [],
@@ -139,7 +150,11 @@ export function createTauriTransport(): Transport {
       return carry<string>('upload_media', bytes, { mime });
     },
 
-    setDebugLogs() {},
+    setDebugLogs(enabled) {
+      invoke('set_debug_logs', { enabled, channel: logs }).catch((error: unknown) => {
+        console.warn('[sable transport] core log capture unavailable', error);
+      });
+    },
 
     subscribe(onEvent) {
       listeners.add(onEvent);

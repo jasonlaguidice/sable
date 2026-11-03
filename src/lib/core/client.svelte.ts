@@ -6,6 +6,7 @@ import {
   type AuthIntent,
   type LoginFlowsView,
   type LoginIdentifier,
+  type OAuthMetadataView,
   type RegistrationFlowsView,
   type SessionInfo,
   type SyncStatus,
@@ -23,7 +24,6 @@ import { invalidatePacks, isPackAccountDataEvent } from '#lib/emoji/load-packs.j
 import { createTransport } from '#src/transport/create';
 import type { Transport } from '../../transport';
 import { CoreError } from '../../transport';
-import { V1MigrationError } from '#lib/migrations/v1/migration.js';
 import QuickLRU from 'quick-lru';
 import { on } from 'svelte/events';
 import { onDebugLogCapture, recordDebugLog } from '#lib/observability/debug-log.svelte.js';
@@ -130,6 +130,26 @@ function discardAccountStore(transport: Transport, accountId: string): void {
   });
 }
 
+function describeEvent(event: CoreEvent): string {
+  switch (event.type) {
+    case 'sync_status':
+      return event.state === 'error'
+        ? `sync_status error: ${event.message}`
+        : `sync_status ${event.state}`;
+    case 'qr_login': {
+      const side = event.grant ? 'grant' : 'login';
+      const { progress } = event;
+      return progress.stage === 'failed'
+        ? `qr_login ${side} failed: ${progress.reason}`
+        : `qr_login ${side} ${progress.stage}`;
+    }
+    case 'presence':
+      return `presence ${event.presence}`;
+    default:
+      return event.type;
+  }
+}
+
 export class CoreClient {
   status = $state<CoreStatus>('idle');
   session = $state<CoreSession | null>(null);
@@ -145,8 +165,6 @@ export class CoreClient {
   superseded = $state(false);
   restoreFailed = $state(false);
   slowStart = $state(false);
-  migrationFailed = $state(false);
-  migrationError = $state<string | null>(null);
   sync = $state<SyncStatus | null>(null);
   /** This device's own verification and recovery state, pushed on change. */
   encryption = $state<EncryptionStatusView | null>(null);
@@ -154,6 +172,8 @@ export class CoreClient {
   searchCoverageUnavailable = $state(false);
   /** Every device on this account, replaced whole on change. */
   deviceList = $state.raw<DeviceView[]>([]);
+  /** The homeserver's OAuth metadata: `undefined` until known, `null` when it has no OAuth. */
+  oauthMetadata = $state.raw<OAuthMetadataView | null | undefined>(undefined);
   unresponsive = $state(false);
   localNetworkBlocked = $state<string | null>(null);
   accountRevision = $state(0);
@@ -901,6 +921,7 @@ export class CoreClient {
     this.unresponsive = false;
     this.encryption = null;
     this.deviceList = [];
+    this.oauthMetadata = undefined;
     this.searchCoverage = null;
     this.searchCoverageUnavailable = false;
     this.localNetworkBlocked = null;
@@ -936,6 +957,7 @@ export class CoreClient {
     if (changed && session) {
       void this.primeEncryptionStatus();
       void this.primeSyncStatus();
+      void this.primeOAuthMetadata();
       void this.primeOwnProfile(session.user_id);
       if (browserGatesCoreNetwork()) void grantLocalNetworkAccess(session.homeserver);
     }
@@ -964,8 +986,6 @@ export class CoreClient {
     const generation = ++this.generation;
     this.status = 'starting';
     this.slowStart = false;
-    this.migrationFailed = false;
-    this.migrationError = null;
     const slow = setTimeout(() => {
       if (generation !== this.generation || this.status !== 'starting') return;
       this.slowStart = true;
@@ -1002,12 +1022,8 @@ export class CoreClient {
     } catch (error) {
       if (generation !== this.generation) return;
 
-      if (error instanceof V1MigrationError) {
-        console.warn('[sable core] restore failed', error);
-      } else {
-        console.error('[sable core] restore failed', error);
-        reportSessionFailure('restore', error);
-      }
+      console.error('[sable core] restore failed', error);
+      reportSessionFailure('restore', error);
       if (error instanceof CoreError) {
         try {
           await this.refreshAccounts();
@@ -1018,8 +1034,6 @@ export class CoreClient {
         if (generation !== this.generation) return;
       }
       this.restoreFailed = true;
-      this.migrationFailed = error instanceof V1MigrationError;
-      this.migrationError = error instanceof V1MigrationError ? error.message : null;
       this.status = 'error';
       this.cleanupTransport();
     } finally {
@@ -1104,6 +1118,17 @@ export class CoreClient {
     }
   }
 
+  private async primeOAuthMetadata(): Promise<void> {
+    const revision = this.accountRevision;
+    try {
+      const metadata = await this.rpc.session.oauthMetadata();
+      if (revision !== this.accountRevision || this.oauthMetadata !== undefined) return;
+      this.oauthMetadata = metadata;
+    } catch (error) {
+      console.debug('[sable core] OAuth metadata unavailable', error);
+    }
+  }
+
   private applySyncStatus(status: SyncStatus): void {
     this.sync = status;
     if (status.state !== 'offline') {
@@ -1125,7 +1150,12 @@ export class CoreClient {
   }
 
   private readonly handleEvent = (event: CoreEvent): void => {
-    recordDebugLog('debug', event.type === 'sync_status' ? 'sync' : 'general', 'core', event.type);
+    recordDebugLog(
+      'debug',
+      event.type === 'sync_status' ? 'sync' : 'general',
+      'core',
+      describeEvent(event)
+    );
     switch (event.type) {
       case 'account_lock_changed':
         if (event.locked) this.lockedAccountId = event.account_id;
@@ -1141,6 +1171,9 @@ export class CoreClient {
       case 'devices_changed':
         this.deviceEvents += 1;
         this.deviceList = event.devices;
+        return;
+      case 'oauth_metadata':
+        this.oauthMetadata = event.metadata;
         return;
       case 'profile_changed':
         this.invalidateProfile(event.user_id);

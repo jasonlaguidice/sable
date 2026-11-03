@@ -1,7 +1,7 @@
 use sable_model::text::visible_name;
 
 use crate::api::notifications::InboxFilter;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::Ordering;
 
 use matrix_sdk::Room;
@@ -12,6 +12,7 @@ use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent};
 use matrix_sdk::ruma::push::Action;
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, OwnedUserId, UInt};
+use matrix_sdk_common::serde_helpers::extract_thread_root;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -30,6 +31,10 @@ const PAGE_SIZE: u16 = 50;
 const MAX_PAGES: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "persisted flags of one stored entry"
+)]
 pub(crate) struct Entry {
     room_id: OwnedRoomId,
     event_id: OwnedEventId,
@@ -40,6 +45,10 @@ pub(crate) struct Entry {
     highlight: bool,
     is_direct: bool,
     encrypted: bool,
+    #[serde(default)]
+    undecryptable: bool,
+    #[serde(default)]
+    thread_root: Option<OwnedEventId>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -85,18 +94,28 @@ impl UnreadScan {
 }
 
 fn merge(entries: &mut Vec<Entry>, fresh: Vec<Entry>) -> usize {
-    let mut known: HashSet<OwnedEventId> =
-        entries.iter().map(|entry| entry.event_id.clone()).collect();
-    let before = entries.len();
+    let mut known: HashMap<OwnedEventId, usize> = entries
+        .iter()
+        .enumerate()
+        .map(|(at, entry)| (entry.event_id.clone(), at))
+        .collect();
+    let mut changed = 0;
     for entry in fresh {
-        if known.insert(entry.event_id.clone()) {
+        let at = known.get(&entry.event_id).copied();
+        if let Some(stored) = at.and_then(|at| entries.get_mut(at)) {
+            if stored.undecryptable && !entry.undecryptable {
+                *stored = entry;
+                changed += 1;
+            }
+        } else {
+            known.insert(entry.event_id.clone(), entries.len());
             entries.push(entry);
+            changed += 1;
         }
     }
-    let added = entries.len() - before;
     entries.sort_by_key(|entry| std::cmp::Reverse(entry.ts));
     entries.truncate(MAX_ENTRIES);
-    added
+    changed
 }
 
 fn preview(body: String) -> String {
@@ -125,6 +144,7 @@ const fn matches(entry: &Entry, filter: InboxFilter) -> bool {
         InboxFilter::All => true,
         InboxFilter::Mentions => entry.highlight,
         InboxFilter::Direct => entry.is_direct,
+        InboxFilter::Threads => entry.thread_root.is_some(),
     }
 }
 
@@ -219,6 +239,24 @@ async fn stored_receipts(room: &Room) -> matrix_sdk::Result<StoredReceipts> {
 
 pub(crate) async fn receipt_ts(room: &Room) -> matrix_sdk::Result<u64> {
     resolve_receipt_ts(room, stored_receipts(room).await?).await
+}
+
+/// The thread's own receipts, which the room's main receipt does not cover.
+async fn thread_receipt_ts(room: &Room, thread_root: &OwnedEventId) -> u64 {
+    let thread = ReceiptThread::Thread(thread_root.clone());
+    let mut latest = 0;
+    for receipt_type in [ReceiptType::Read, ReceiptType::ReadPrivate] {
+        let Ok(Some((event_id, _))) = room
+            .load_user_receipt(receipt_type, &thread, room.own_user_id())
+            .await
+        else {
+            continue;
+        };
+        if let Ok(event) = room.load_or_fetch_event(&event_id, None).await {
+            latest = latest.max(event_ts(&event).unwrap_or(0));
+        }
+    }
+    latest
 }
 
 async fn resolve_receipt_ts(room: &Room, stored: StoredReceipts) -> matrix_sdk::Result<u64> {
@@ -365,10 +403,13 @@ async fn backfill_candidates(
 }
 
 impl Core {
+    fn shows_inbox_body(&self, encrypted: bool) -> bool {
+        self.notification_content.load(Ordering::Relaxed)
+            && (!encrypted || self.notification_encrypted_content.load(Ordering::Relaxed))
+    }
+
     fn inbox_body(&self, event: &AnySyncTimelineEvent, encrypted: bool) -> Option<String> {
-        if !self.notification_content.load(Ordering::Relaxed)
-            || (encrypted && !self.notification_encrypted_content.load(Ordering::Relaxed))
-        {
+        if !self.shows_inbox_body(encrypted) {
             return None;
         }
         if matches!(
@@ -419,6 +460,8 @@ impl Core {
             highlight: actions.iter().any(Action::is_highlight),
             is_direct: is_dm(room).await,
             encrypted,
+            undecryptable: notifications::raw_is_encrypted(raw),
+            thread_root: extract_thread_root(raw),
         })
     }
 
@@ -460,10 +503,39 @@ impl Core {
             )
             .await
         {
-            Ok(added) if added > 0 => self.emit_if_current(generation, CoreEvent::InboxChanged),
+            Ok(changed) if changed > 0 => {
+                self.emit_if_current(generation, CoreEvent::InboxChanged);
+            }
             Err(error) => warn!(?error, "recording an inbox notification failed"),
             _ => {}
         }
+    }
+
+    pub(crate) async fn refresh_undecryptable_inbox_entry(
+        &self,
+        room: &Room,
+        event: &TimelineEvent,
+        actions: &[Action],
+        generation: u64,
+    ) {
+        let Some(event_id) = event.event_id() else {
+            return;
+        };
+        let client = room.client();
+        let stored = {
+            let _guard = self.inbox_lock.lock().await;
+            self.with_open_stores(async || load(&client).await).await
+        };
+        if !stored.is_ok_and(|stored| {
+            stored
+                .entries
+                .iter()
+                .any(|entry| entry.event_id == event_id && entry.undecryptable)
+        }) {
+            return;
+        }
+        self.record_live_inbox(room, event.raw(), actions, generation)
+            .await;
     }
 
     pub(crate) async fn inbox_notifications(
@@ -476,6 +548,7 @@ impl Core {
         let client = self.client().await?;
         let stored = self.with_open_stores(async || load(&client).await).await?;
         let mut rooms: HashMap<OwnedRoomId, Option<(bool, RoomReadState)>> = HashMap::new();
+        let mut threads: HashMap<OwnedEventId, u64> = HashMap::new();
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
         let mut items = Vec::new();
         let mut has_more = false;
@@ -501,7 +574,27 @@ impl Core {
                 continue;
             };
             entry.is_direct = *direct;
-            let unread = is_unread(&entry, read);
+            let unread = match &entry.thread_root {
+                Some(thread_root) => {
+                    let thread_read_ts = if let Some(ts) = threads.get(thread_root) {
+                        *ts
+                    } else {
+                        let ts = match client.get_room(&entry.room_id) {
+                            Some(room) => {
+                                self.with_open_stores(async || {
+                                    thread_receipt_ts(&room, thread_root).await
+                                })
+                                .await
+                            }
+                            None => 0,
+                        };
+                        threads.insert(thread_root.clone(), ts);
+                        ts
+                    };
+                    entry.ts > read.receipt_ts.max(thread_read_ts)
+                }
+                None => is_unread(&entry, read),
+            };
             if !matches(&entry, filter)
                 || (!unread && !include_read)
                 || before_ts.is_some_and(|before| entry.ts >= before)
@@ -518,11 +611,14 @@ impl Core {
                 ts: entry.ts,
                 sender: entry.sender.to_string(),
                 sender_name: entry.sender_name.and_then(visible_name),
-                body: entry.body,
+                body: entry
+                    .body
+                    .filter(|_| self.shows_inbox_body(entry.encrypted)),
                 highlight: entry.highlight,
                 is_direct: entry.is_direct,
                 encrypted: entry.encrypted,
                 read: !unread,
+                thread_root: entry.thread_root.as_ref().map(ToString::to_string),
             });
         }
 
@@ -642,7 +738,7 @@ mod tests {
         },
         test_utils::mocks::MatrixMockServer,
     };
-    use matrix_sdk_test::{ALICE, JoinedRoomBuilder, event_factory::EventFactory};
+    use matrix_sdk_test::{JoinedRoomBuilder, User, event_factory::EventFactory};
     use matrix_sdk_ui::sync_service::SyncService;
     use serde_json::json;
     use wiremock::{
@@ -658,14 +754,14 @@ mod tests {
     async fn setup(server: &MatrixMockServer, notified: u64) -> (Arc<Core>, Client, Room) {
         let client = server.client_builder().build().await;
         let room_id = room_id!("!room:example.org");
-        let factory = EventFactory::new().room(room_id).sender(*ALICE);
+        let factory = EventFactory::new().room(room_id).sender(User::Alice);
         server.mock_room_state_encryption().plain().mount().await;
         let room = server
             .sync_room(
                 &client,
                 JoinedRoomBuilder::new(room_id)
                     .add_state_event(factory.member(client.user_id().unwrap()))
-                    .add_state_event(factory.member(*ALICE))
+                    .add_state_event(factory.member(User::Alice))
                     .add_state_event(factory.power_levels())
                     .set_unread_notifications_count(
                         json!({"notification_count": notified, "highlight_count": notified}),
@@ -689,7 +785,7 @@ mod tests {
         user: Option<&matrix_sdk::ruma::UserId>,
     ) -> serde_json::Value {
         json!({"type": "m.room.message", "event_id": event_id, "room_id": "!room:example.org",
-            "sender": *ALICE, "origin_server_ts": ts,
+            "sender": User::Alice, "origin_server_ts": ts,
             "content": {"msgtype": "m.text", "body": "hello", "m.mentions": {"user_ids": user.into_iter().collect::<Vec<_>>()}}})
     }
 
@@ -739,6 +835,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stored_encrypted_preview_is_hidden_once_the_setting_is_off() {
+        let server = MatrixMockServer::new().await;
+        let (core, client, _room) = setup(&server, 1).await;
+        let stored = Entry {
+            body: Some("secret".to_owned()),
+            encrypted: true,
+            ..entry("secret", 200)
+        };
+        core.record_inbox(&client, vec![stored], BTreeMap::new(), BTreeMap::new())
+            .await
+            .unwrap();
+        core.notification_content
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+
+        core.notification_encrypted_content
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let (items, _) = core
+            .inbox_notifications(InboxFilter::All, false, 30, None)
+            .await
+            .unwrap();
+        assert_eq!(items[0].body.as_deref(), Some("secret"));
+
+        core.notification_encrypted_content
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let (items, _) = core
+            .inbox_notifications(InboxFilter::All, false, 30, None)
+            .await
+            .unwrap();
+        assert_eq!(items[0].body, None);
+    }
+
+    #[tokio::test]
     async fn direct_filter_uses_current_room_status() {
         let server = MatrixMockServer::new().await;
         let (core, client, room) = setup(&server, 1).await;
@@ -750,14 +878,12 @@ mod tests {
         )
         .await
         .unwrap();
-        let factory = EventFactory::new().room(room.room_id()).sender(*ALICE);
+        let factory = EventFactory::new().room(room.room_id()).sender(User::Alice);
         server
             .mock_sync()
             .ok_and_run(&client, |builder| {
                 builder.add_global_account_data(
-                    factory
-                        .direct()
-                        .add_user((*ALICE).to_owned(), room.room_id()),
+                    factory.direct().add_user(User::Alice, room.room_id()),
                 );
             })
             .await;
@@ -776,14 +902,12 @@ mod tests {
         let (core, client, room) = setup(&server, 0).await;
         let raw = serde_json::from_value(message("$bridged", 200, None)).unwrap();
         assert!(core.inbox_entry(&room, &raw, &[]).await.is_none());
-        let factory = EventFactory::new().room(room.room_id()).sender(*ALICE);
+        let factory = EventFactory::new().room(room.room_id()).sender(User::Alice);
         server
             .mock_sync()
             .ok_and_run(&client, |builder| {
                 builder.add_global_account_data(
-                    factory
-                        .direct()
-                        .add_user((*ALICE).to_owned(), room.room_id()),
+                    factory.direct().add_user(User::Alice, room.room_id()),
                 );
             })
             .await;
@@ -792,10 +916,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_thread_receipt_marks_its_replies_read_and_threads_filter_them() {
+        let server = MatrixMockServer::new().await;
+        let (core, client, room) = setup(&server, 0).await;
+        let factory = EventFactory::new().room(room.room_id()).sender(User::Alice);
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room.room_id()).add_receipt(
+                    factory
+                        .read_receipts()
+                        .add(
+                            event_id!("$read-reply"),
+                            client.user_id().unwrap(),
+                            ReceiptType::Read,
+                            ReceiptThread::Thread(event_id!("$root").to_owned()),
+                        )
+                        .into_event(),
+                ),
+            )
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex("/event/.*read-reply$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(message(
+                "$read-reply",
+                250,
+                None,
+            )))
+            .mount(server.server())
+            .await;
+        let in_thread = |event: &str, ts| Entry {
+            thread_root: Some(event_id!("$root").to_owned()),
+            ..entry(event, ts)
+        };
+        core.record_inbox(
+            &client,
+            vec![
+                in_thread("seen", 200),
+                in_thread("new", 300),
+                entry("main", 100),
+            ],
+            BTreeMap::new(),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+
+        let (items, _) = core
+            .inbox_notifications(InboxFilter::Threads, true, 30, None)
+            .await
+            .unwrap();
+        let read: Vec<_> = items
+            .iter()
+            .map(|item| (item.event_id.as_str(), item.read))
+            .collect();
+        assert_eq!(read, [("$new", false), ("$seen", true)]);
+        assert!(
+            items
+                .iter()
+                .all(|item| item.thread_root.as_deref() == Some("$root"))
+        );
+    }
+
+    #[test]
+    fn an_entry_stored_before_threads_were_recorded_is_not_in_a_thread() {
+        let stored = json!({"room_id": "!room:example.org", "event_id": "$old", "ts": 1,
+            "sender": "@alice:example.org", "sender_name": null, "body": null,
+            "highlight": false, "is_direct": false, "encrypted": false});
+        let entry: Entry = serde_json::from_value(stored).unwrap();
+        assert_eq!(entry.thread_root, None);
+        assert!(!super::matches(&entry, InboxFilter::Threads));
+    }
+
+    #[tokio::test]
     async fn delayed_receipt_does_not_hide_a_newer_unread_message() {
         let server = MatrixMockServer::new().await;
         let (core, client, room) = setup(&server, 1).await;
-        let factory = EventFactory::new().room(room.room_id()).sender(*ALICE);
+        let factory = EventFactory::new().room(room.room_id()).sender(User::Alice);
         server
             .sync_room(
                 &client,
@@ -873,7 +1070,7 @@ mod tests {
     async fn an_unfetchable_receipt_event_falls_back_to_the_receipt_time() {
         let server = MatrixMockServer::new().await;
         let (core, client, room) = setup(&server, 1).await;
-        let factory = EventFactory::new().room(room.room_id()).sender(*ALICE);
+        let factory = EventFactory::new().room(room.room_id()).sender(User::Alice);
         server
             .sync_room(
                 &client,
@@ -994,13 +1191,13 @@ mod tests {
             if index > 0 {
                 let room_id =
                     matrix_sdk::ruma::RoomId::parse(format!("!{name}:example.org")).unwrap();
-                let factory = EventFactory::new().room(&room_id).sender(*ALICE);
+                let factory = EventFactory::new().room(&room_id).sender(User::Alice);
                 server
                     .sync_room(
                         &client,
                         JoinedRoomBuilder::new(&room_id)
                             .add_state_event(factory.member(client.user_id().unwrap()))
-                            .add_state_event(factory.member(*ALICE))
+                            .add_state_event(factory.member(User::Alice))
                             .add_state_event(factory.power_levels())
                             .set_unread_notifications_count(
                                 json!({"notification_count": 1, "highlight_count": 1}),
@@ -1084,6 +1281,8 @@ mod tests {
             highlight: false,
             is_direct: false,
             encrypted: false,
+            undecryptable: false,
+            thread_root: None,
         }
     }
 
@@ -1096,6 +1295,26 @@ mod tests {
         assert_eq!(added, 1);
         let order: Vec<u64> = entries.iter().map(|entry| entry.ts).collect();
         assert_eq!(order, vec![30, 20, 10]);
+    }
+
+    #[test]
+    fn merge_replaces_an_undecryptable_entry_with_its_decrypted_version() {
+        let mut stale = entry("a", 10);
+        stale.undecryptable = true;
+        stale.highlight = true;
+        let mut decrypted = entry("a", 10);
+        decrypted.body = Some("hello".to_owned());
+        let mut entries = vec![stale];
+
+        let changed = merge(&mut entries, vec![decrypted.clone()]);
+
+        assert_eq!(changed, 1);
+        assert_eq!(entries, vec![decrypted.clone()]);
+
+        let mut still_encrypted = entry("a", 10);
+        still_encrypted.undecryptable = true;
+        assert_eq!(merge(&mut entries, vec![still_encrypted]), 0);
+        assert_eq!(entries, vec![decrypted]);
     }
 
     #[test]

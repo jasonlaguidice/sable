@@ -1,7 +1,9 @@
 import { readFileSync, writeFileSync } from 'node:fs';
-import { parseArgs } from 'node:util';
+import { parse, valid } from 'semver';
 
-export function tauriVersionConfig(version, updaterEndpoint) {
+export function tauriVersionConfig(version) {
+  const parsed = parse(version);
+  if (!parsed) throw new Error(`Invalid semantic version: ${version}`);
   const nightlyVersion =
     /^(\d+)\.(\d+)\.(\d+)-nightly\.(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:\.g?[0-9a-f]+)?$/.exec(
       version
@@ -16,17 +18,9 @@ export function tauriVersionConfig(version, updaterEndpoint) {
         +nightlyVersion[9]
       ) / 1000
     : // Keep standard APKs on the same scale as previously released FOSS APKs.
-      version
-        .split(/[.-]/)
-        .slice(0, 3)
-        .reduce((code, part) => code * 1000 + Number(part), 0) * 10;
+      [parsed.major, parsed.minor, parsed.patch].reduce((code, part) => code * 1000 + part, 0) * 10;
 
-  if (
-    version
-      .split(/[.-]/)
-      .slice(1, 3)
-      .some((part) => Number(part) >= 1000)
-  ) {
+  if (parsed.minor >= 1000 || parsed.patch >= 1000) {
     throw new Error('Android versions require minor and patch numbers below 1000');
   }
 
@@ -40,38 +34,22 @@ export function tauriVersionConfig(version, updaterEndpoint) {
 
   return {
     version,
-    ...(updaterEndpoint && { plugins: { updater: { endpoints: [updaterEndpoint] } } }),
     bundle: { android: { versionCode: androidVersionCode } },
   };
 }
 
 if (import.meta.main) {
-  const {
-    values: { 'updater-endpoint': updaterEndpoint },
-    positionals: [version],
-  } = parseArgs({
-    options: {
-      'updater-endpoint': { type: 'string' },
-    },
-    allowPositionals: true,
-  });
+  const version = process.argv[2];
 
-  if (!version || !/^\d+\.\d+\.\d+/.test(version)) {
-    console.error(
-      `Usage: set-tauri-version.mjs <version> [--updater-endpoint=<url>]  (got: ${version ?? '<none>'})`
-    );
+  if (!version || !valid(version)) {
+    console.error(`Usage: set-tauri-version.mjs <version>  (got: ${version ?? '<none>'})`);
     process.exit(1);
   }
 
-  const patch = tauriVersionConfig(version, updaterEndpoint);
+  const patch = tauriVersionConfig(version);
   const file = 'src-tauri/tauri.conf.json';
   const config = JSON.parse(readFileSync(file, 'utf8'));
   config.version = patch.version;
-  if (patch.plugins) {
-    config.plugins ??= {};
-    config.plugins.updater ??= {};
-    config.plugins.updater.endpoints = patch.plugins.updater.endpoints;
-  }
   config.bundle ??= {};
   config.bundle.android ??= {};
   config.bundle.android.versionCode = patch.bundle.android.versionCode;

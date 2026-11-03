@@ -3,6 +3,7 @@ import type {
   PickedFile,
   PickFilesRequest,
   SaveFileRequest,
+  ThemeFileSnapshot,
 } from '../../src/lib/platform/file-dialog-types';
 import type { ScreenAudioListing } from '../../src/lib/platform/screen-audio-types';
 
@@ -33,8 +34,14 @@ ipcRenderer.on('sable-pick-screen', (_event, request: number, sources: ScreenSha
 contextBridge.exposeInMainWorld('sableElectron', {
   platform: process.platform,
   screenAudioAvailable: process.argv.includes('--sable-screen-audio'),
-  setTrayUnread: (unread: boolean) =>
-    ipcRenderer.invoke('sable-tray-unread', unread) as Promise<void>,
+  autostartAvailable: process.argv.includes('--sable-autostart'),
+  setBadge: (count: number, overlay: string | null) =>
+    ipcRenderer.invoke('sable-badge', count, overlay) as Promise<void>,
+  requestAttention: () => {
+    ipcRenderer.send('sable-request-attention');
+  },
+  clearWebCaches: () => ipcRenderer.invoke('sable-clear-web-caches') as Promise<void>,
+  dataDir: () => ipcRenderer.invoke('sable-data-dir') as Promise<string | null>,
   applyWindowSettings: (settings: unknown) =>
     ipcRenderer.invoke('sable-apply-window-settings', settings) as Promise<{
       trayAvailable: boolean;
@@ -77,6 +84,13 @@ contextBridge.exposeInMainWorld('sableElectron', {
     ipcRenderer.send('sable-telemetry-consent', enabled);
   },
   takeDeepLinks: () => ipcRenderer.invoke('sable-take-deep-links') as Promise<string[]>,
+  openAuthWindow: (id: string, url: string) =>
+    ipcRenderer.invoke('sable-auth-open', id, url) as Promise<void>,
+  closeAuthWindow: (id: string) => ipcRenderer.invoke('sable-auth-close', id) as Promise<void>,
+  openAuthInSystemBrowser: (url: string) =>
+    ipcRenderer.invoke('sable-auth-external', url) as Promise<void>,
+  startAuthLoopback: () => ipcRenderer.invoke('sable-auth-loopback-start') as Promise<string>,
+  closeAuthLoopback: () => ipcRenderer.invoke('sable-auth-loopback-close') as Promise<void>,
   onDeepLinks: (callback: (urls: string[]) => void) => {
     const listener = (_event: IpcRendererEvent, urls: string[]) => {
       callback(urls);
@@ -106,6 +120,10 @@ contextBridge.exposeInMainWorld('sableElectron', {
   unmuteScreenAudio: () => ipcRenderer.invoke('sable-screen-audio-unmute') as Promise<void>,
   pickFiles: (request: PickFilesRequest) =>
     ipcRenderer.invoke('sable-pick-files', request) as Promise<PickedFile[] | null>,
+  pickThemeFiles: () =>
+    ipcRenderer.invoke('sable-pick-theme-files') as Promise<ThemeFileSnapshot[]>,
+  readThemeFile: (path: string, since: number | null) =>
+    ipcRenderer.invoke('sable-read-theme-file', path, since) as Promise<ThemeFileSnapshot | null>,
   saveFile: (request: SaveFileRequest) =>
     ipcRenderer.invoke('sable-save-file', request) as Promise<{ path: string } | null>,
   shareFile: (request: PickedFile) =>

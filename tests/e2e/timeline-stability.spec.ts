@@ -1360,7 +1360,7 @@ test('a message the reader sends from the bottom is followed on every frame', as
               diffs: [
                 {
                   op: 'set',
-                  index: Number(row.dataset.index),
+                  index: window.__e2eTimelineIndexOf(subscription, echo.id),
                   value: {
                     ...echo,
                     event_id: `$${echo.id}`,
@@ -1413,8 +1413,7 @@ test('deleting the last composer character keeps following latest', async ({
           kind: 'message',
           body: linkBody,
           html: 'A link preview <a href="https://example.test/article">https://example.test/article</a>',
-          emote: false,
-          notice: false,
+          msgtype: 'text',
           edited: false,
         },
       },
@@ -1527,8 +1526,7 @@ test('follows sent links after scrolling back to the bottom in Firefox', async (
           kind: 'message',
           body,
           html: 'Firefox regression <a href="https://example.test/article">https://example.test/article</a>',
-          emote: false,
-          notice: false,
+          msgtype: 'text',
           edited: false,
         },
       },

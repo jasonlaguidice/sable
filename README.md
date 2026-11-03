@@ -101,6 +101,12 @@ paru -S sable-bin
 Use `sable-nightly-bin` for nightly builds. See the
 [AUR upgrade notes](packaging/aur/README.md) when upgrading older packages.
 
+#### Nix
+
+```bash
+nix run git+https://git.sable.moe/SableClient/sable-next#sable-desktop
+```
+
 #### Using Forgejo Repositories
 
 Packages are published to the Forgejo repositories at `git.sable.moe`. Use `nightly` instead of `stable` for nightly builds; the package is then `sable-nightly`.
@@ -231,20 +237,6 @@ same release. Pushing a `v*` tag publishes a stable release the same way.
 The web build ships with every release as `sable-<version>-web.tar.gz`.
 Extract it into your web root to serve the app yourself; see
 [`Caddyfile`](Caddyfile) for an example configuration.
-
-### Console output
-
-Run with `--verbose` to print webview console messages to stderr (CEF and Wry).
-In development: `pnpm tauri dev -- -- --verbose`.
-Quit any running instance before restarting with the flag.
-
-### Proxy
-
-Start a desktop app with `--proxy` to send all of its traffic through an HTTP
-or SOCKS5 proxy, for example `--proxy=socks5://127.0.0.1:9050`. On Windows, add
-it to the end of the shortcut's Target, after the quoted path.
-A SOCKS5 proxy also resolves host names, so lookups do not leave the proxy. An
-invalid value shows an error and quits rather than starting without the proxy.
 
 ## Contributing
 

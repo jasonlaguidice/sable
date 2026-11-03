@@ -185,7 +185,10 @@ impl Core {
     }
 
     pub(crate) fn profile_error(&self, error: matrix_sdk::Error) -> RpcError {
-        if error.client_api_error_kind() == Some(&ErrorKind::NotFound) {
+        if error
+            .as_client_api_error()
+            .is_some_and(|api_error| api_error.status_code.as_u16() == 404)
+        {
             tracing::debug!(context = "user_profile", "the user has no profile");
             return RpcError::Unavailable;
         }
@@ -290,12 +293,13 @@ impl Core {
         }
     }
 
-    pub(crate) fn discovery_error(&self, error: matrix_sdk::ClientBuildError) -> RpcError {
-        match error {
-            matrix_sdk::ClientBuildError::Http(error) => {
+    pub(crate) fn discovery_error(&self, error: impl Into<crate::session::BuildError>) -> RpcError {
+        match error.into() {
+            crate::session::BuildError::Sdk(matrix_sdk::ClientBuildError::Http(error)) => {
                 self.homeserver_http_error("login_flows_discovery", error)
             }
-            _ => RpcError::UnknownHomeserver,
+            crate::session::BuildError::Store(error) => self.failed("account_store", error),
+            crate::session::BuildError::Sdk(_) => RpcError::UnknownHomeserver,
         }
     }
 }
@@ -315,9 +319,11 @@ fn error_chain(error: &dyn std::error::Error) -> String {
 mod tests {
     use std::{
         io::{self, Write},
-        sync::{Arc, Mutex, PoisonError},
+        sync::Arc,
         time::Duration,
     };
+
+    use parking_lot::Mutex;
 
     use matrix_sdk::ruma::api::error::RetryAfter;
 
@@ -334,17 +340,11 @@ mod tests {
 
     impl Write for TestWriter {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .write(bytes)
+            self.0.lock().write(bytes)
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            self.0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .flush()
+            self.0.lock().flush()
         }
     }
 
@@ -366,7 +366,7 @@ mod tests {
 
         assert!(matches!(result, Err(RpcError::Failed { .. })));
         assert!(
-            String::from_utf8(output.lock().unwrap().clone())
+            String::from_utf8(output.lock().clone())
                 .unwrap()
                 .contains("context=\"test_label\"")
         );

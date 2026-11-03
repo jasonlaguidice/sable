@@ -67,31 +67,24 @@ export async function dismissNativeReadRoomNotifications(
   userId: string,
   roomIds: readonly string[]
 ): Promise<void> {
-  if (!(await deliversNativePush())) return;
+  if (!deliversNativePush()) return;
   await invoke('dismiss_read_room_notifications', { userId, roomIds });
 }
 
-export async function setNativeEncryptedContentAllowed(
-  allowed: boolean,
-  content = false,
-  enabled = true,
-  sounds = true,
-  notifyOnce = true,
-  clearOnRead = true,
-  privateReceipts = false,
-  quietWhenActiveElsewhere = false
-): Promise<void> {
+export interface NativeNotificationPolicy {
+  enabled: boolean;
+  content: boolean;
+  encryptedContent: boolean;
+  sounds: boolean;
+  notifyOnce: boolean;
+  clearOnRead: boolean;
+  privateReceipts: boolean;
+  quietWhenActiveElsewhere: boolean;
+}
+
+export async function setNativeNotificationPolicy(policy: NativeNotificationPolicy): Promise<void> {
   if (!isTauri()) return;
-  await invoke('set_notification_encrypted_content', {
-    allowed,
-    content,
-    enabled,
-    sounds,
-    notifyOnce,
-    clearOnRead,
-    privateReceipts,
-    quietWhenActiveElsewhere,
-  });
+  await invoke('set_notification_policy', { policy });
 }
 
 export async function sendNativeTestNotification(sequence: number): Promise<void> {
@@ -179,6 +172,27 @@ export async function nativePushTransport(): Promise<NativePushTransport | null>
   } catch {
     return null;
   }
+}
+
+async function androidFlag(command: string): Promise<boolean | null> {
+  if (!isTauri()) return null;
+  try {
+    return await invoke<boolean>(`plugin:notifications|${command}`);
+  } catch {
+    return null;
+  }
+}
+
+export const ignoringBatteryOptimizations = () => androidFlag('is_ignoring_battery_optimizations');
+
+export const canScheduleExactAlarms = () => androidFlag('can_schedule_exact_alarms');
+
+export async function requestIgnoreBatteryOptimizations(): Promise<void> {
+  await invoke('plugin:notifications|request_ignore_battery_optimizations');
+}
+
+export async function requestScheduleExactAlarms(): Promise<void> {
+  await invoke('plugin:notifications|request_schedule_exact_alarms');
 }
 
 export async function watchNativeNotificationActions(

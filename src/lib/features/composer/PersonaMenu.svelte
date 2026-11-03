@@ -23,6 +23,7 @@
   import { preferences, setPreference } from '#lib/settings/preferences.svelte.js';
 
   import { i18n } from '#lib/i18n.js';
+  import { filterPersonas } from '#lib/personas/persona.js';
   import Avatar from '#lib/ui/primitives/Avatar.svelte';
   import IconButton from '#lib/ui/primitives/IconButton.svelte';
   import TextInput from '#lib/ui/primitives/TextInput.svelte';
@@ -43,6 +44,7 @@
       persona: PersonaView
     ) => void;
     onDisable: () => void;
+    account?: { id: string; name: string; avatarUrl: string | null } | null;
   }
 
   let {
@@ -55,7 +57,13 @@
     onChoose,
     onAlternateAvatarChoose,
     onDisable,
+    account = null,
   }: Props = $props();
+  let accountLabel = $derived(
+    account
+      ? i18n.t('personas.pickerAccount', { name: account.name })
+      : i18n.t('personas.pickerOffGlobal')
+  );
   let query = $state('');
   let grid = $derived(preferences.personaGrid && !query);
   let alternateAvatarAvailable = $derived(
@@ -66,16 +74,7 @@
   let alternateAvatarMode = $derived(
     preferences.personaAlternateAvatar && alternateAvatarAvailable
   );
-  let filteredPersonas = $derived(
-    personas.filter((persona) => {
-      const needle = query.trim().toLocaleLowerCase();
-      return (
-        needle === '' ||
-        persona.display_name.toLocaleLowerCase().includes(needle) ||
-        persona.id.toLocaleLowerCase().includes(needle)
-      );
-    })
-  );
+  let filteredPersonas = $derived(filterPersonas(personas, query));
 
   let scopes = $derived(
     (
@@ -115,8 +114,12 @@
         >
         {#if disabled}<CheckIcon />{/if}
       {:else if kind === 'offGlobal'}
-        <Avatar size="small"><ProhibitIcon /></Avatar>
-        <span class="persona-option-name">{i18n.t('personas.pickerOffGlobal')}</span>
+        {#if account}
+          <Avatar id={account.id} src={account.avatarUrl} name={account.name} size="small" />
+        {:else}
+          <Avatar size="small"><ProhibitIcon /></Avatar>
+        {/if}
+        <span class="persona-option-name">{accountLabel}</span>
         {#if !selected && !disabled}<CheckIcon />{/if}
       {:else}
         <Avatar size="small"><SyncIcon /></Avatar>
@@ -136,13 +139,11 @@
     ? persona.display_name
     : kind === 'disable'
       ? i18n.t(scope === 'room' ? 'personas.pickerOff' : 'personas.pickerOffSpace')
-      : i18n.t(
-          scope === 'account'
-            ? 'personas.pickerOffGlobal'
-            : scope === 'room' && hasSpace
-              ? 'personas.pickerSyncSpace'
-              : 'personas.pickerSyncAccount'
-        )}
+      : kind === 'offGlobal'
+        ? accountLabel
+        : i18n.t(
+            scope === 'room' && hasSpace ? 'personas.pickerSyncSpace' : 'personas.pickerSyncAccount'
+          )}
 
   <li>
     <button
@@ -173,6 +174,8 @@
                 name={persona.display_name}
                 size="medium"
               />
+            {:else if kind === 'offGlobal' && account}
+              <Avatar id={account.id} src={account.avatarUrl} name={account.name} size="medium" />
             {:else if kind === 'disable' || kind === 'offGlobal'}
               <Avatar id={null} size="medium" name={label}><ProhibitIcon /></Avatar>
             {:else}

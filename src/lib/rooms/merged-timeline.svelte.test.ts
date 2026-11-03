@@ -24,8 +24,7 @@ function item(id: string, timestamp: number, eventId = `$${id}`): TimelineItemVi
       kind: 'message',
       body: id,
       html: id,
-      emote: false,
-      notice: false,
+      msgtype: 'text',
       edited: false,
       jumbo: null,
     },
@@ -42,6 +41,7 @@ function item(id: string, timestamp: number, eventId = `$${id}`): TimelineItemVi
     mention: 'none',
     forwarded: null,
     forum_title: null,
+    shield: null,
   });
 }
 
@@ -69,6 +69,7 @@ function virtualItem(id: string, kind: 'read_marker' | 'timeline_start'): Timeli
     mention: 'none',
     forwarded: null,
     forum_title: null,
+    shield: null,
   });
 }
 
@@ -578,4 +579,27 @@ test('paginateForward is a live-mode no-op, matching RoomTimeline', async () => 
   await expect(merged.paginateForward(25)).resolves.toBe(true);
   expect(fake.paginateCalls).toEqual([]);
   expect(merged.forwardPagination).toBe('idle');
+});
+
+test('a restarted merged timeline applies diffs for the new subscriptions', async () => {
+  const fake = new FakeCore();
+  fake.itemsByRoom.set('!a:example.org', [item('a-1', 10)]);
+  fake.itemsByRoom.set('!b:example.org', [item('b-1', 20)]);
+  const active = new ActiveMergedTimeline(fake as unknown as CoreClient);
+  const first = Symbol('first');
+  const second = Symbol('second');
+
+  await active.start(first, ['!a:example.org', '!b:example.org']);
+  await active.timeline.paginateBackward(1);
+  void active.stop(first);
+  const restart = active.start(second, ['!a:example.org', '!b:example.org']);
+  await restart;
+  await active.timeline.paginateBackward(1);
+
+  fake.emit({
+    type: 'timeline_diff',
+    subscription: 4,
+    diffs: [{ op: 'push_back', value: item('b-2', 30) }],
+  });
+  expect(active.timeline.items.map((entry) => entry.id)).toEqual(['a-1', 'b-1', 'b-2']);
 });

@@ -1,3 +1,4 @@
+use crate::api::messages::ScheduleAttachmentParams;
 use crate::api::timeline::TimelineFocusView;
 use crate::api::{account::ProfilePropagationView, rooms::RoomKind};
 use std::{collections::HashMap, sync::Arc};
@@ -185,21 +186,11 @@ async fn preview_thumbnail_failures_omit_images() {
     }
 }
 
-#[expect(clippy::unwrap_used, reason = "test code")]
 async fn core_with_events(
     server: &MatrixMockServer,
     client: matrix_sdk::Client,
 ) -> (Arc<Core>, tokio::sync::mpsc::UnboundedReceiver<CoreEvent>) {
-    let sync_service = Arc::new(SyncService::builder(client.clone()).build().await.unwrap());
-    let (core, events) = Core::new("helpers-test", Box::new(MemorySessionStore::default()));
-    *core.session.write().await = Some(Session {
-        account_id: "test".into(),
-        client,
-        sync_service,
-        homeserver: server.server().uri(),
-        oauth: false,
-    });
-    (core, events)
+    crate::test_support::signed_in_core(server, client).await
 }
 
 fn persona_json(id: &str, display_name: &str, avatar_url: Option<&str>) -> serde_json::Value {
@@ -1090,7 +1081,7 @@ fn space_child_ties_follow_ruma_room_id_order() {
 async fn event_focus_clears_its_explicit_sync_subscription_after_unsubscribing() {
     use futures_util::StreamExt;
     use matrix_sdk::{ruma::event_id, test_utils::mocks::RoomContextResponseTemplate};
-    use matrix_sdk_test::{ALICE, event_factory::EventFactory};
+    use matrix_sdk_test::{User, event_factory::EventFactory};
     use wiremock::matchers::path_regex;
 
     let server = MatrixMockServer::new().await;
@@ -1105,7 +1096,7 @@ async fn event_focus_clears_its_explicit_sync_subscription_after_unsubscribing()
         .ok(RoomContextResponseTemplate::new(
             EventFactory::new()
                 .room(room_id)
-                .sender(*ALICE)
+                .sender(User::Alice)
                 .text_msg("target")
                 .event_id(target)
                 .into_event(),
@@ -1308,17 +1299,17 @@ async fn scheduled_attachments_keep_the_spoiler_on_the_wire() {
     let core = core(&server, client).await;
 
     let delay_id = core
-        .schedule_attachment(
-            &room_id.to_owned(),
-            "a.png".to_owned(),
-            "image/png".to_owned(),
-            "mxc://example.org/abc".to_owned(),
-            7,
-            None,
-            true,
-            1000,
-            None,
-        )
+        .schedule_attachment(ScheduleAttachmentParams {
+            room_id: room_id.to_owned(),
+            filename: "a.png".to_owned(),
+            mime: "image/png".to_owned(),
+            url: "mxc://example.org/abc".to_owned(),
+            size: 7,
+            info: None,
+            spoiler: true,
+            delay_ms: 1000,
+            persona: None,
+        })
         .await
         .unwrap();
     assert_eq!(delay_id, "spoiled");
@@ -3111,14 +3102,11 @@ async fn markdown_to_content_needs_no_session() {
 /// An account-data event the server stores, served back slowly enough that two
 /// unguarded read-modify-writes would both read the empty document.
 #[derive(Clone, Default)]
-struct StoredAccountData(Arc<std::sync::Mutex<Option<serde_json::Value>>>);
+struct StoredAccountData(Arc<parking_lot::Mutex<Option<serde_json::Value>>>);
 
 impl wiremock::Respond for StoredAccountData {
     fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
-        let mut stored = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stored = self.0.lock();
         if request.method == wiremock::http::Method::PUT {
             *stored = request.body_json().ok();
             return ResponseTemplate::new(200).set_body_json(json!({}));
@@ -3162,11 +3150,7 @@ async fn invites_dismissed_at_once_are_all_kept() {
     );
     assert!(first.is_ok() && second.is_ok());
 
-    let kept = stored
-        .0
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
+    let kept = stored.0.lock().clone();
     assert_eq!(
         kept,
         Some(json!({"roomIds": ["!first:example.org", "!second:example.org"]}))
@@ -3221,7 +3205,7 @@ async fn server_features_lists_only_enabled_unstable_features() {
 #[tokio::test]
 async fn a_live_redaction_shows_its_reason_in_an_open_timeline() {
     use matrix_sdk::ruma::event_id;
-    use matrix_sdk_test::{ALICE, event_factory::EventFactory};
+    use matrix_sdk_test::{User, event_factory::EventFactory};
 
     use crate::protocol::TimelineItemContentView;
     use crate::view::apply_diff;
@@ -3230,7 +3214,7 @@ async fn a_live_redaction_shows_its_reason_in_an_open_timeline() {
     let client = server.client_builder().build().await;
     let room_id = room_id!("!reason:example.org");
     let target = event_id!("$target");
-    let factory = EventFactory::new().room(room_id).sender(*ALICE);
+    let factory = EventFactory::new().room(room_id).sender(User::Alice);
     server.mock_room_state_encryption().plain().mount().await;
     server
         .sync_room(
@@ -3256,7 +3240,7 @@ async fn a_live_redaction_shows_its_reason_in_an_open_timeline() {
 
     let redaction = json!({
         "type": "m.room.redaction",
-        "sender": ALICE.to_string(),
+        "sender": User::Alice.to_string(),
         "event_id": "$redaction",
         "origin_server_ts": 1_000_000,
         "redacts": target,
@@ -3478,11 +3462,91 @@ async fn join_by_alias_routes_through_the_resolved_servers_and_the_caller_via() 
         via,
         [
             "child.example",
-            "resolved.example",
             "alias.example",
-            "creator.example"
+            "creator.example",
+            "resolved.example"
         ]
     );
+}
+
+#[tokio::test]
+async fn joining_a_room_we_are_banned_from_says_so_with_the_reason() {
+    use matrix_sdk::ruma::user_id;
+    use matrix_sdk_test::LeftRoomBuilder;
+    use matrix_sdk_test::event_factory::EventFactory;
+
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room_id = room_id!("!banned:example.org");
+    let me = client.user_id().unwrap().to_owned();
+    let ban = EventFactory::new()
+        .room(room_id)
+        .sender(user_id!("@mod:example.org"))
+        .member(user_id!("@mod:example.org"))
+        .banned(me)
+        .reason("  spam  ");
+    server
+        .mock_sync()
+        .ok_and_run(&client, |builder| {
+            builder.add_left_room(LeftRoomBuilder::new(room_id).add_timeline_event(ban));
+        })
+        .await;
+    Mock::given(method("POST"))
+        .and(path_regex("^/_matrix/client/v3/join/"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .set_body_json(json!({"errcode": "M_FORBIDDEN", "error": "You are banned"})),
+        )
+        .mount(server.server())
+        .await;
+    let core = core(&server, client).await;
+
+    let error = core.join_room(room_id.as_str(), &[]).await.unwrap_err();
+
+    assert!(
+        matches!(&error, RpcError::Banned { reason: Some(reason) } if reason == "spam"),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn join_by_alias_caps_the_servers_of_a_big_room() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let resolved: Vec<String> = (0..500).map(|i| format!("s{i}.example")).collect();
+    Mock::given(method("GET"))
+        .and(path_regex("^/_matrix/client/v3/directory/room/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "room_id": "!target:creator.example",
+            "servers": resolved,
+        })))
+        .mount(server.server())
+        .await;
+    Mock::given(method("POST"))
+        .and(path_regex("^/_matrix/client/v3/join/(!|%21)target"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"room_id": "!target:creator.example"})),
+        )
+        .expect(1)
+        .mount(server.server())
+        .await;
+    let core = core(&server, client).await;
+
+    core.join_room("#lobby:alias.example", &[]).await.unwrap();
+
+    let requests = server.server().received_requests().await.unwrap();
+    let join = requests
+        .iter()
+        .find(|request| request.method.as_str() == "POST")
+        .unwrap();
+    let via: Vec<String> = join
+        .url
+        .query_pairs()
+        .filter(|(key, _)| key == "via")
+        .map(|(_, value)| value.into_owned())
+        .collect();
+    assert_eq!(via.len(), 10);
+    assert_eq!(via[..3], ["alias.example", "creator.example", "s0.example"]);
 }
 
 #[tokio::test]

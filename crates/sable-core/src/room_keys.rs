@@ -125,17 +125,8 @@ impl Core {
             .account_id
             .clone();
         let store_id = self
-            .accounts
-            .lock()
+            .registered_store_id(&account_id)
             .await
-            .as_ref()
-            .and_then(|registry| {
-                registry
-                    .accounts
-                    .iter()
-                    .find(|account| account.account_id == account_id)
-                    .map(|account| account.store_id.clone())
-            })
             .ok_or(RpcError::NotLoggedIn)?;
         crate::session::base_client(&store_id).ok_or(RpcError::Unavailable)
     }
@@ -457,9 +448,9 @@ ngjgWgEDc8qQHBtDJPz+m+yphv/xZAFw4Wldrz8mal3cudGfUnueAlwgf2wvzk2ZCT+kfo95tRqyWuhF
             })))
             .mount(server.server())
             .await;
-        let updates = std::sync::Mutex::new(Vec::new());
+        let updates = parking_lot::Mutex::new(Vec::new());
         let result = core
-            .download_all_room_keys(&client, |update| updates.lock().unwrap().push(update))
+            .download_all_room_keys(&client, |update| updates.lock().push(update))
             .await
             .unwrap();
         assert_eq!(
@@ -471,13 +462,7 @@ ngjgWgEDc8qQHBtDJPz+m+yphv/xZAFw4Wldrz8mal3cudGfUnueAlwgf2wvzk2ZCT+kfo95tRqyWuhF
             ),
             (103, 103, 102, 1)
         );
-        assert!(
-            updates
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|update| update.processed == 100)
-        );
+        assert!(updates.lock().iter().any(|update| update.processed == 100));
         assert_eq!(session_ids(&client).await.len(), 102);
         let status = core.backup_status(&client).await.unwrap();
         assert_eq!(

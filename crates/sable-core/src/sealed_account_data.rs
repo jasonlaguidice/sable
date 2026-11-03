@@ -52,11 +52,22 @@ struct Envelope {
 
 pub(crate) struct AccountDataKey([u8; KEY_SIZE]);
 
+impl Drop for AccountDataKey {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
+
 impl AccountDataKey {
     pub(crate) fn generate() -> Result<Self, getrandom::Error> {
         let mut key = [0u8; KEY_SIZE];
         getrandom::fill(&mut key)?;
         Ok(Self(key))
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) const fn from_bytes(key: [u8; KEY_SIZE]) -> Self {
+        Self(key)
     }
 
     fn from_base64(encoded: &str) -> Option<Self> {

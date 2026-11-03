@@ -1,3 +1,4 @@
+use backon::Retryable;
 use std::io::Read;
 use std::time::Duration;
 
@@ -176,11 +177,7 @@ impl Core {
         let mut probe = None;
         if let Some((server, media_id)) = &origin {
             let now = now_ms();
-            let admission = self
-                .media_health
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .admit(server, media_id, now);
+            let admission = self.media_health.lock().admit(server, media_id, now);
             match admission {
                 Admission::Refused { retry_after_ms } => {
                     tracing::warn!(
@@ -215,10 +212,7 @@ impl Core {
             );
         }
         if let Some((server, media_id)) = &origin {
-            let mut health = self
-                .media_health
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut health = self.media_health.lock();
             match &result {
                 Ok(_) => health.succeeded(server, media_id),
                 Err(error) if is_not_found(error) => {
@@ -268,7 +262,7 @@ impl Core {
         .await;
         match thumbnail {
             Ok(bytes) => Ok(bytes),
-            Err(error) if answered_by_server(&error) => {
+            Err(error) if answered_by_server(&error) || maybe_hidden_by_browser(&error) => {
                 tracing::warn!(%media, "thumbnail refused, falling back to the original: {error}");
                 self.original_media(client, key, source, true)
                     .await
@@ -519,12 +513,13 @@ impl Core {
             ..AttachmentConfig::default()
         };
 
-        self.room(&request.room_id)
-            .await?
-            .send_queue()
-            .send_attachment(request.filename, mime, bytes, config)
-            .await
-            .or_failed(self, "send_attachment")?;
+        let room = self.room(&request.room_id).await?;
+        Box::pin(
+            room.send_queue()
+                .send_attachment(request.filename, mime, bytes, config),
+        )
+        .await
+        .or_failed(self, "send_attachment")?;
 
         Ok(())
     }
@@ -588,7 +583,7 @@ impl Core {
                 attachment_info: info,
                 caption: None,
                 thumbnail,
-                extra_content: None,
+                extra_content: attachment_extra_content(None, item.spoiler, None),
             });
         }
 
@@ -830,11 +825,7 @@ struct ProbeGuard<'a> {
 impl Drop for ProbeGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.core
-                .media_health
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .abandoned(self.server);
+            self.core.media_health.lock().abandoned(self.server);
         }
     }
 }
@@ -848,37 +839,36 @@ async fn media_timeout<T>(
         .map_err(|elapsed| matrix_sdk::Error::UnknownError(Box::new(elapsed)))
 }
 
-async fn with_retries<T, Fut>(mut attempt: impl FnMut() -> Fut) -> matrix_sdk::Result<T>
+async fn with_retries<T, Fut>(attempt: impl FnMut() -> Fut) -> matrix_sdk::Result<T>
 where
     Fut: std::future::Future<Output = matrix_sdk::Result<T>>,
 {
-    let mut delays = MEDIA_RETRY_DELAYS.into_iter();
-    loop {
-        match attempt().await {
-            Err(error) if is_transient(&error) => {
-                let Some(delay) = delays.next() else {
-                    return Err(error);
-                };
-                tracing::debug!("media request failed, retrying in {delay:?}: {error}");
-                matrix_sdk::sleep::sleep(delay).await;
-            }
-            result => return result,
-        }
+    attempt
+        .retry(MEDIA_RETRY_DELAYS.into_iter())
+        .when(is_transient)
+        .notify(|error, delay| {
+            tracing::debug!("media request failed, retrying in {delay:?}: {error}");
+        })
+        .sleep(matrix_sdk::sleep::sleep)
+        .await
+}
+
+pub(crate) fn is_transient_http(http: &HttpError) -> bool {
+    let retryable = |status: reqwest::StatusCode| {
+        status.is_server_error() || matches!(status.as_u16(), 408 | 429)
+    };
+    match http {
+        HttpError::Reqwest(error) => error.status().is_none_or(retryable),
+        HttpError::Api(_) => http
+            .as_client_api_error()
+            .is_some_and(|error| retryable(error.status_code)),
+        _ => false,
     }
 }
 
 fn is_transient(error: &matrix_sdk::Error) -> bool {
-    let retryable = |status: reqwest::StatusCode| {
-        status.is_server_error() || matches!(status.as_u16(), 408 | 429)
-    };
     match error {
-        matrix_sdk::Error::Http(http) => match http.as_ref() {
-            HttpError::Reqwest(error) => error.status().is_none_or(retryable),
-            HttpError::Api(_) => http
-                .as_client_api_error()
-                .is_some_and(|error| retryable(error.status_code)),
-            _ => false,
-        },
+        matrix_sdk::Error::Http(http) => is_transient_http(http),
         matrix_sdk::Error::UnknownError(error) => error.is::<matrix_sdk::timeout::ElapsedError>(),
         _ => false,
     }
@@ -1013,6 +1003,17 @@ fn transport_failure_blames_remote(error: &reqwest::Error) -> bool {
 
 #[cfg(target_family = "wasm")]
 const fn transport_failure_blames_remote(_: &reqwest::Error) -> bool {
+    false
+}
+
+#[cfg(target_family = "wasm")]
+fn maybe_hidden_by_browser(error: &matrix_sdk::Error) -> bool {
+    matches!(error, matrix_sdk::Error::Http(http)
+        if matches!(http.as_ref(), HttpError::Reqwest(error) if error.status().is_none()))
+}
+
+#[cfg(not(target_family = "wasm"))]
+const fn maybe_hidden_by_browser(_: &matrix_sdk::Error) -> bool {
     false
 }
 

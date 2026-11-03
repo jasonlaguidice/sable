@@ -79,6 +79,7 @@ function dm(roomId: string, name: string, unread: number, timestamp: number): Ro
     canonical_alias: null,
     name,
     topic: null,
+    topic_html: null,
     avatar_url: null,
     is_direct: true,
     direct_targets: [`@${roomId.slice(1, 2)}:example.org`],

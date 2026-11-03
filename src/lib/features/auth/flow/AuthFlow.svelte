@@ -1,5 +1,6 @@
 <script lang="ts">
   import PageTitle from '#lib/ui/primitives/PageTitle.svelte';
+  import Button from '#lib/ui/primitives/Button.svelte';
   import QrLinkDialog from '#lib/features/qr-login/QrLinkDialog.svelte';
   import '#lib/features/auth/shared/auth-card.css';
   import { goto } from '$app/navigation';
@@ -32,6 +33,7 @@
   import { homeservers } from '../shared/homeservers.svelte.js';
   import { takeAfterLogin } from '#lib/auth/after-login.js';
   import { readText, writeJson, writeText } from '#lib/platform/local-json.js';
+  import { afterOverlayPops } from '#lib/platform/overlay-back.svelte.js';
 
   const core = useCoreClient();
   const isAddingAccount = page.url.searchParams.has('addAccount');
@@ -192,6 +194,7 @@
       flow.homeserver = urlHomeserver;
       registration.registrationToken = urlToken;
       if (homeserverChanged) {
+        redirect.cleanup();
         flow.resetValidation();
         login.resetForHomeserverChange();
         registration.error = null;
@@ -223,7 +226,7 @@
   $effect(() => {
     if (core.status !== 'ready' || !userId || pendingOnboardingTransition || isAddingAccount)
       return;
-    if (isSetupRoute || loginPending) return;
+    if (isSetupRoute || loginPending || qrLoginOpen) return;
     if (redirect.pendingIntent === 'login' && redirect.isCompleting) return;
     if (readText(profileOnboardingMarker(userId))) void openSetup();
     // eslint-disable-next-line svelte/no-navigation-without-resolve -- takeAfterLogin() returns a resolved path
@@ -336,6 +339,7 @@
     isCheckingHomeserver={flow.isCheckingHomeserver}
     {isLaunchingLogin}
     onClearHomeserverValidation={() => {
+      redirect.cleanup();
       invalidateAfter(0);
       login.clearHomeserverValidation();
     }}
@@ -357,6 +361,22 @@
     onCancel={isAddingAccount ? () => goto(resolve('home')) : undefined}
     followUserServer={!reauthAccountId()}
   />
+  {#if redirect.pendingIntent === 'login'}
+    {@render browserFallback()}
+  {/if}
+{/snippet}
+
+{#snippet browserFallback()}
+  {#if redirect.systemBrowserUrl}
+    <p class="browser-fallback">{i18n.t('auth.continueInBrowserHint')}</p>
+    <Button
+      block
+      loading={redirect.isOpeningSystemBrowser}
+      onclick={() => void redirect.openInBrowser()}
+    >
+      {i18n.t('auth.openInBrowser')}
+    </Button>
+  {/if}
 {/snippet}
 
 <AuthRedirectBridge
@@ -447,6 +467,7 @@
               invalidRegistrationField={registration.invalidField}
               registrationFieldError={registration.fieldError}
               onHomeserverInput={(value: string) => {
+                redirect.cleanup();
                 flow.homeserverInput(value);
                 login.resetForHomeserverChange();
                 registration.resetForHomeserverChange();
@@ -485,6 +506,9 @@
                 registration.setConfirmPassword(value);
               }}
             />
+            {#if redirect.pendingIntent === 'register'}
+              {@render browserFallback()}
+            {/if}
           {/if}
         </AuthStageCard>
       {/if}
@@ -501,9 +525,20 @@
     homeserver: () => flow.homeserver.trim() || null,
     redirectUri: () => redirect.qrRedirectUri(),
   }}
-  onSignedIn={() => {
+  onSignedIn={async () => {
+    loginPending = true;
     qrLoginOpen = false;
     markLoggedIn();
-    void openSetup();
+    await afterOverlayPops();
+    await openSetup();
+    loginPending = false;
   }}
 />
+
+<style>
+  .browser-fallback {
+    color: var(--sec-main);
+    font-size: var(--font-size-small);
+    margin: var(--space-300) 0 var(--space-200);
+  }
+</style>

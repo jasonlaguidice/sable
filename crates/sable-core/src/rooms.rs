@@ -10,9 +10,11 @@ use matrix_sdk::ruma::api::FeatureFlag;
 use matrix_sdk::ruma::api::client::directory::get_public_rooms_filtered;
 use matrix_sdk::ruma::api::client::membership::joined_rooms;
 use matrix_sdk::ruma::api::client::space::get_hierarchy;
+use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::directory::{Filter, RoomTypeFilter};
 use matrix_sdk::ruma::events::StateEventType;
 use matrix_sdk::ruma::events::room::join_rules::{AllowRule, JoinRule, RoomJoinRulesEventContent};
+use matrix_sdk::ruma::events::room::member::MembershipState;
 use matrix_sdk::ruma::events::room::tombstone::RoomTombstoneEventContent;
 use matrix_sdk::ruma::events::space::child::SpaceChildEventContent;
 use matrix_sdk::ruma::{
@@ -33,6 +35,7 @@ use crate::view;
 const HIERARCHY_PAGE_SIZE: u32 = 100;
 const HIERARCHY_MAX_DEPTH: u32 = 1;
 const DIRECTORY_PAGE_SIZE: u32 = 30;
+const MAX_JOIN_SERVERS: usize = 10;
 const OWN_MEMBER_FILL_MAX_MEMBERS: u64 = 50;
 const MEMBERSHIP_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -274,27 +277,12 @@ impl Core {
     }
 
     pub(crate) async fn align_notification_rules(&self) {
-        let (Ok(client), Ok(rules)) = (self.client().await, self.push_rules().await) else {
+        let Ok(rules) = self.push_rules().await else {
             return;
         };
         let writes = crate::push_rules::plan_alignment(&rules.snapshot().await);
         if let Err(error) = rules.apply(writes).await {
             tracing::warn!("could not align notification rules: {error}");
-            return;
-        }
-        let shaped: Vec<_> = client
-            .joined_rooms()
-            .iter()
-            .filter_map(|room| {
-                let direct = crate::notifications::uses_direct_push_rules(room);
-                let joined = room.joined_members_count();
-                ((direct && joined > 2) || (!direct && joined == 2))
-                    .then(|| (room.room_id().to_owned(), direct))
-            })
-            .collect();
-        let writes = crate::push_rules::plan_room_shapes(&rules.snapshot().await, &shaped);
-        if let Err(error) = rules.apply(writes).await {
-            tracing::warn!("could not align notification rules to the direct chats: {error}");
         }
     }
 
@@ -506,22 +494,23 @@ impl Core {
             .filter_map(|server| ServerName::parse(server).ok())
             .collect::<Vec<_>>();
 
-        let room_id = match <&RoomId>::try_from(&*address) {
-            Ok(room_id) => room_id.to_owned(),
+        let (room_id, resolved) = match <&RoomId>::try_from(&*address) {
+            Ok(room_id) => (room_id.to_owned(), Vec::new()),
             Err(alias) => {
                 let resolved = client
                     .resolve_room_alias(alias)
                     .await
                     .map_err(|error| self.room_error(context, error.into()))?;
-                servers.extend(resolved.servers);
                 servers.push(alias.server_name().to_owned());
-                resolved.room_id
+                (resolved.room_id, resolved.servers)
             }
         };
         servers.extend(room_id.server_name().map(ToOwned::to_owned));
+        servers.extend(resolved);
 
         let mut seen = std::collections::HashSet::new();
         servers.retain(|server| seen.insert(server.clone()));
+        servers.truncate(MAX_JOIN_SERVERS);
         Ok((room_id, servers))
     }
 
@@ -533,10 +522,22 @@ impl Core {
         let client = self.client().await?;
         let (room_id, servers) = self.join_route(&client, address, via, "join_room").await?;
 
-        let room = client
+        let room = match client
             .join_room_by_id_or_alias((&*room_id).into(), &servers)
             .await
-            .map_err(|error| self.room_error("join_room", error))?;
+        {
+            Ok(room) => room,
+            Err(error) => {
+                if error.client_api_error_kind() == Some(&ErrorKind::Forbidden)
+                    && let Some(room) = client.get_room(&room_id)
+                    && let Some((_, reason)) =
+                        crate::invites::own_membership(&room, &MembershipState::Ban).await
+                {
+                    return Err(RpcError::Banned { reason });
+                }
+                return Err(self.room_error("join_room", error));
+            }
+        };
 
         Ok(room.room_id().to_owned())
     }
@@ -688,7 +689,7 @@ impl Core {
             .send(request)
             .with_request_config(RequestConfig::short_retry())
             .await
-            .or_failed(self, "space_hierarchy")?;
+            .map_err(|error| self.room_error("space_hierarchy", error.into()))?;
 
         // Ordering lives on each parent's `m.space.child` edges, so the chunks
         // are passed through unsorted.

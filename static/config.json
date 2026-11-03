@@ -19,7 +19,7 @@
     "nativePushAppID": "moe.sable.client.android"
   },
   "embeds": {
-    "serviceUrl": ""
+    "serviceUrl": "https://gifs.sable.moe"
   },
   "supporterAwards": {
     "serviceUrl": "https://awards.sable.moe",

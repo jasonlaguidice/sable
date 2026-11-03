@@ -12,6 +12,7 @@ on:
       - '.cargo/**'
       - '.clippy.toml'
       - '.github/workflows/rust-quality.yml'
+      - '.mise/config.toml'
       - '.github/actions/rust/**'
       - '.github/webdriver.json'
   push:
@@ -26,6 +27,7 @@ on:
       - '.cargo/**'
       - '.clippy.toml'
       - '.github/workflows/rust-quality.yml'
+      - '.mise/config.toml'
       - '.github/actions/rust/**'
       - '.github/webdriver.json'
 
@@ -78,8 +80,8 @@ jobs:
       - name: Check generated bindings are current
         run: cargo run --locked -p sable-core --example generate-types --features typegen -- --check
 
-  # --all-features would turn on both desktop runtimes and download CEF, so the
-  # app crate stays on its default runtime. The Linux release job covers CEF.
+  # The app crate is the Android and iOS shell. This job lints and tests it on
+  # the Linux host; the android job lints the real Android target.
   app:
     name: App crate
     runs-on: ubuntu-24.04
@@ -161,6 +163,42 @@ jobs:
           CHROMEDRIVER: ${{ steps.drivers.outputs.chromedriver }}
           WASM_BINDGEN_TEST_WEBDRIVER_JSON: ${{ github.workspace }}/.github/webdriver.json
         run: cargo test --locked -p sable-wasm --target wasm32-unknown-unknown --profile wasm-test
+
+  android:
+    name: Android target
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      MISE_ENV: tauri
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up the Rust workspace
+        uses: ./.github/actions/rust
+        with:
+          components: clippy
+          targets: aarch64-linux-android
+          mise: 'true'
+          cache-key: android
+
+      # The hosted image ships neither the SDK nor the NDK, and the Gradle
+      # plugin would refuse an NDK newer than the one the Rust crates link
+      # against, so both are installed from the mise profile.
+      - name: Install the Android SDK and NDK
+        run: |
+          sudo_cmd=()
+          [ "$(id -u)" -eq 0 ] || sudo_cmd=(sudo)
+          "${sudo_cmd[@]}" apt-get update
+          "${sudo_cmd[@]}" apt-get install --no-install-recommends -y build-essential libclang-dev unzip
+          mise install
+          mise run --skip-deps tauri:setup:android
+
+      - name: Run Clippy
+        run: mise run check:android
 
   policy:
     name: Format and dependency policy

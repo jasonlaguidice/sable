@@ -7,7 +7,6 @@ use matrix_sdk::executor::{JoinHandleExt, spawn};
 
 use matrix_sdk::ruma::api::client::discovery::get_authorization_server_metadata::v1::AuthorizationServerMetadata;
 use matrix_sdk::ruma::api::client::uiaa::{AuthData, AuthType, Password, UserIdentifier};
-use matrix_sdk_ui::sync_service::State as SyncState;
 
 use crate::ResultExt;
 use crate::protocol::{CoreEvent, RpcError, SessionInfo};
@@ -20,7 +19,12 @@ use crate::cosmetics;
 use crate::image_packs;
 use crate::search;
 use crate::session;
-use crate::watchers::{OFFLINE_RECHECK, server_reachable, sync_status};
+
+/// Taken after `restore_lock` when both are needed.
+pub(crate) struct SessionTransition<'core> {
+    _activation: tokio::sync::MutexGuard<'core, ()>,
+    _swap: tokio::sync::MutexGuard<'core, ()>,
+}
 
 pub(crate) struct SessionGeneration<'core> {
     value: u64,
@@ -34,19 +38,6 @@ impl SessionGeneration<'_> {
 }
 
 impl Core {
-    pub(crate) async fn account_management_metadata(
-        &self,
-        client: &matrix_sdk::Client,
-    ) -> Result<Option<AuthorizationServerMetadata>, RpcError> {
-        match client.oauth().server_metadata().await {
-            Ok(metadata) => Ok(Some(metadata)),
-            Err(error) if error.is_not_supported() && client.oauth().full_session().is_none() => {
-                Ok(None)
-            }
-            Err(error) => Err(self.failed("account_management_metadata", error)),
-        }
-    }
-
     pub(crate) async fn delete_device(
         &self,
         DeleteDeviceParams {
@@ -57,7 +48,10 @@ impl Core {
         let client = self.client().await?;
         let devices = [device_id];
 
-        if let Some(metadata) = self.account_management_metadata(&client).await? {
+        if let Some(metadata) = self
+            .oauth_metadata(&client, "account_management_metadata")
+            .await?
+        {
             return oauth_device_delete_url(&metadata, &devices[0]).map(Some);
         }
 
@@ -104,12 +98,11 @@ impl Core {
     ) -> Result<Option<String>, RpcError> {
         let client = self.client().await?;
 
-        if client.oauth().full_session().is_some() {
-            let metadata = client
-                .oauth()
-                .server_metadata()
-                .await
-                .or_failed(self, "deactivate_account_metadata")?;
+        if client.oauth().full_session().is_some()
+            && let Some(metadata) = self
+                .oauth_metadata(&client, "deactivate_account_metadata")
+                .await?
+        {
             return oauth_account_deactivate_url(&metadata).map(Some);
         }
 
@@ -149,6 +142,46 @@ impl Core {
                 None => self.failed("deactivate_account_auth", error),
             })?;
         Ok(None)
+    }
+
+    pub(crate) async fn lock_session_transition(&self) -> SessionTransition<'_> {
+        let activation = self.session_activation_lock.lock().await;
+        SessionTransition {
+            _activation: activation,
+            _swap: self.session_swap_lock.lock().await,
+        }
+    }
+
+    pub(crate) async fn registered_store_id(&self, account_id: &str) -> Option<String> {
+        self.accounts.lock().await.as_ref().and_then(|registry| {
+            registry
+                .accounts
+                .iter()
+                .find(|account| account.account_id == account_id)
+                .map(|account| account.store_id.clone())
+        })
+    }
+
+    fn refresh_own_identity(&self, client: &matrix_sdk::Client) {
+        let Some(user_id) = client.user_id().map(ToOwned::to_owned) else {
+            return;
+        };
+        let client = client.clone();
+        self.track_session_task(
+            spawn(async move {
+                if let Err(error) = client.encryption().request_user_identity(&user_id).await {
+                    tracing::warn!(
+                        operation = "verification",
+                        "could not refresh own device list: {error}"
+                    );
+                }
+            })
+            .abort_on_drop(),
+        );
+    }
+
+    pub(crate) fn sync_paused(&self) -> bool {
+        self.account_locked.load(Ordering::SeqCst) || self.sync_suspended.load(Ordering::SeqCst)
     }
 
     pub(crate) async fn claim_session_generation(&self) -> SessionGeneration<'_> {
@@ -295,8 +328,7 @@ impl Core {
     }
 
     pub(crate) async fn logout(self: &Arc<Self>) -> Result<(), RpcError> {
-        let _activation = self.session_activation_lock.lock().await;
-        let _swap = self.session_swap_lock.lock().await;
+        let _transition = self.lock_session_transition().await;
         let invalidated = self
             .session_attempt_generation
             .fetch_add(1, Ordering::SeqCst)
@@ -367,8 +399,7 @@ impl Core {
     pub async fn shutdown(self: &Arc<Self>) {
         self.shut_down.store(true, Ordering::SeqCst);
         let _restore = self.restore_lock.lock().await;
-        let _activation = self.session_activation_lock.lock().await;
-        let _swap = self.session_swap_lock.lock().await;
+        let _transition = self.lock_session_transition().await;
         let invalidated = self
             .session_attempt_generation
             .fetch_add(1, Ordering::SeqCst)
@@ -387,8 +418,7 @@ impl Core {
     pub(crate) async fn reset_local_cache(self: &Arc<Self>) -> Result<(), RpcError> {
         let outcome = {
             let _restore = self.restore_lock.lock().await;
-            let _activation = self.session_activation_lock.lock().await;
-            let _swap = self.session_swap_lock.lock().await;
+            let _transition = self.lock_session_transition().await;
             let invalidated = self
                 .session_attempt_generation
                 .fetch_add(1, Ordering::SeqCst)
@@ -640,11 +670,14 @@ impl Core {
     async fn forget_login_tokens(&self, account_id: Option<&str>) {
         let logins = crate::credentials::LoginTokens::new(std::path::Path::new(&self.store_id));
         let account_id = account_id.map(ToOwned::to_owned);
-        let _ = tokio::task::spawn_blocking(move || match account_id {
+        if let Err(error) = tokio::task::spawn_blocking(move || match account_id {
             Some(account_id) => logins.forget(&account_id),
             None => logins.forget_all(),
         })
-        .await;
+        .await
+        {
+            tracing::warn!("could not forget the saved tokens: {error}");
+        }
     }
 
     #[cfg(target_family = "wasm")]
@@ -761,10 +794,7 @@ impl Core {
         self.account_clients.lock().await.remove(account_id);
         let route = self.notification_routes.lock().await.remove(account_id);
         if let Some(route) = route {
-            route
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
+            route.lock().take();
         }
     }
 
@@ -898,6 +928,8 @@ impl Core {
         };
         match crate::store_disposal::carry_room_keys(&replaced.store_id, &base).await {
             Ok(imported) => tracing::info!(imported, "carried room keys to the new device"),
+            // Nothing in the old store can be read anymore.
+            Err(crate::store::StoreError::KeyMissing) => {}
             Err(error) => {
                 tracing::error!("could not carry room keys to the new device: {error}");
                 return;
@@ -926,20 +958,11 @@ impl Core {
             self.flush_search_index(&client).await;
         }
         let mut session = self.session.write().await;
-        self.session_handlers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-        self.session_tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        self.session_handlers.lock().clear();
+        self.session_tasks.lock().clear();
         self.subscriptions.lock().await.clear();
         self.room_subscriptions.lock().await.clear();
-        self.warm_rooms
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        self.warm_rooms.lock().clear();
         self.timelines.lock().await.clear();
         self.thread_timelines.lock().await.clear();
         self.account_data_types.lock().await.clear();
@@ -947,25 +970,11 @@ impl Core {
         self.calendars.lock().await.clear();
         *self.push_rules.lock().await = None;
         self.set_read_room(None);
-        self.probed_pinned_rooms
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-        self.pinned_caches
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-        *self
-            .cosmetics
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            cosmetics::CosmeticsCache::default();
+        self.probed_pinned_rooms.lock().clear();
+        self.pinned_caches.lock().clear();
+        *self.cosmetics.lock() = cosmetics::CosmeticsCache::default();
         *self.probed_state() = crate::probed_state::ProbedState::default();
-        *self
-            .recent_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            crate::probed_state::RecentState::default();
+        *self.recent_state.lock() = crate::probed_state::RecentState::default();
         *self.search_index.lock().await = search::MessageIndex::new();
         self.search_crawl.lock().await.reset();
         self.server_search.lock().await.reset();
@@ -980,7 +989,10 @@ impl Core {
         persisted: PersistedSession,
         reauth: Option<&PersistedAccount>,
     ) -> Result<SessionGeneration<'_>, RpcError> {
-        if let Err(RpcError::SlidingSyncUnsupported) = self.require_sliding_sync(&client).await {
+        if matches!(
+            self.require_sliding_sync(&client).await,
+            Err(RpcError::SlidingSyncUnsupported)
+        ) {
             if let Err(error) = client.logout().await {
                 tracing::warn!(?error, "could not log out a session without Sliding Sync");
             }
@@ -1003,10 +1015,6 @@ impl Core {
         Ok(generation)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one sequential flow kept in a single function"
-    )]
     pub(crate) async fn start_session(
         self: &Arc<Self>,
         client: matrix_sdk::Client,
@@ -1034,6 +1042,7 @@ impl Core {
         self.prepare_account_client(&client, &homeserver, &account_id)
             .await?;
 
+        // Do not disrupt the active session unless its replacement started
         // successfully. `take_session` also aborts its owned watcher tasks.
         if let Some(previous) = self.take_session().await {
             previous.sync_service.stop().await;
@@ -1053,8 +1062,6 @@ impl Core {
                 locked: false,
             },
         );
-        let verification_client = client.clone();
-        let verification_user_id = client.user_id().map(ToOwned::to_owned);
         let mut session = self.session.write().await;
         *session = Some(Session {
             account_id: account_id.clone(),
@@ -1069,6 +1076,7 @@ impl Core {
         self.watch_encryption(&client, generation);
         self.watch_account_data_key_sharing(&client, generation);
         self.watch_devices(&client, generation);
+        self.watch_oauth_metadata(&client, generation);
         self.watch_notifications(&client, generation).await;
         self.watch_notification_settings(generation);
         self.watch_space_sidebar(&client, generation);
@@ -1094,17 +1102,8 @@ impl Core {
         self.watch_send_queue(&client);
         self.watch_presence(&client, generation);
         let store_id = self
-            .accounts
-            .lock()
+            .registered_store_id(&account_id)
             .await
-            .as_ref()
-            .and_then(|registry| {
-                registry
-                    .accounts
-                    .iter()
-                    .find(|account| account.account_id == account_id)
-                    .map(|account| account.store_id.clone())
-            })
             .unwrap_or_else(|| self.store_id.clone());
         self.watch_search_index(&client, &store_id);
         self.watch_ignored_users(&client);
@@ -1119,98 +1118,9 @@ impl Core {
             .respawn_tasks_for_rooms_with_unsent_requests()
             .await;
 
-        let core = self.clone();
-        let mut states = sync_service.state();
-        let restarted = sync_service.clone();
-        let support_client = client.clone();
-        // `Subscriber::next` yields only on *change*, so emit the first by hand.
-        core.emit_if_current(generation, CoreEvent::SyncStatus(sync_status(states.get())));
-        self.track_session_task(
-            spawn(async move {
-                let mut failures = 0u32;
-                loop {
-                    let next = if matches!(states.get(), SyncState::Offline) {
-                        matrix_sdk::timeout::timeout(states.next(), OFFLINE_RECHECK).await
-                    } else {
-                        Ok(states.next().await)
-                    };
-                    let Ok(next) = next else {
-                        if server_reachable(&support_client).await
-                            && !core.account_locked.load(Ordering::SeqCst)
-                            && !core.sync_suspended.load(Ordering::SeqCst)
-                        {
-                            restarted.start().await;
-                        }
-                        continue;
-                    };
-                    let Some(state) = next else {
-                        break;
-                    };
-                    if core.account_locked.load(Ordering::SeqCst)
-                        || core.sync_suspended.load(Ordering::SeqCst)
-                    {
-                        continue;
-                    }
-                    let stalled = matches!(
-                        state,
-                        SyncState::Error(_) | SyncState::Terminated | SyncState::Idle
-                    );
-                    let running = matches!(state, SyncState::Running);
-                    core.emit_if_current(generation, CoreEvent::SyncStatus(sync_status(state)));
-                    if running {
-                        core.resubscribe_timeline_rooms().await;
-                        core.reconcile_memberships().await;
-                        core.fill_own_members().await;
-                        core.align_notification_rules().await;
-                    }
+        self.watch_sync_state(&client, &sync_service, generation);
 
-                    if stalled {
-                        if core.detect_account_lock(&support_client, generation).await {
-                            continue;
-                        }
-                        if matches!(
-                            core.require_sliding_sync(&support_client).await,
-                            Err(RpcError::SlidingSyncUnsupported)
-                        ) {
-                            restarted.stop().await;
-                            core.emit_if_current(
-                                generation,
-                                CoreEvent::SyncStatus(crate::protocol::SyncStatus::Error {
-                                    message: "This homeserver does not support Sliding Sync."
-                                        .to_owned(),
-                                }),
-                            );
-                            return;
-                        }
-                        failures = failures.saturating_add(1);
-                        crate::watchers::retry_backoff(failures).await;
-                        if !core.account_locked.load(Ordering::SeqCst)
-                            && !core.sync_suspended.load(Ordering::SeqCst)
-                        {
-                            restarted.start().await;
-                        }
-                    } else {
-                        failures = 0;
-                    }
-                }
-            })
-            .abort_on_drop(),
-        );
-
-        if let Some(user_id) = verification_user_id {
-            drop(spawn(async move {
-                if let Err(error) = verification_client
-                    .encryption()
-                    .request_user_identity(&user_id)
-                    .await
-                {
-                    tracing::warn!(
-                        operation = "verification",
-                        "could not refresh own device list: {error}"
-                    );
-                }
-            }));
-        }
+        self.refresh_own_identity(&client);
 
         // `Suspended` found no session to stop while this one was still starting.
         self.apply_app_activity(false).await;
@@ -1336,8 +1246,7 @@ impl Core {
 
         let core = self.clone();
         drop(spawn(async move {
-            let _activation = core.session_activation_lock.lock().await;
-            let _swap = core.session_swap_lock.lock().await;
+            let _transition = core.lock_session_transition().await;
             if core.session_generation.load(Ordering::SeqCst) != generation {
                 return;
             }
@@ -1449,9 +1358,13 @@ async fn reset_account_cache(account: &PersistedAccount) -> Result<(), crate::Co
 
     session::validate_saved_crypto_store(&account.store_id, &account.session).await?;
 
-    let crypto = matrix_sdk::SqliteCryptoStore::open(&store, None)
-        .await
-        .map_err(crate::CoreError::backend)?;
+    let key = crate::store_encryption::saved_key(&account.store_id)?;
+    let crypto = matrix_sdk::SqliteCryptoStore::open_with_config(&crate::store_encryption::config(
+        &store,
+        key.as_ref(),
+    ))
+    .await
+    .map_err(crate::CoreError::backend)?;
     crypto
         .remove_custom_value(&format!(
             "sliding_sync_store::room-list::{}::instance",
@@ -1461,7 +1374,7 @@ async fn reset_account_cache(account: &PersistedAccount) -> Result<(), crate::Co
         .map_err(crate::CoreError::backend)?;
     drop(crypto);
 
-    search::reset_state_cache(&store).await?;
+    search::reset_state_cache(&store, key.as_ref()).await?;
 
     for directory in [store, std::path::Path::new(&account.store_id).join("cache")] {
         for database in CACHE_DATABASES {
@@ -1503,7 +1416,7 @@ mod regression_tests {
 
     struct DelayedSecondSave {
         attempts: Arc<std::sync::atomic::AtomicUsize>,
-        bytes: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+        bytes: Arc<parking_lot::Mutex<Option<Vec<u8>>>>,
         started: Arc<tokio::sync::Notify>,
         release: Arc<tokio::sync::Notify>,
     }
@@ -1511,11 +1424,7 @@ mod regression_tests {
     #[async_trait::async_trait]
     impl crate::store::SessionStore for DelayedSecondSave {
         async fn load(&self) -> Result<Option<Vec<u8>>, crate::store::StoreError> {
-            Ok(self
-                .bytes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone())
+            Ok(self.bytes.lock().clone())
         }
 
         async fn save(&self, bytes: Vec<u8>) -> Result<(), crate::store::StoreError> {
@@ -1527,10 +1436,7 @@ mod regression_tests {
                 self.started.notify_one();
                 self.release.notified().await;
             }
-            *self
-                .bytes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bytes);
+            *self.bytes.lock() = Some(bytes);
             Ok(())
         }
 
@@ -1540,7 +1446,7 @@ mod regression_tests {
     }
 
     #[expect(clippy::unwrap_used, reason = "test code")]
-    async fn core_with_room() -> (MatrixMockServer, Arc<Core>, Room) {
+    async fn core_with_room() -> (tempfile::TempDir, MatrixMockServer, Arc<Core>, Room) {
         let server = MatrixMockServer::new().await;
         server
             .mock_versions()
@@ -1553,9 +1459,9 @@ mod regression_tests {
             .sync_joined_room(&client, room_id!("!regression:example.org"))
             .await;
         let sync_service = Arc::new(SyncService::builder(client.clone()).build().await.unwrap());
-        let base = tempfile::tempdir().unwrap().keep();
+        let base = tempfile::tempdir().unwrap();
         let (core, _events) = Core::new(
-            base.to_str().unwrap(),
+            base.path().to_str().unwrap(),
             Box::new(MemorySessionStore::default()),
         );
         *core.session.write().await = Some(Session {
@@ -1565,12 +1471,12 @@ mod regression_tests {
             homeserver: server.server().uri(),
             oauth: false,
         });
-        (server, core, room)
+        (base, server, core, room)
     }
 
     #[tokio::test]
     async fn left_rooms_names_only_the_rooms_the_account_left() {
-        let (server, core, room) = core_with_room().await;
+        let (_store, server, core, room) = core_with_room().await;
         server
             .sync_room(
                 &room.client(),
@@ -1697,25 +1603,18 @@ mod regression_tests {
 
     #[tokio::test]
     async fn legacy_sessions_use_server_device_management() {
-        let (server, core, room) = core_with_room().await;
+        let (_store, server, core, room) = core_with_room().await;
         assert!(room.client().oauth().full_session().is_none());
         server
             .oauth()
             .mock_server_metadata()
             .ok_https()
-            .expect(2)
+            .expect(1)
             .mount()
             .await;
         server.mock_devices().ok().mount().await;
 
-        let devices = DevicesParams {}.run(&core).await.unwrap();
-        assert!(!devices.oauth);
-        assert!(devices.account_management);
         let base = server.server().uri().replace("http://", "https://");
-        assert_eq!(
-            devices.account_management_url.unwrap(),
-            format!("{base}/account?action=org.matrix.sessions_list")
-        );
         let url = core
             .delete_device(DeleteDeviceParams {
                 device_id: "OTHER".into(),
@@ -1732,7 +1631,7 @@ mod regression_tests {
 
     #[tokio::test]
     async fn servers_without_oauth_keep_legacy_device_deletion() {
-        let (server, core, _room) = core_with_room().await;
+        let (_store, server, core, _room) = core_with_room().await;
         server
             .oauth()
             .mock_server_metadata()
@@ -1753,9 +1652,6 @@ mod regression_tests {
             .mount(server.server())
             .await;
 
-        let devices = DevicesParams {}.run(&core).await.unwrap();
-        assert!(!devices.account_management);
-        assert!(devices.account_management_url.is_none());
         assert!(
             core.delete_device(DeleteDeviceParams {
                 device_id: "OTHER".into(),
@@ -1769,7 +1665,7 @@ mod regression_tests {
 
     #[tokio::test]
     async fn invalid_metadata_does_not_use_legacy_device_deletion() {
-        let (server, core, _room) = core_with_room().await;
+        let (_store, server, core, _room) = core_with_room().await;
         server
             .oauth()
             .mock_server_metadata()
@@ -1816,7 +1712,7 @@ mod regression_tests {
     #[tokio::test]
     async fn unknown_token_during_failed_preparation_still_ends_the_active_session() {
         use crate::session::{AccountRegistry, PersistedAccount, current_session};
-        let (server, core, room) = core_with_room().await;
+        let (_store, server, core, room) = core_with_room().await;
         let mut registry = AccountRegistry::empty();
         registry.active_account_id = Some("first".to_owned());
         registry.upsert(PersistedAccount {
@@ -1921,7 +1817,7 @@ mod regression_tests {
     #[tokio::test]
     async fn a_hard_token_rejection_keeps_the_account() {
         use crate::session::{AccountRegistry, PersistedAccount, current_session};
-        let (server, core, room) = core_with_room().await;
+        let (_store, server, core, room) = core_with_room().await;
         let mut registry = AccountRegistry::empty();
         registry.active_account_id = Some("first".to_owned());
         registry.upsert(PersistedAccount {
@@ -1955,7 +1851,7 @@ mod regression_tests {
     async fn becoming_active_starts_an_idle_sync_service_and_hiding_stops_it() {
         use matrix_sdk_ui::sync_service::State;
 
-        let (_server, core, _room) = core_with_room().await;
+        let (_store, _server, core, _room) = core_with_room().await;
         let sync_service = core.sync_service().await.unwrap();
         assert!(matches!(sync_service.state().get(), State::Idle));
 
@@ -1981,7 +1877,7 @@ mod regression_tests {
     async fn a_stale_pause_cannot_stop_a_new_background_interval() {
         use matrix_sdk_ui::sync_service::State;
 
-        let (_server, core, _room) = core_with_room().await;
+        let (_store, _server, core, _room) = core_with_room().await;
         core.set_app_active(true);
         core.apply_app_activity(true).await;
         let sync = core.sync_service().await.unwrap();
@@ -2010,7 +1906,7 @@ mod regression_tests {
 
         use matrix_sdk_ui::sync_service::State;
 
-        let (server, core, _room) = core_with_room().await;
+        let (_store, server, core, _room) = core_with_room().await;
         server
             .mock_sliding_sync()
             .with_delay(Duration::from_secs(60))
@@ -2033,7 +1929,7 @@ mod regression_tests {
 
     #[tokio::test]
     async fn a_shut_down_core_stops_its_session_and_refuses_calls() {
-        let (_server, core, _room) = core_with_room().await;
+        let (_store, _server, core, _room) = core_with_room().await;
 
         core.shutdown().await;
 
@@ -2048,7 +1944,7 @@ mod regression_tests {
     #[tokio::test]
     async fn switching_back_to_a_cached_client_rebuilds_one_set_of_handlers() {
         use crate::session::{AccountRegistry, PersistedAccount, current_session};
-        let (server, core, room) = core_with_room().await;
+        let (_store, server, core, room) = core_with_room().await;
         let client = room.client();
         let mut registry = AccountRegistry::empty();
         registry.upsert(PersistedAccount {
@@ -2073,7 +1969,7 @@ mod regression_tests {
             )
             .await
             .unwrap();
-            handler_counts.push(core.session_handlers.lock().unwrap().len());
+            handler_counts.push(core.session_handlers.lock().len());
             assert_eq!(core.account_clients.lock().await.len(), 1);
             assert_eq!(core.credential_writers.lock().await.len(), 1);
         }
@@ -2088,7 +1984,7 @@ mod regression_tests {
         use crate::session::{AccountRegistry, PersistedAccount, current_session};
         use matrix_sdk_ui::sync_service::State;
 
-        let (server, core, room) = core_with_room().await;
+        let (_store, server, core, room) = core_with_room().await;
         let client = room.client();
         let mut registry = AccountRegistry::empty();
         registry.upsert(PersistedAccount {
@@ -2194,7 +2090,8 @@ mod regression_tests {
                     0
                 )
                 .len(),
-            2
+            2,
+            "both restored documents should match"
         );
         Ok(())
     }
@@ -2321,7 +2218,7 @@ mod regression_tests {
         })).unwrap();
         client.restore_session(matrix).await.unwrap();
         let sync_service = Arc::new(SyncService::builder(client.clone()).build().await.unwrap());
-        let persisted = Arc::new(std::sync::Mutex::new(None));
+        let persisted = Arc::new(parking_lot::Mutex::new(None));
         let persistence_started = Arc::new(tokio::sync::Notify::new());
         let release_persistence = Arc::new(tokio::sync::Notify::new());
         let base = tempfile::tempdir().unwrap();
@@ -2356,14 +2253,13 @@ mod regression_tests {
 
         let arrived = Arc::new(tokio::sync::Notify::new());
         let (release, wait) = std::sync::mpsc::sync_channel(1);
-        let wait = std::sync::Mutex::new(wait);
+        let wait = parking_lot::Mutex::new(wait);
         let received = arrived.clone();
         Mock::given(method("POST"))
             .and(path("/_matrix/client/v3/refresh"))
             .respond_with(move |_: &wiremock::Request| {
                 received.notify_one();
                 wait.lock()
-                    .unwrap()
                     .recv_timeout(std::time::Duration::from_secs(10))
                     .unwrap();
                 ResponseTemplate::new(200).set_body_json(
@@ -2483,7 +2379,7 @@ mod regression_tests {
     #[expect(clippy::unwrap_used, reason = "test code")]
     async fn logged_in_core() -> (tempfile::TempDir, Arc<Core>, PersistedAccount) {
         use crate::session::{AccountRegistry, current_session};
-        let (server, _, room) = core_with_room().await;
+        let (_store, server, _, room) = core_with_room().await;
         let base = tempfile::tempdir().unwrap();
         let (core, _) = Core::new(
             base.path().to_str().unwrap(),
@@ -2514,7 +2410,7 @@ mod regression_tests {
         Arc<Core>,
         PersistedAccount,
     ) {
-        let (server, _, room) = core_with_room().await;
+        let (_store, server, _, room) = core_with_room().await;
         let base = tempfile::tempdir().unwrap();
         let (core, _) = Core::new(
             base.path().join("data").to_str().unwrap(),
@@ -2583,10 +2479,12 @@ mod regression_tests {
         let before = core.sessions.load().await.unwrap().unwrap();
         let path = std::fs::read_dir(std::path::Path::new(&core.store_id).join("credentials"))
             .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "tokens")
+            })
+            .unwrap();
         std::fs::write(&path, b"unreadable tokens").unwrap();
 
         assert!(!core.load_login_tokens(&mut registry).await.unwrap());
@@ -2748,7 +2646,7 @@ mod regression_tests {
     #[tokio::test]
     async fn rejected_tokens_stay_retired_when_the_registry_write_fails() {
         use crate::session::{AccountRegistry, PersistedAccount, current_session};
-        let (server, _, room) = core_with_room().await;
+        let (_store, server, _, room) = core_with_room().await;
         let base = tempfile::tempdir().unwrap();
         let (core, _) = Core::new(
             base.path().to_str().unwrap(),
@@ -2792,7 +2690,7 @@ mod regression_tests {
     #[tokio::test]
     async fn failed_switch_persistence_keeps_the_previous_session() {
         use crate::session::{AccountRegistry, PersistedAccount, current_session};
-        let (server, previous_core, _) = core_with_room().await;
+        let (_store, server, previous_core, _) = core_with_room().await;
         let previous = previous_core.take_session().await.unwrap();
         let client = previous.client.clone();
         let sync_service = previous.sync_service.clone();
@@ -2846,7 +2744,7 @@ mod regression_tests {
     #[tokio::test]
     async fn token_reload_reads_the_durable_session_and_refuses_retired_writers() {
         use crate::session::{AccountRegistry, PersistedAccount, current_session};
-        let (server, core, room) = core_with_room().await;
+        let (_store, server, core, room) = core_with_room().await;
         let client = room.client();
         let mut registry = AccountRegistry::empty();
         let mut saved = current_session(&client, server.server().uri()).unwrap();
@@ -2891,7 +2789,7 @@ mod regression_tests {
         use crate::session::{AccountRegistry, Credentials, PersistedAccount, current_session};
         use std::sync::atomic::Ordering;
 
-        let (_server, core, room) = core_with_room().await;
+        let (_store, _server, core, room) = core_with_room().await;
         let client = room.client();
         let fresh = current_session(&client, "example.org".to_owned()).unwrap();
         let mut stale = fresh.clone();
@@ -2943,7 +2841,7 @@ mod regression_tests {
 
     #[tokio::test]
     async fn session_teardown_removes_thread_timelines() {
-        let (server, core, room) = core_with_room().await;
+        let (_store, server, core, room) = core_with_room().await;
         server.mock_room_state_encryption().plain().mount().await;
         let room_id = room.room_id().to_owned();
         let thread_root = event_id!("$thread").to_owned();
@@ -2953,7 +2851,6 @@ mod regression_tests {
             CachedTimeline {
                 timeline: timeline.clone(),
                 hidden_events: false,
-                last_access: 0,
             },
         );
         assert!(Arc::ptr_eq(
@@ -2972,7 +2869,7 @@ mod regression_tests {
 
     #[tokio::test]
     async fn session_teardown_waits_for_in_flight_timeline_builders() {
-        let (server, core, room) = core_with_room().await;
+        let (_store, server, core, room) = core_with_room().await;
         server.mock_room_state_encryption().plain().mount().await;
         let room_id = room.room_id().to_owned();
         let cache = core.timelines.lock().await;
@@ -2989,14 +2886,67 @@ mod regression_tests {
 
     #[tokio::test]
     async fn confirmed_unencrypted_rooms_still_allow_plaintext_operations() {
-        let (server, core, room) = core_with_room().await;
+        let (_store, server, core, room) = core_with_room().await;
         server.mock_room_state_encryption().plain().mount().await;
         assert!(!core.room_is_encrypted(&room).await.unwrap());
     }
 
     #[tokio::test]
+    async fn a_bookmark_in_an_encrypted_room_stores_no_message_details() {
+        let (_store, server, core, room) = core_with_room().await;
+        let room_id = room.room_id().to_owned();
+        server
+            .mock_room_state_encryption()
+            .encrypted()
+            .mount()
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path_regex(r"/event/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "type": "m.room.message",
+                "event_id": "$secret",
+                "room_id": room_id,
+                "sender": "@alice:example.org",
+                "origin_server_ts": 5,
+                "content": { "msgtype": "m.image", "body": "holiday.png" },
+            })))
+            .mount(server.server())
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path_regex(r"/account_data/"))
+            .respond_with(
+                ResponseTemplate::new(404).set_body_json(
+                    serde_json::json!({"errcode":"M_NOT_FOUND", "error":"not found"}),
+                ),
+            )
+            .mount(server.server())
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path_regex(r"/account_data/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(server.server())
+            .await;
+
+        core.set_bookmark(&room_id, &event_id!("$secret").to_owned(), true, 1000)
+            .await
+            .unwrap();
+
+        let requests = server.server().received_requests().await.unwrap();
+        let item = requests
+            .iter()
+            .find(|request| {
+                request.method.as_str() == "PUT"
+                    && request.url.path().contains("pl.chrome.bookmark.")
+            })
+            .expect("bookmark item written");
+        let body: serde_json::Value = serde_json::from_slice(&item.body).unwrap();
+        assert_eq!(body["msgtype"], serde_json::Value::Null, "{body}");
+        assert_eq!(body["body_preview"], serde_json::Value::Null, "{body}");
+    }
+
+    #[tokio::test]
     async fn encryption_lookup_failure_prevents_plaintext_operations() {
-        let (server, core, room) = core_with_room().await;
+        let (_store, server, core, room) = core_with_room().await;
         let room_id = room.room_id().to_owned();
         assert!(room.encryption_state().is_unknown());
         server

@@ -80,6 +80,8 @@ pub struct GalleryAttachmentView {
     pub mime: String,
     #[serde(default)]
     pub info: Option<AttachmentInfoView>,
+    #[serde(default)]
+    pub spoiler: bool,
 }
 
 /// Stable serialized codes. Source chains, inputs and bodies stay native-side
@@ -144,6 +146,9 @@ pub enum RpcError {
     },
     /// Refused, recoverable by user action.
     Denied,
+    Banned {
+        reason: Option<String>,
+    },
     RateLimited {
         #[cfg_attr(feature = "typegen", specta(type = Option<specta_typescript::Number>))]
         retry_after_ms: Option<u64>,
@@ -268,6 +273,12 @@ pub enum CoreEvent {
 
     DevicesChanged {
         devices: Vec<DeviceView>,
+    },
+
+    /// Fetched once per session start. `None` when the homeserver has no OAuth.
+    #[serde(rename = "oauth_metadata")]
+    OAuthMetadata {
+        metadata: Option<OAuthMetadataView>,
     },
 
     SearchCoverage {
@@ -666,6 +677,8 @@ pub struct RoomListItemView {
     pub canonical_alias: Option<String>,
     pub name: Option<String>,
     pub topic: Option<String>,
+    /// The topic's `text/html` representation, sanitised.
+    pub topic_html: Option<String>,
     pub avatar_url: Option<String>,
     pub is_direct: bool,
     #[cfg_attr(feature = "typegen", specta(type = Vec<String>))]
@@ -989,6 +1002,8 @@ pub struct RoomPreviewView {
     pub canonical_alias: Option<OwnedRoomAliasId>,
     pub name: Option<String>,
     pub topic: Option<String>,
+    /// The topic's `text/html` representation, sanitised.
+    pub topic_html: Option<String>,
     #[cfg_attr(feature = "typegen", specta(type = Option<String>))]
     pub avatar_url: Option<OwnedMxcUri>,
     pub room_kind: Option<RoomKind>,
@@ -1134,6 +1149,27 @@ pub struct TimelineItemView {
     pub mention: MentionView,
     pub forwarded: Option<ForwardedView>,
     pub forum_title: Option<String>,
+    pub shield: Option<MessageShieldView>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+pub struct MessageShieldView {
+    pub code: MessageShieldCode,
+    pub critical: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum MessageShieldCode {
+    AuthenticityNotGuaranteed,
+    UnknownDevice,
+    UnsignedDevice,
+    UnverifiedIdentity,
+    VerificationViolation,
+    MismatchedSender,
+    SentInClear,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1633,9 +1669,8 @@ pub enum TimelineItemContentView {
         body: String,
         /// Sanitised display HTML, safe to inject as-is.
         html: String,
-        /// `m.emote`, which reads as an action by the sender rather than speech.
-        emote: bool,
-        notice: bool,
+        /// An emote reads as an action by the sender rather than speech.
+        msgtype: MessageKind,
         edited: bool,
         /// Drawn larger, 1 to 4, when the message is nothing but emoji or
         /// inline emotes.
@@ -1648,6 +1683,7 @@ pub enum TimelineItemContentView {
         /// Sanitised display HTML for a formatted caption, when present.
         html: Option<String>,
         source: String,
+        external_url: Option<String>,
         mime: Option<String>,
         #[cfg_attr(feature = "typegen", specta(type = Option<specta_typescript::Number>))]
         width: Option<u64>,
@@ -1667,6 +1703,7 @@ pub enum TimelineItemContentView {
         /// Sanitised display HTML for a formatted caption, when present.
         html: Option<String>,
         source: String,
+        external_url: Option<String>,
         mime: Option<String>,
         #[cfg_attr(feature = "typegen", specta(type = Option<specta_typescript::Number>))]
         width: Option<u64>,
@@ -1683,6 +1720,7 @@ pub enum TimelineItemContentView {
         /// Sanitised display HTML for a formatted caption, when present.
         html: Option<String>,
         source: String,
+        external_url: Option<String>,
         mime: Option<String>,
         #[cfg_attr(feature = "typegen", specta(type = Option<specta_typescript::Number>))]
         duration_ms: Option<u64>,
@@ -1697,6 +1735,7 @@ pub enum TimelineItemContentView {
         /// Sanitised display HTML for a formatted caption, when present.
         html: Option<String>,
         source: String,
+        external_url: Option<String>,
         mime: Option<String>,
         #[cfg_attr(feature = "typegen", specta(type = Option<specta_typescript::Number>))]
         size: Option<u64>,
@@ -2622,6 +2661,14 @@ pub struct SessionInfo {
     pub needs_reauth: bool,
 }
 
+/// The account management part of the homeserver's OAuth 2.0 metadata (MSC4191).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+pub struct OAuthMetadataView {
+    pub account_management_uri: Option<String>,
+    pub account_management_actions_supported: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "typegen", derive(specta::Type))]
 pub struct HomeserverSoftwareView {
@@ -2657,6 +2704,7 @@ pub struct InboxItemView {
     pub is_direct: bool,
     pub encrypted: bool,
     pub read: bool,
+    pub thread_root: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]

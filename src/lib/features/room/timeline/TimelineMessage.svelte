@@ -38,6 +38,7 @@
   import TimelineTransfer from './TimelineTransfer.svelte';
   import UndecryptableNotice from './UndecryptableNotice.svelte';
   import MessageSourceIndicator from '../MessageSourceIndicator.svelte';
+  import MessageShieldNotice from './MessageCryptoStatus.svelte';
 
   let {
     item,
@@ -85,6 +86,7 @@
     placeholder = false,
     placeholderCharacters = 35,
     overrideCosmetics = null,
+    onSwipeMembers,
   }: TimelineItemProps = $props();
 
   const row = new TimelineRow(() => ({
@@ -109,6 +111,7 @@
     onOpenThread,
     onCopyLink,
     onMenuOpenChange,
+    onSwipeMembers,
   }));
 
   let defaultEmoteSize = $derived(preferences.timelineEmoteSize === 'default');
@@ -125,8 +128,8 @@
     item.in_reply_to ? (events?.get(item.in_reply_to.event_id) ?? null) : null
   );
   let replySender = $derived(item.in_reply_to?.sender ?? replyTarget?.sender ?? null);
-  let emote = $derived(item.content.kind === 'message' && item.content.emote);
-  let notice = $derived(item.content.kind === 'message' && item.content.notice);
+  let emote = $derived(item.content.kind === 'message' && item.content.msgtype === 'emote');
+  let notice = $derived(item.content.kind === 'message' && item.content.msgtype === 'notice');
   let jumbo = $derived(item.content.kind === 'message' ? (item.content.jumbo ?? null) : null);
   let upload = $derived(
     item.send_state?.status === 'sending' ? (item.send_state.progress ?? null) : null
@@ -195,7 +198,9 @@
     if (content.kind === 'message' || content.kind === 'gallery')
       return previewableLinks(content.html, content.body);
     if (isMediaCaptionContent(content) && content.caption !== null)
-      return previewableLinks(content.html ?? '', content.caption);
+      return previewableLinks(content.html ?? '', content.caption).filter(
+        (url) => url !== content.external_url
+      );
     return [];
   });
   let receiptWidth = $state(0);
@@ -282,11 +287,25 @@
   {/if}
 {/snippet}
 
+{#snippet actions()}
+  {#if row.showActions}
+    <MessageActions
+      onPickerOpenChange={row.pinActions}
+      onOverflowOpenChange={row.pinActions}
+      {...row.actions}
+    />
+  {/if}
+  {#if !row.actionable && editable && item.transaction_id && row.engagement.engaged}
+    <MessageActions {roomId} onEdit={row.actions.onEdit} />
+  {/if}
+{/snippet}
+
 {#snippet messageTime(format: (timestamp: number) => string)}
   {#if row.pending}
     <Spinner small label={i18n.t('timeline.sending')} />
   {:else}
-    <Tooltip label={formatFullTimestamp(item.timestamp)}>
+    <Tooltip>
+      {#snippet content()}{formatFullTimestamp(item.timestamp)}{/snippet}
       {#snippet trigger({ props })}
         <time {...props} datetime={new Date(item.timestamp).toISOString()}>
           {format(item.timestamp)}
@@ -372,24 +391,18 @@
         offset={row.swipe.offset}
         armed={row.swipe.action !== 'none'}
         edit={row.swipe.action === 'edit'}
+        members={row.swipeOpensMembers}
       />
-    {/if}
-    {#if row.showActions}
-      <MessageActions
-        onPickerOpenChange={row.pinActions}
-        onOverflowOpenChange={row.pinActions}
-        {...row.actions}
-      />
-    {/if}
-    {#if !row.actionable && editable && item.transaction_id && row.engagement.engaged}
-      <MessageActions {roomId} onEdit={row.actions.onEdit} />
     {/if}
     {#if layout !== 'compact' && !collapsed}
       {@render senderAvatarButton('small')}
+      {@render actions()}
     {:else if layout !== 'compact' && row.pending}
       <span class="collapsed-pending">
         <Spinner small label={i18n.t('timeline.sending')} />
       </span>
+    {:else if layout !== 'compact' && preferences.showAllTimestamps}
+      <span class="collapsed-pending collapsed-time">{@render messageTime(formatTime)}</span>
     {/if}
     <div
       class="message-content"
@@ -474,6 +487,9 @@
         </header>
       {/if}
       <div class="message-main">
+        {#if layout === 'compact' || collapsed}
+          {@render actions()}
+        {/if}
         {#if item.in_reply_to && preferences.replyPreviewStyle !== 'connected' && layout !== 'compact'}
           {@render replyPreview(item.in_reply_to)}
         {/if}
@@ -482,7 +498,7 @@
             <ForwardedLine forwarded={item.forwarded} {roomId} {members} {onJumpToEvent} />
           </div>
         {/if}
-        {#if item.content.kind === 'message' && item.content.emote}
+        {#if item.content.kind === 'message' && item.content.msgtype === 'emote'}
           <div
             class={['emote', { 'has-receipts': inlineReceipts }]}
             style:--receipt-reserve={inlineReceipts ? `${String(receiptWidth)}px` : undefined}
@@ -608,6 +624,9 @@
           <span class="receipt-tail" aria-hidden="true"></span>
         {/if}
       </div>
+      {#if item.shield}
+        <MessageShieldNotice shield={item.shield} />
+      {/if}
       {#if trailingReceiptBadge}
         {@render receiptSlot()}
       {/if}
@@ -756,9 +775,27 @@
     width: var(--avatar-size-small);
   }
 
+  .collapsed-time {
+    align-items: center;
+    color: var(--surface-var-on-container);
+    font-size: var(--font-size-x-small);
+    font-variant-numeric: tabular-nums;
+    height: calc(var(--font-size-editor) * var(--line-height-body));
+    inset-inline-start: 0;
+    justify-content: flex-end;
+    white-space: nowrap;
+    width: calc(
+      var(--page-gutter) + var(--avatar-size-small) + var(--timeline-row-gap) - var(--space-100)
+    );
+  }
+
   .message.collapsed.mention-silent > .collapsed-pending,
   .message.collapsed.mention-loud > .collapsed-pending {
     inset-inline-start: var(--space-200);
+  }
+
+  .message.collapsed :global(.message-actions) {
+    inset-inline-end: 0;
   }
 
   .message.layout-bubble.own.align-own > .collapsed-pending {
@@ -896,7 +933,7 @@
   .message-content {
     display: grid;
     flex: 1;
-    grid-template-columns: minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr) auto;
     min-width: 0;
     position: relative;
   }
@@ -909,6 +946,7 @@
     font-size: var(--font-size-editor);
     grid-column: 1;
     min-width: 0;
+    position: relative;
   }
 
   .receipt-slot {
@@ -1101,16 +1139,10 @@
     color: var(--warn-on-container);
   }
 
-  .message[data-selected='true'] .body,
-  .message[data-selected='true'] time {
-    color: var(--surface-on-container);
-  }
-
   /* Layout modes stay in one block at the end: each overrides a base rule
      above, and a second copy elsewhere would drift out of sync. */
   .message.layout-compact .message-content {
-    column-gap: var(--space-300);
-    grid-template-columns: clamp(7.5rem, 20%, 10.625rem) minmax(0, 1fr);
+    grid-template-columns: clamp(7.5rem, 20%, 10.625rem) minmax(0, 1fr) auto;
   }
 
   .message.layout-compact .message-content > :global(.reply-preview) {
@@ -1121,6 +1153,15 @@
   .message.layout-compact .message-main {
     grid-column: 2;
     grid-row: 2;
+  }
+
+  .message.layout-compact :global(.message-crypto-status) {
+    grid-column: 3;
+    grid-row: 2;
+  }
+
+  .message.layout-compact :global(.message-actions) {
+    inset-inline-end: 0;
   }
 
   .message.layout-compact.collapsed {
@@ -1135,6 +1176,7 @@
     grid-row: 2;
     height: fit-content;
     justify-content: space-between;
+    margin-inline-end: var(--space-300);
     min-width: 0;
     overflow: hidden;
     white-space: nowrap;

@@ -1,17 +1,6 @@
 import type { RoomListItemView } from '#src/generated/protocol';
 
-import { quietUnread, type RoomUnread, roomUnread, type UnreadCount } from './unread.js';
-
-export function spaceUnreadCounts(
-  spaces: readonly RoomListItemView[],
-  rooms: readonly RoomListItemView[],
-  quiet: ReadonlySet<string> = new Set()
-): Map<string, UnreadCount> {
-  return spaceUnreadTotals(spaces, rooms, (room) => {
-    const loud = roomUnread(room);
-    return quiet.has(room.room_id) ? quietUnread(loud) : loud;
-  });
-}
+import type { RoomUnread, UnreadCount } from './unread.js';
 
 export function spaceUnreadTotals(
   spaces: readonly RoomListItemView[],
@@ -142,4 +131,36 @@ export function joinedSpaceRooms(
   };
   walk(space);
   return found;
+}
+
+/** Private links show up as children of their spaces, after the space's own. */
+export function withDmSpaceChildren(
+  rooms: readonly RoomListItemView[],
+  links: ReadonlyMap<string, readonly string[]>
+): RoomListItemView[] {
+  if (links.size === 0) return [...rooms];
+  const present = new Set(rooms.map((room) => room.room_id));
+  const childrenOf = new Map<string, string[]>();
+  for (const [roomId, spaceIds] of links) {
+    if (!present.has(roomId)) continue;
+    for (const spaceId of spaceIds)
+      childrenOf.set(spaceId, [...(childrenOf.get(spaceId) ?? []), roomId]);
+  }
+  return rooms.map((room) => {
+    const added = childrenOf.get(room.room_id);
+    if (!added || room.room_kind !== 'space') return room;
+    const known = new Set(room.space_children.map((child) => child.room_id));
+    const extra = added
+      .filter((roomId) => !known.has(roomId))
+      .map((roomId) => ({
+        room_id: roomId,
+        via: [roomId.slice(roomId.indexOf(':') + 1)],
+        order: null,
+        origin_server_ts: 0,
+        suggested: false,
+      }));
+    return extra.length === 0
+      ? room
+      : { ...room, space_children: [...room.space_children, ...extra] };
+  });
 }

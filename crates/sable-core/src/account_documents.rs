@@ -1,15 +1,18 @@
 use crate::api::account::SetMediaPreviewConfigParams;
+use std::collections::BTreeMap;
+
 use matrix_sdk::ruma::OwnedRoomId;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use serde_with::{DefaultOnError, VecSkipError, serde_as};
 
-use crate::Core;
 use crate::protocol::{InviteAvatarsView, MediaPreviewConfigView, MediaPreviewsView, RpcError};
+use crate::{Core, ResultExt};
 
 const MEDIA_PREVIEW_EVENT: &str = "m.media_preview_config";
 const UNSTABLE_MEDIA_PREVIEW_EVENT: &str = "io.element.msc4278.media_preview_config";
 const DISMISSED_INVITES_EVENT: &str = "moe.sable.dismissed_invites";
+const DM_SPACES_EVENT: &str = "moe.sable.dm_spaces";
 
 #[derive(Default, Deserialize)]
 struct MediaPreviewIn {
@@ -63,7 +66,7 @@ pub(crate) async fn shows_media_previews(room: &matrix_sdk::Room) -> bool {
             .ok()
             .flatten()
             .and_then(|raw| raw.get_field::<Value>("content").ok().flatten());
-        level = level.or(media_preview_config(content.as_ref()).media_previews);
+        level = level.or_else(|| media_preview_config(content.as_ref()).media_previews);
     }
     for event in [MEDIA_PREVIEW_EVENT, UNSTABLE_MEDIA_PREVIEW_EVENT] {
         let content = room
@@ -74,7 +77,7 @@ pub(crate) async fn shows_media_previews(room: &matrix_sdk::Room) -> bool {
             .ok()
             .flatten()
             .and_then(|raw| raw.deserialize_as::<Value>().ok());
-        level = level.or(media_preview_config(content.as_ref()).media_previews);
+        level = level.or_else(|| media_preview_config(content.as_ref()).media_previews);
     }
     match level.unwrap_or(MediaPreviewsView::On) {
         MediaPreviewsView::On => true,
@@ -92,6 +95,23 @@ pub(crate) async fn shows_media_previews(room: &matrix_sdk::Room) -> bool {
 }
 
 /// Keeps every other field of the stored event and overwrites only what is set.
+fn room_media_previews_content(
+    stored: Option<Value>,
+    previews: Option<MediaPreviewsView>,
+) -> Value {
+    let update = MediaPreviewConfigView {
+        media_previews: previews,
+        invite_avatars: None,
+    };
+    let mut content = media_preview_content(stored, update);
+    if previews.is_none()
+        && let Value::Object(map) = &mut content
+    {
+        map.remove("media_previews");
+    }
+    content
+}
+
 pub(crate) fn media_preview_content(
     stored: Option<Value>,
     update: MediaPreviewConfigView,
@@ -131,6 +151,47 @@ pub(crate) fn dismissed_invites(content: Option<&Value>) -> Vec<OwnedRoomId> {
         .and_then(|content| DismissedInvitesIn::deserialize(content).ok())
         .unwrap_or_default()
         .room_ids
+}
+
+/// Direct chats placed in spaces only for this account, keyed by chat.
+pub(crate) fn dm_spaces(content: Option<&Value>) -> BTreeMap<OwnedRoomId, Vec<OwnedRoomId>> {
+    let Some(Value::Object(rooms)) = content.and_then(|content| content.get("rooms")) else {
+        return BTreeMap::new();
+    };
+    rooms
+        .iter()
+        .filter_map(|(room_id, spaces)| {
+            let room_id = OwnedRoomId::try_from(room_id.as_str()).ok()?;
+            let spaces: Vec<_> = spaces
+                .as_array()?
+                .iter()
+                .filter_map(|space| OwnedRoomId::try_from(space.as_str()?).ok())
+                .collect();
+            (!spaces.is_empty()).then_some((room_id, spaces))
+        })
+        .collect()
+}
+
+fn dm_spaces_content(
+    stored: Option<Value>,
+    room_id: OwnedRoomId,
+    space_ids: Vec<OwnedRoomId>,
+) -> Value {
+    let mut links = dm_spaces(stored.as_ref());
+    if space_ids.is_empty() {
+        links.remove(&room_id);
+    } else {
+        links.insert(room_id, space_ids);
+    }
+    let mut content = match stored {
+        Some(Value::Object(map)) => map,
+        _ => Map::new(),
+    };
+    content.insert(
+        "rooms".to_owned(),
+        serde_json::to_value(links).unwrap_or_default(),
+    );
+    Value::Object(content)
 }
 
 #[derive(Serialize)]
@@ -198,6 +259,72 @@ impl Core {
         Ok(media_preview_config(Some(&content)))
     }
 
+    pub(crate) async fn set_room_media_previews(
+        &self,
+        room_id: &OwnedRoomId,
+        previews: Option<MediaPreviewsView>,
+    ) -> Result<MediaPreviewConfigView, RpcError> {
+        let _guard = self.account_data_lock.lock().await;
+        let stored = match self.room_document(room_id, MEDIA_PREVIEW_EVENT).await? {
+            Some(stable) => Some(stable),
+            None => {
+                self.room_document(room_id, UNSTABLE_MEDIA_PREVIEW_EVENT)
+                    .await?
+            }
+        };
+        let content = room_media_previews_content(stored, previews);
+        let room = self.room(room_id).await?;
+        for event in [MEDIA_PREVIEW_EVENT, UNSTABLE_MEDIA_PREVIEW_EVENT] {
+            let raw = matrix_sdk::ruma::serde::Raw::new(&content)
+                .or_failed(self, "set_room_media_previews")?
+                .cast_unchecked();
+            room.set_account_data_raw(event.into(), raw)
+                .await
+                .map_err(|error| self.room_error("set_room_media_previews", error))?;
+        }
+        Ok(media_preview_config(Some(&content)))
+    }
+
+    pub(crate) async fn dm_spaces(
+        &self,
+    ) -> Result<BTreeMap<OwnedRoomId, Vec<OwnedRoomId>>, RpcError> {
+        Ok(dm_spaces(
+            self.account_document(DM_SPACES_EVENT).await?.as_ref(),
+        ))
+    }
+
+    /// From the synced copy, for reads too frequent to fetch the server each time.
+    pub(crate) async fn synced_dm_spaces_of(
+        client: &matrix_sdk::Client,
+        room_id: &matrix_sdk::ruma::RoomId,
+    ) -> Vec<OwnedRoomId> {
+        let content = client
+            .account()
+            .account_data_raw(DM_SPACES_EVENT.into())
+            .await
+            .ok()
+            .flatten()
+            .and_then(|raw| raw.deserialize_as::<Value>().ok());
+        dm_spaces(content.as_ref())
+            .remove(room_id)
+            .unwrap_or_default()
+    }
+
+    pub(crate) async fn set_dm_spaces(
+        &self,
+        room_id: OwnedRoomId,
+        space_ids: Vec<OwnedRoomId>,
+    ) -> Result<BTreeMap<OwnedRoomId, Vec<OwnedRoomId>>, RpcError> {
+        let _guard = self.account_data_lock.lock().await;
+        let content = dm_spaces_content(
+            self.account_document(DM_SPACES_EVENT).await?,
+            room_id,
+            space_ids,
+        );
+        self.set_account_data(DM_SPACES_EVENT, &content).await?;
+        Ok(dm_spaces(Some(&content)))
+    }
+
     pub(crate) async fn dismissed_invites(&self) -> Result<Vec<OwnedRoomId>, RpcError> {
         Ok(dismissed_invites(
             self.account_document(DISMISSED_INVITES_EVENT)
@@ -227,8 +354,43 @@ impl Core {
 mod tests {
     use serde_json::json;
 
-    use super::{dismissed_invites, media_preview_config, media_preview_content};
+    use super::{
+        dismissed_invites, dm_spaces, dm_spaces_content, media_preview_config,
+        media_preview_content, room_media_previews_content,
+    };
     use crate::protocol::{InviteAvatarsView, MediaPreviewConfigView, MediaPreviewsView};
+
+    #[test]
+    fn a_dm_is_linked_to_spaces_and_unlinked_when_none_are_left() {
+        let stored = json!({ "rooms": { "!dm:a.org": ["!old:a.org"], "!bad": "x" }, "kept": 1 });
+        let dm = matrix_sdk::ruma::owned_room_id!("!dm:a.org");
+        let space = matrix_sdk::ruma::owned_room_id!("!space:a.org");
+
+        let linked = dm_spaces_content(Some(stored), dm.clone(), vec![space.clone()]);
+        assert_eq!(
+            linked,
+            json!({ "rooms": { "!dm:a.org": ["!space:a.org"] }, "kept": 1 })
+        );
+        assert_eq!(dm_spaces(Some(&linked)).get(&dm), Some(&vec![space]));
+
+        let unlinked = dm_spaces_content(Some(linked), dm, Vec::new());
+        assert_eq!(unlinked, json!({ "rooms": {}, "kept": 1 }));
+    }
+
+    #[test]
+    fn a_room_override_is_set_and_cleared_without_touching_other_fields() {
+        let stored = json!({ "invite_avatars": "off", "media_previews": "on" });
+
+        let off = room_media_previews_content(Some(stored.clone()), Some(MediaPreviewsView::Off));
+        assert_eq!(
+            off,
+            json!({ "invite_avatars": "off", "media_previews": "off" })
+        );
+
+        let cleared = room_media_previews_content(Some(stored), None);
+        assert_eq!(cleared, json!({ "invite_avatars": "off" }));
+        assert_eq!(media_preview_config(Some(&cleared)).media_previews, None);
+    }
 
     #[test]
     fn an_unknown_preview_value_reads_as_off_and_a_missing_one_as_unset() {

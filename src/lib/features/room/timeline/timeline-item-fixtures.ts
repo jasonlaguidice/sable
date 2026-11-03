@@ -79,8 +79,7 @@ export function item(emote: boolean): TimelineItemView {
       kind: 'message',
       body: 'waves',
       html: 'waves',
-      emote,
-      notice: false,
+      msgtype: emote ? 'emote' : 'text',
       edited: false,
       jumbo: null,
     },
@@ -97,6 +96,7 @@ export function item(emote: boolean): TimelineItemView {
     mention: 'none',
     forwarded: null,
     forum_title: null,
+    shield: null,
   });
 }
 
@@ -109,6 +109,7 @@ export function imageItem(body = 'photo.png'): TimelineItemView {
       filename: 'photo.png',
       caption: body,
       source: 'mxc://example.org/photo',
+      external_url: null,
       mime: 'image/png',
       width: 800,
       height: 600,
@@ -130,6 +131,7 @@ export function fileItem(caption: string | null = 'the code'): TimelineItemView 
       caption,
       html: null,
       source: 'mxc://example.org/code',
+      external_url: null,
       mime: 'text/plain',
       size: 128,
     },

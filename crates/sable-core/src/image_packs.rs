@@ -185,35 +185,27 @@ use crate::protocol::{CoreEvent, RpcError};
 
 type AccountDataContent = Option<Raw<AnyGlobalAccountDataEventContent>>;
 
-#[derive(Default)]
 pub(crate) struct PackCache {
     account_data: HashMap<String, AccountDataContent>,
-    rooms: HashMap<OwnedRoomId, (RoomPackState, u64)>,
-    uses: u64,
+    rooms: hashlink::LruCache<OwnedRoomId, RoomPackState>,
+}
+
+impl Default for PackCache {
+    fn default() -> Self {
+        Self {
+            account_data: HashMap::new(),
+            rooms: hashlink::LruCache::new(MAX_CACHED_ROOMS),
+        }
+    }
 }
 
 impl PackCache {
     fn room(&mut self, room_id: &RoomId) -> Option<RoomPackState> {
-        self.uses += 1;
-        let uses = self.uses;
-        self.rooms.get_mut(room_id).map(|(state, used)| {
-            *used = uses;
-            state.clone()
-        })
+        self.rooms.get(room_id).cloned()
     }
 
     fn remember_room(&mut self, room_id: OwnedRoomId, state: RoomPackState) {
-        self.uses += 1;
-        self.rooms.insert(room_id, (state, self.uses));
-        if self.rooms.len() > MAX_CACHED_ROOMS
-            && let Some(oldest) = self
-                .rooms
-                .iter()
-                .min_by_key(|(_, (_, used))| *used)
-                .map(|(room_id, _)| room_id.clone())
-        {
-            self.rooms.remove(&oldest);
-        }
+        self.rooms.insert(room_id, state);
     }
 
     pub(crate) fn forget_room(&mut self, room_id: &RoomId, event_type: &str) {
@@ -466,6 +458,7 @@ impl Core {
         let mut seen: BTreeSet<OwnedRoomId> = BTreeSet::from([room_id.to_owned()]);
         let listing = crate::view::listing_spaces(Some(self), client, room_id).await;
         let mut frontier = if listing.is_empty() { parents } else { listing };
+        frontier.extend(Self::synced_dm_spaces_of(client, room_id).await);
 
         for _ in 0..MAX_SPACE_CHAIN {
             let spaces: Vec<matrix_sdk::Room> = frontier
@@ -872,14 +865,6 @@ mod tests {
         assert!(parse(r#"{"images":{}}"#).is_deleted());
         assert!(!parse(r#"{"pack":{"display_name":"Blobs"},"images":{}}"#).is_deleted());
         assert!(!parse(r#"{"images":{"blob":{"url":"mxc://a/b"}}}"#).is_deleted());
-    }
-
-    #[test]
-    fn a_pack_url_passes_the_sticker_send_guard() {
-        for url in ["mxc://sable.chat/AbCd123", "mxc://matrix.org/xyz"] {
-            let uri = matrix_sdk::ruma::OwnedMxcUri::from(url);
-            assert!(uri.parts().is_ok(), "{url} rejected by the sticker guard");
-        }
     }
 
     #[test]
@@ -1354,11 +1339,7 @@ mod server_tests {
             .expect("cached");
         assert_eq!(cached.packs.len(), 1);
 
-        *core
-            .recent_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            crate::probed_state::RecentState::default();
+        *core.recent_state.lock() = crate::probed_state::RecentState::default();
         let _state = Mock::given(method("GET"))
             .and(path_regex(ROOM_STATE_PATH))
             .respond_with(ResponseTemplate::new(500))

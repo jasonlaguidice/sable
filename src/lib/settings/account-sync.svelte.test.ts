@@ -78,6 +78,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   clearDrafts();
   vi.useRealTimers();
@@ -119,28 +120,51 @@ describe('AccountSync', () => {
     });
   });
 
-  it('converts v1 account data only when the v2 document is absent', async () => {
-    const local = { value: 'local' };
-    const document = stubDocument(local, {
-      legacy: { eventType: 'old.settings', convert: (content) => content },
+  it('uploads a cleared draft as soon as the app is hidden', async () => {
+    const roomId = '!room:example.org';
+    const document = draftsDocumentFor('');
+    const remote = { [document.eventType]: { v: 1, drafts: { [roomId]: { type: 'doc' } } } };
+    const { core, commands } = stubCore(remote, {
+      canSeal: true,
+      states: { [document.eventType]: 'sealed' },
     });
-    const { core, commands } = stubCore({ 'old.settings': { v: 1, value: 'v1' } });
-    new AccountSync().start(core, [document]);
+    const sync = new AccountSync();
+    const stop = sync.start(core, [document]);
     await vi.runAllTimersAsync();
-    expect(local.value).toBe('v1');
+
+    clearDraft(roomId);
+    sync.push(document);
+    vi.spyOn(globalThis.document, 'visibilityState', 'get').mockReturnValue('hidden');
+    globalThis.document.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(0);
+    stop();
+
+    expect(commands.setSealedData).toHaveBeenCalledWith({
+      event_type: document.eventType,
+      content: { v: 1, drafts: {} },
+    });
+  });
+
+  it('skips the debounce while the app is hidden', async () => {
+    const local = { value: 'local' };
+    const document = stubDocument(local);
+    const { core, commands } = stubCore({ [document.eventType]: { v: 1, value: 'local' } });
+    const sync = new AccountSync();
+    const stop = sync.start(core, [document]);
+    await vi.runAllTimersAsync();
+
+    vi.spyOn(globalThis.document, 'visibilityState', 'get').mockReturnValue('hidden');
+    local.value = 'edited';
+    sync.push(document);
+    await vi.advanceTimersByTimeAsync(0);
+    stop();
+
     expect(commands.setData).toHaveBeenCalledWith({
       event_type: document.eventType,
-      content: { v: 1, value: 'v1' },
+      content: { v: 1, value: 'edited' },
     });
-    const current = stubCore({
-      'old.settings': { v: 1, value: 'stale' },
-      [document.eventType]: { v: 1, value: 'v2' },
-    });
-    new AccountSync().start(current.core, [document]);
-    await vi.runAllTimersAsync();
-    expect(local.value).toBe('v2');
-    expect(current.commands.data).not.toHaveBeenCalledWith({ event_type: 'old.settings' });
   });
+
   it('adopts what the account already holds', async () => {
     const local = { value: 'local' };
     const document = stubDocument(local);
@@ -150,6 +174,18 @@ describe('AccountSync', () => {
     await vi.runAllTimersAsync();
 
     expect(local.value).toBe('remote');
+  });
+
+  it('flags the first adoption of a mergeable document as a first sync', async () => {
+    const local = { value: 'local' };
+    const adopt = vi.fn(() => true);
+    const document = stubDocument(local, { adopt, merge: () => null });
+    const { core } = stubCore({ [document.eventType]: { v: 1, value: 'remote' } });
+
+    new AccountSync().start(core, [document]);
+    await vi.runAllTimersAsync();
+
+    expect(adopt).toHaveBeenCalledWith({ v: 1, value: 'remote' }, true);
   });
 
   it('seeds the account when the event is unusable', async () => {

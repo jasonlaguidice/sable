@@ -1,6 +1,7 @@
 use sable_model::text::visible_name;
 
 use crate::api::account::ReportUserParams;
+use crate::api::messages::EditParams;
 use crate::api::rooms::ReportParams;
 use std::collections::{HashMap, HashSet};
 
@@ -70,13 +71,10 @@ pub(crate) fn edit_content(
     }
 }
 
-fn spoiler_keys(event: &serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+fn spoiler_keys(content: &serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
     [SPOILER_PROPERTY, SPOILER_REASON_PROPERTY]
         .into_iter()
-        .filter_map(|key| {
-            let value = event.get("content")?.get(key)?;
-            Some((key.to_owned(), value.clone()))
-        })
+        .filter_map(|key| Some((key.to_owned(), content.get(key)?.clone())))
         .collect()
 }
 
@@ -238,23 +236,22 @@ async fn retain_reply_mention(
 }
 
 impl Core {
-    #[expect(clippy::too_many_arguments, reason = "mirrors the protocol fields")]
-    pub(crate) async fn edit_message(
-        &self,
-        room_id: &OwnedRoomId,
-        event_id: Option<OwnedEventId>,
-        transaction_id: Option<String>,
-        body: String,
-        formatted: Option<String>,
-        kind: MessageKind,
-        media_caption: bool,
-        thread_root: Option<OwnedEventId>,
-        mentions: Vec<OwnedUserId>,
-        mentions_room: bool,
-        persona: Option<PerMessageProfileView>,
-        forum_title: Option<String>,
-    ) -> Result<(), RpcError> {
-        let mut edited = edit_content(
+    pub(crate) async fn edit_message(&self, params: EditParams) -> Result<(), RpcError> {
+        let EditParams {
+            room_id,
+            event_id,
+            transaction_id,
+            body,
+            formatted,
+            kind,
+            media_caption,
+            thread_root,
+            mentions,
+            mentions_room,
+            persona,
+            forum_title,
+        } = params;
+        let edited = edit_content(
             body,
             formatted,
             kind,
@@ -263,93 +260,122 @@ impl Core {
             mentions_room,
         );
 
-        let item_id = match (event_id, transaction_id) {
-            (Some(event_id), None) => TimelineEventItemId::EventId(event_id),
-            (None, Some(transaction_id)) => {
-                TimelineEventItemId::TransactionId(transaction_id.into())
-            }
-            _ => return Err(RpcError::Unsupported),
-        };
-        if let TimelineEventItemId::TransactionId(transaction_id) = &item_id {
-            let room = self.room(room_id).await?;
-            let (echoes, _updates) = room
-                .send_queue()
-                .subscribe()
-                .await
-                .or_failed(self, "edit_message")?;
-            if let Some(echo) = echoes
-                .into_iter()
-                .find(|echo| echo.transaction_id == *transaction_id)
-                && let matrix_sdk::send_queue::LocalEchoContent::Event {
-                    serialized_event, ..
-                } = echo.content
-            {
-                let previous = serialized_event
-                    .raw()
-                    .0
-                    .deserialize_as_unchecked::<serde_json::Value>()
-                    .or_failed(self, "edit_message")?;
-                retain_reply_mention(&room, &previous, &previous, &mut edited).await;
-            }
-            let queued = if let EditedContent::RoomMessage(message) = &edited {
-                self.edit_local_message(&room, transaction_id, message.clone(), persona.as_ref())
-                    .await?
-            } else {
-                false
-            };
-            if !queued {
-                self.timeline_for(room_id, thread_root.as_ref())
-                    .await?
-                    .edit(&item_id, edited)
-                    .await
-                    .or_failed(self, "edit_message")?;
-            }
-        } else if let TimelineEventItemId::EventId(event_id) = item_id {
-            let room = self.room(room_id).await?;
-            let (event, replacements) = room
-                .load_or_fetch_event_with_relations(
+        let room = self.room(&room_id).await?;
+        match (event_id, transaction_id) {
+            (Some(event_id), None) => {
+                self.edit_sent_message(
+                    &room,
                     &event_id,
-                    Some(vec![RelationType::Replacement]),
-                    None,
+                    edited,
+                    media_caption,
+                    persona.as_ref(),
+                    forum_title,
                 )
                 .await
-                .or_failed(self, "edit_message")?;
-            let content = raw_content(&event).ok_or(RpcError::Unsupported)?;
-            if [FORWARDED, FAMEDLY_FORWARDED, SABLE_FORWARDED]
-                .iter()
-                .any(|key| content.get(key).is_some())
-            {
-                return Err(RpcError::Unsupported);
             }
-            let original = event
+            (None, Some(transaction_id)) => {
+                self.edit_queued_message(
+                    &room,
+                    transaction_id.into(),
+                    edited,
+                    persona.as_ref(),
+                    thread_root.as_ref(),
+                )
+                .await
+            }
+            _ => Err(RpcError::Unsupported),
+        }
+    }
+
+    async fn edit_queued_message(
+        &self,
+        room: &matrix_sdk::Room,
+        transaction_id: matrix_sdk::ruma::OwnedTransactionId,
+        mut edited: EditedContent,
+        persona: Option<&PerMessageProfileView>,
+        thread_root: Option<&OwnedEventId>,
+    ) -> Result<(), RpcError> {
+        let (echoes, _updates) = room
+            .send_queue()
+            .subscribe()
+            .await
+            .or_failed(self, "edit_message")?;
+        if let Some(echo) = echoes
+            .into_iter()
+            .find(|echo| echo.transaction_id == transaction_id)
+            && let matrix_sdk::send_queue::LocalEchoContent::Event {
+                serialized_event, ..
+            } = echo.content
+        {
+            let previous = serialized_event
                 .raw()
+                .0
                 .deserialize_as_unchecked::<serde_json::Value>()
                 .or_failed(self, "edit_message")?;
-            let latest = latest_valid_replacement(&event, &replacements)
-                .unwrap_or(&event)
-                .raw()
-                .deserialize_as_unchecked::<serde_json::Value>()
-                .or_failed(self, "edit_message")?;
-            retain_reply_mention(
-                &room,
-                &content,
-                latest_message(&latest).ok_or(RpcError::Unsupported)?,
-                &mut edited,
-            )
-            .await;
-            let content = room
-                .make_edit_event(&event_id, edited)
+            retain_reply_mention(room, &previous, &previous, &mut edited).await;
+        }
+        let queued = if let EditedContent::RoomMessage(message) = &edited {
+            self.edit_local_message(room, &transaction_id, message.clone(), persona)
+                .await?
+        } else {
+            false
+        };
+        if !queued {
+            self.timeline_for(&room.room_id().to_owned(), thread_root)
+                .await?
+                .edit(&TimelineEventItemId::TransactionId(transaction_id), edited)
                 .await
                 .or_failed(self, "edit_message")?;
-            let mut retained = preview_keys(&latest);
-            if media_caption {
-                retained.extend(spoiler_keys(&original));
-            }
-            self.edit_with_persona(&room, &content, persona.as_ref(), forum_title, retained)
-                .await?;
         }
-
         Ok(())
+    }
+
+    async fn edit_sent_message(
+        &self,
+        room: &matrix_sdk::Room,
+        event_id: &OwnedEventId,
+        mut edited: EditedContent,
+        media_caption: bool,
+        persona: Option<&PerMessageProfileView>,
+        forum_title: Option<String>,
+    ) -> Result<(), RpcError> {
+        let (event, replacements) = room
+            .load_or_fetch_event_with_relations(
+                event_id,
+                Some(vec![RelationType::Replacement]),
+                None,
+            )
+            .await
+            .or_failed(self, "edit_message")?;
+        let original = raw_content(&event).ok_or(RpcError::Unsupported)?;
+        if [FORWARDED, FAMEDLY_FORWARDED, SABLE_FORWARDED]
+            .iter()
+            .any(|key| original.get(key).is_some())
+        {
+            return Err(RpcError::Unsupported);
+        }
+        let latest = latest_valid_replacement(&event, &replacements)
+            .unwrap_or(&event)
+            .raw()
+            .deserialize_as_unchecked::<serde_json::Value>()
+            .or_failed(self, "edit_message")?;
+        retain_reply_mention(
+            room,
+            &original,
+            latest_message(&latest).ok_or(RpcError::Unsupported)?,
+            &mut edited,
+        )
+        .await;
+        let content = room
+            .make_edit_event(event_id, edited)
+            .await
+            .or_failed(self, "edit_message")?;
+        let mut retained = preview_keys(&latest);
+        if media_caption {
+            retained.extend(spoiler_keys(&original));
+        }
+        self.edit_with_persona(room, &content, persona, forum_title, retained)
+            .await
     }
 
     pub(crate) async fn remove_link_previews(
@@ -581,12 +607,7 @@ impl Core {
         if let Some(events) = room.pinned_event_ids() {
             return Ok(unique_pins(events));
         }
-        if let Some(events) = self
-            .probed_pinned_rooms
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(room_id)
-        {
+        if let Some(events) = self.probed_pinned_rooms.lock().get(room_id) {
             return Ok(events.clone());
         }
         let events = self.load_pinned(&room, "pinned_events").await?;
@@ -628,7 +649,6 @@ impl Core {
     fn remember_pinned(&self, room_id: &OwnedRoomId, events: &[OwnedEventId]) {
         self.probed_pinned_rooms
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(room_id.clone(), events.to_vec());
     }
 
@@ -712,13 +732,13 @@ impl Core {
         room_id: &OwnedRoomId,
         event_id: &OwnedEventId,
         include_original: bool,
-    ) -> Result<(String, bool, Option<String>), RpcError> {
+    ) -> Result<(String, bool, Option<String>, Option<String>), RpcError> {
         let event = self
             .room(room_id)
             .await?
             .event(event_id, None)
             .await
-            .or_failed(self, "event_source")?;
+            .map_err(|error| self.room_error("event_source", error))?;
 
         let encrypted = event.encryption_info().is_some();
         let original = if encrypted && include_original {
@@ -740,7 +760,16 @@ impl Core {
         } else {
             None
         };
-        Ok((pretty_json(event.raw().json().get()), encrypted, original))
+        let encryption = match event.encryption_info() {
+            Some(info) if include_original => self.encryption_details(room_id, info).await,
+            _ => None,
+        };
+        Ok((
+            pretty_json(event.raw().json().get()),
+            encrypted,
+            original,
+            encryption,
+        ))
     }
 
     pub(crate) async fn forward_message(
@@ -783,8 +812,10 @@ impl Core {
             .then(|| latest_valid_replacement(&event, &replacements))
             .flatten()
             .and_then(|edit| {
-                let edit =
-                    serde_json::from_str::<serde_json::Value>(edit.raw().json().get()).ok()?;
+                let edit = edit
+                    .raw()
+                    .deserialize_as_unchecked::<serde_json::Value>()
+                    .ok()?;
                 latest_message(&edit)?.as_object().cloned()
             });
         let source_content = match (edited, original) {
@@ -873,12 +904,7 @@ impl Core {
     }
 
     pub(crate) async fn watch_pinned(&self, room_id: &OwnedRoomId) {
-        if self
-            .pinned_caches
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(room_id)
-        {
+        if self.pinned_caches.lock().contains_key(room_id) {
             return;
         }
         let Ok(room) = self.room(room_id).await else {
@@ -890,10 +916,7 @@ impl Core {
         };
         match event_cache.pinned_events(room_id).await {
             Ok(entry) => {
-                self.pinned_caches
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(room_id.clone(), entry);
+                self.pinned_caches.lock().insert(room_id.clone(), entry);
             }
             Err(error) => tracing::debug!(%room_id, "pinned events cache unavailable: {error}"),
         }
@@ -906,7 +929,6 @@ impl Core {
         let cache = self
             .pinned_caches
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(room_id)
             .map(|(cache, _)| cache.clone());
         let Some(cache) = cache else {
@@ -1013,7 +1035,7 @@ fn replaced_event(event: &TimelineEvent) -> Option<OwnedEventId> {
     relation.get("event_id")?.as_str()?.parse().ok()
 }
 
-fn valid_replacements<'a>(
+pub(crate) fn valid_replacements<'a>(
     event: &'a TimelineEvent,
     replacements: &'a [TimelineEvent],
 ) -> impl Iterator<Item = &'a TimelineEvent> {
@@ -1042,12 +1064,14 @@ pub(crate) fn latest_valid_replacement<'a>(
 }
 
 fn edit_version(event: &TimelineEvent, replacement: bool) -> Option<EditVersionView> {
-    let raw = serde_json::from_str::<serde_json::Value>(event.raw().json().get()).ok()?;
-    let content = raw.get("content")?;
+    if event.kind.is_utd() {
+        return None;
+    }
+    let raw = raw_content(event)?;
     let content = if replacement {
-        content.get("m.new_content")?
+        raw.get("m.new_content")?
     } else {
-        content
+        &raw
     };
     let formatted = content
         .get("format")
@@ -1361,7 +1385,32 @@ fn add_forward_fallback(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn an_undecryptable_version_is_left_out_of_the_edit_history() {
+        use matrix_sdk::deserialized_responses::{
+            TimelineEvent, UnableToDecryptInfo, UnableToDecryptReason,
+        };
+
+        let raw = serde_json::from_value(serde_json::json!({
+            "type": "m.room.encrypted",
+            "event_id": "$utd",
+            "sender": "@alice:example.org",
+            "origin_server_ts": 1,
+            "content": { "algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "x" },
+        }))
+        .unwrap();
+        let utd = TimelineEvent::from_utd(
+            raw,
+            UnableToDecryptInfo {
+                session_id: None,
+                reason: UnableToDecryptReason::Unknown,
+            },
+        );
+        assert!(super::edit_version(&utd, false).is_none());
+    }
+    use parking_lot::Mutex;
+    use std::sync::Arc;
 
     use matrix_sdk::{
         ruma::{event_id, room_id, user_id},
@@ -1377,20 +1426,20 @@ mod tests {
 
     #[test]
     fn a_caption_edit_keeps_the_spoiler_and_its_reason() {
-        let event = json!({"content": {
+        let content = json!({
             "body": "photo.png",
             "page.codeberg.everypizza.msc4193.spoiler": true,
             "page.codeberg.everypizza.msc4193.spoiler.reason": "plot",
-        }});
+        });
 
-        let kept = super::spoiler_keys(&event);
+        let kept = super::spoiler_keys(&content);
 
         assert_eq!(kept.len(), 2);
         assert_eq!(
             kept["page.codeberg.everypizza.msc4193.spoiler.reason"],
             "plot"
         );
-        assert!(super::spoiler_keys(&json!({"content": {"body": "x"}})).is_empty());
+        assert!(super::spoiler_keys(&json!({"body": "x"})).is_empty());
     }
 
     use crate::{Core, session::Session, store::MemorySessionStore};
@@ -1956,7 +2005,7 @@ mod tests {
                         "/_matrix/client/v3/rooms/{room}/send/m.room.message/.*"
                     )))
                     .respond_with(move |request: &wiremock::Request| {
-                        *write.lock().unwrap() = serde_json::from_slice(&request.body).unwrap();
+                        *write.lock() = serde_json::from_slice(&request.body).unwrap();
                         ResponseTemplate::new(200).set_body_json(json!({"event_id": "$edited"}))
                     })
                     .expect(1)
@@ -1980,13 +2029,13 @@ mod tests {
                 .await
                 .unwrap();
                 tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                    while sent.lock().unwrap().is_null() {
+                    while sent.lock().is_null() {
                         tokio::task::yield_now().await;
                     }
                 })
                 .await
                 .unwrap();
-                let sent = sent.lock().unwrap();
+                let sent = sent.lock();
                 assert_eq!(sent["m.new_content"][field], json!([]));
                 assert_eq!(
                     sent["m.new_content"]["body"],
@@ -2008,7 +2057,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path(endpoint.clone()))
             .respond_with(move |_: &wiremock::Request| {
-                ResponseTemplate::new(200).set_body_json(read_pins.lock().unwrap().clone())
+                ResponseTemplate::new(200).set_body_json(read_pins.lock().clone())
             })
             .mount(server.server())
             .await;
@@ -2016,8 +2065,7 @@ mod tests {
         Mock::given(method("PUT"))
             .and(path(endpoint))
             .respond_with(move |request: &wiremock::Request| {
-                *write_pins.lock().unwrap() =
-                    serde_json::from_slice::<Value>(&request.body).unwrap();
+                *write_pins.lock() = serde_json::from_slice::<Value>(&request.body).unwrap();
                 ResponseTemplate::new(200).set_body_json(json!({"event_id": "$pins"}))
             })
             .expect(2)
@@ -2034,7 +2082,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result, vec![event_id!("$old")]);
-        assert_eq!(*pins.lock().unwrap(), json!({"pinned": ["$old"]}));
+        assert_eq!(*pins.lock(), json!({"pinned": ["$old"]}));
     }
 
     #[tokio::test]
@@ -2068,7 +2116,7 @@ mod tests {
         Mock::given(method("PUT"))
             .and(path(endpoint))
             .respond_with(move |request: &wiremock::Request| {
-                *write.lock().unwrap() = serde_json::from_slice::<Value>(&request.body).unwrap();
+                *write.lock() = serde_json::from_slice::<Value>(&request.body).unwrap();
                 ResponseTemplate::new(200).set_body_json(json!({"event_id": "$pins"}))
             })
             .expect(1)
@@ -2078,10 +2126,7 @@ mod tests {
         core.set_pinned(&room_id.to_owned(), event_id!("$d").to_owned(), true)
             .await
             .unwrap();
-        assert_eq!(
-            *sent.lock().unwrap(),
-            json!({"pinned": ["$a", "$b", "$c", "$d"]})
-        );
+        assert_eq!(*sent.lock(), json!({"pinned": ["$a", "$b", "$c", "$d"]}));
     }
 
     #[tokio::test]
@@ -2847,12 +2892,12 @@ mod tests {
     #[tokio::test]
     async fn reading_a_thread_sends_only_a_receipt_scoped_to_its_root() {
         use crate::api::timeline::MarkReadParams;
-        use matrix_sdk_test::{ALICE, JoinedRoomBuilder, event_factory::EventFactory};
+        use matrix_sdk_test::{JoinedRoomBuilder, User, event_factory::EventFactory};
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
         let room_id = room_id!("!thread:example.org");
         let root = event_id!("$root");
-        let factory = EventFactory::new().room(room_id).sender(*ALICE);
+        let factory = EventFactory::new().room(room_id).sender(User::Alice);
         server.mock_room_state_encryption().plain().mount().await;
         server
             .sync_room(
@@ -2914,11 +2959,11 @@ mod tests {
 
     async fn receipt_body(read: &str, viewed: Option<&str>) -> serde_json::Value {
         use crate::api::timeline::MarkReadParams;
-        use matrix_sdk_test::{ALICE, JoinedRoomBuilder, event_factory::EventFactory};
+        use matrix_sdk_test::{JoinedRoomBuilder, User, event_factory::EventFactory};
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
         let room_id = room_id!("!thread:example.org");
-        let factory = EventFactory::new().room(room_id).sender(*ALICE);
+        let factory = EventFactory::new().room(room_id).sender(User::Alice);
         server.mock_room_state_encryption().plain().mount().await;
         server
             .sync_room(
@@ -3002,12 +3047,12 @@ mod tests {
     async fn a_thread_timeline_is_already_at_its_end_going_forward() {
         use crate::api::timeline::{PaginateOk, PaginateParams};
         use crate::protocol::PaginationDirection;
-        use matrix_sdk_test::{ALICE, JoinedRoomBuilder, event_factory::EventFactory};
+        use matrix_sdk_test::{JoinedRoomBuilder, User, event_factory::EventFactory};
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
         let room_id = room_id!("!thread:example.org");
         let root = event_id!("$root");
-        let factory = EventFactory::new().room(room_id).sender(*ALICE);
+        let factory = EventFactory::new().room(room_id).sender(User::Alice);
         server.mock_room_state_encryption().plain().mount().await;
         server
             .sync_room(

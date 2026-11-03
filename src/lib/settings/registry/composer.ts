@@ -81,7 +81,7 @@ export const composerCategory: SettingsCategory = {
         { value: 'newline', label: 'settings.enterForNewlineNewline' },
         { value: 'send', label: 'settings.enterForNewlineSend' },
       ],
-      panel: true,
+      panel: 'composer-enter',
     },
     {
       key: 'richTextComposer',
@@ -177,7 +177,7 @@ export const composerCategory: SettingsCategory = {
       icon: TextAaIcon,
       name: 'settings.composerFormatButton',
       type: 'boolean',
-      panel: true,
+      panel: 'composer-buttons',
     },
     {
       key: 'composerGifButton',
@@ -185,7 +185,7 @@ export const composerCategory: SettingsCategory = {
       icon: GifIcon,
       name: 'settings.composerGifButton',
       type: 'boolean',
-      panel: true,
+      panel: 'composer-buttons',
     },
     {
       key: 'composerStickerButton',
@@ -193,7 +193,7 @@ export const composerCategory: SettingsCategory = {
       icon: StickerIcon,
       name: 'settings.composerStickerButton',
       type: 'boolean',
-      panel: true,
+      panel: 'composer-buttons',
     },
     {
       key: 'composerEmoteButton',
@@ -201,7 +201,7 @@ export const composerCategory: SettingsCategory = {
       icon: SmileyIcon,
       name: 'settings.composerEmoteButton',
       type: 'boolean',
-      panel: true,
+      panel: 'composer-buttons',
     },
     {
       key: 'composerVoiceButton',
@@ -209,7 +209,7 @@ export const composerCategory: SettingsCategory = {
       icon: MicrophoneIcon,
       name: 'settings.composerVoiceButton',
       type: 'boolean',
-      panel: true,
+      panel: 'composer-buttons',
     },
   ],
 };

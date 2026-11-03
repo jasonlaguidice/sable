@@ -77,8 +77,13 @@ storybook-static
 packaging/flatpak/electron/nightly/moe.sable.next.electron.Nightly.yml
 packaging/flatpak/electron/nightly/moe.sable.next.electron.Nightly.metainfo.xml
 packaging/flatpak/electron/moe.sable.next.electron.yml
+packaging/flatpak/moe.sable.client.yml
 # Firebase config for local use; CI writes it from the GOOGLE_SERVICES_JSON secret
 /google-services.json
 
 # mise creates this while resolving tool versions
 .mise/locks/
+
+# cargo-mutants output
+mutants.out/
+mutants.out.old/

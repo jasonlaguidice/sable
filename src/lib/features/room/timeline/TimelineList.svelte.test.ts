@@ -108,8 +108,7 @@ function item(id: string): TimelineItemView {
       kind: 'message',
       body: id,
       html: id,
-      emote: false,
-      notice: false,
+      msgtype: 'text',
       edited: false,
       jumbo: null,
     },
@@ -126,6 +125,7 @@ function item(id: string): TimelineItemView {
     mention: 'none',
     forwarded: null,
     forum_title: null,
+    shield: null,
   });
 }
 
@@ -157,8 +157,8 @@ function viewport(): HTMLDivElement {
   const element = document.querySelector('.viewport');
   if (!(element instanceof HTMLDivElement)) throw new Error('timeline viewport not found');
   Object.defineProperties(element, {
-    clientHeight: { configurable: true, value: 100 },
-    scrollHeight: { configurable: true, value: 100 },
+    clientHeight: { configurable: true, value: 150 },
+    scrollHeight: { configurable: true, value: 150 },
   });
   return element;
 }
@@ -180,7 +180,9 @@ function timelineViewport(): HTMLElement {
 test('expanding a member group exposes the original event source', async () => {
   const roomTimeline = timeline();
   const source = JSON.stringify({ event_id: '$first' });
-  const eventSource = vi.fn(() => Promise.resolve({ source, encrypted: false, original: null }));
+  const eventSource = vi.fn(() =>
+    Promise.resolve({ source, encrypted: false, original: null, encryption: null })
+  );
   Object.assign(core.rpc.timeline, { eventSource });
   roomTimeline.items = ['first', 'last'].map((id): TimelineItemView =>
     withRowFields({
@@ -555,7 +557,7 @@ test('a reset that leaves one message refills the viewport on its own', async ()
 
   const element = viewport();
   Object.defineProperties(element, {
-    clientHeight: { configurable: true, value: 100 },
+    clientHeight: { configurable: true, value: 150 },
     scrollHeight: { configurable: true, value: 900 },
   });
   await flushed();
@@ -1666,7 +1668,7 @@ test('follows an own echo appended while the reader is still near latest', async
   await flushed();
   await runAnimationFrames();
 
-  expect(document.querySelectorAll('.item')).toHaveLength(21);
+  expect(document.querySelectorAll('.item')).toHaveLength(22);
   expect(element.scrollHeight - element.clientHeight - element.scrollTop).toBe(0);
   expect(followingLive()).toBe(true);
 });
@@ -3120,5 +3122,37 @@ test('resolves each item roomId from itemRoomIds in a merged timeline', async ()
     room_id: '!roomB:example.org',
     event_id: '$b',
     include_original: true,
+  });
+});
+
+test('a timeline that falls back from an unread context to live opens at the latest message', async () => {
+  const roomTimeline = timeline();
+  roomTimeline.hasSnapshot = false;
+  roomTimeline.mode = { kind: 'unread', eventId: '$read' };
+  const jumps = vi.spyOn(TimelineWindow.prototype, 'jumpTo');
+  render(TimelineListHarness, {
+    props: {
+      list: {
+        timeline: roomTimeline,
+        roomId: '!room:example.org',
+        hasUnread: true,
+        onLoadReadMarker: () => Promise.resolve(null),
+        onRequestHistory: () => Promise.resolve(false),
+        onRequestFuture: async () => {},
+        onRead: () => Promise.resolve(),
+      },
+    },
+  });
+  unreadViewport();
+  await flushed();
+
+  roomTimeline.mode = { kind: 'live' };
+  roomTimeline.items = [item('read'), ...Array.from({ length: 12 }, (_, i) => item(`new-${i}`))];
+  roomTimeline.hasSnapshot = true;
+  await flushed();
+  await runAnimationFrames();
+
+  await vi.waitFor(() => {
+    expect(jumps).toHaveBeenCalledWith(null, 'start');
   });
 });

@@ -5,6 +5,7 @@ import {
   dialog,
   ipcMain,
   Menu,
+  nativeImage,
   protocol,
   screen,
   session,
@@ -15,35 +16,44 @@ import {
   type DesktopCapturerSource,
   type IpcMainEvent,
   type IpcMainInvokeEvent,
+  type OpenDialogOptions,
   type UtilityProcess,
   type WebFrameMain,
 } from 'electron';
-import { createReadStream } from 'node:fs';
+import { createReadStream, existsSync } from 'node:fs';
 import { readFile, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, extname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { Readable } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
+import mime from 'mime';
 import { cspHeader, inlineScripts } from '../../scripts/build/csp.mjs';
 
 import type {
   PickedFile,
   PickFilesRequest,
   SaveFileRequest,
+  ThemeFileSnapshot,
 } from '../../src/lib/platform/file-dialog-types';
 
 import { deepLinksIn, deepLinkSchemes } from './deep-links';
+import { AuthLoopback } from './auth-loopback';
+import { AuthWindows } from './auth-window';
+import { autostartAvailable, setLaunchAtLogin } from './autostart';
 import { registerContextMenu } from './context-menu';
 import { claimSchemes } from './linux-schemes';
-import { openExternal, originOf } from './navigation';
+import { historyDirection, openExternal, originOf } from './navigation';
 import { enforcePermissions } from './permissions';
+import { flushWritesBeforeQuit, writeJson } from './persistence';
 import { writeDownload } from './downloads';
 import { shareFile } from './share';
+import { readThemeFile } from './theme-files';
 import * as screenAudio from './screen-audio';
 import { available as screenAudioAvailable } from './audiofox';
 import { screenShareStreams } from './screen-share';
 import { initSentry, setTelemetryConsent } from './sentry';
 import { readSettings, sanitize } from './settings';
-import { ignoreBrokenPipes } from './stdio';
+import { captureCorePanic, ignoreBrokenPipes } from './stdio';
 import { importTauriConfig } from './tauri-import';
 import { DesktopTray, hideToTray } from './tray';
 import { registerUpdater, setUpdateChannel, supportsAutoUpdate } from './updater';
@@ -65,7 +75,6 @@ const IDENTIFIER = process.env.SABLE_IDENTIFIER ?? __SABLE_IDENTIFIER__;
 const SCHEME = 'sable-app';
 const DEEP_LINK_SCHEMES = deepLinkSchemes(IDENTIFIER);
 const APP_ORIGIN = `${SCHEME}://app`;
-const PANIC_MARKER = 'SABLE_CORE_PANIC ';
 const USER_AGENT = `Sable/${__SABLE_APP_VERSION__}`;
 
 // Call libraries inspect navigator.userAgent to select Chromium workarounds.
@@ -73,6 +82,8 @@ app.userAgentFallback = `${USER_AGENT} ${app.userAgentFallback}`;
 
 const devUrl = process.env.SABLE_DEV_URL;
 const distDir = resolve(app.getAppPath(), process.env.SABLE_DIST ?? '../dist');
+// Not process.resourcesPath: Nix runs app.asar with the shared nixpkgs Electron.
+const resourcesDir = dirname(app.getAppPath());
 const isLinux = process.platform === 'linux';
 const isWayland =
   isLinux && (process.env.XDG_SESSION_TYPE === 'wayland' || !!process.env.WAYLAND_DISPLAY);
@@ -122,17 +133,22 @@ function setFeatures(enable: string[], disable: string[]): void {
 }
 
 if (!settings.hardwareAcceleration) app.disableHardwareAcceleration();
-const enabledFeatures = isLinux ? ['WebRtcPipeWireCamera'] : [];
-if (isLinux && settings.hardwareAcceleration && settings.hardwareVideoAcceleration) {
-  enabledFeatures.push(
-    'AcceleratedVideoDecodeLinuxGL',
-    'AcceleratedVideoDecodeLinuxZeroCopyGL',
-    'AcceleratedVideoEncoder'
-  );
+// In Flatpak a denied camera portal request leaves enumerateDevices() pending forever.
+const enabledFeatures = isLinux && !process.env.FLATPAK_ID ? ['WebRtcPipeWireCamera'] : [];
+if (settings.hardwareAcceleration && settings.hardwareVideoAcceleration) {
+  enabledFeatures.push('AcceleratedVideoEncoder', 'AcceleratedVideoDecoder');
+  if (isLinux) {
+    enabledFeatures.push('AcceleratedVideoDecodeLinuxGL', 'AcceleratedVideoDecodeLinuxZeroCopyGL');
+  }
 }
-setFeatures(enabledFeatures, isLinux ? ['WaylandWpColorManagerV1'] : []);
+setFeatures(enabledFeatures, [
+  'HardwareMediaKeyHandling',
+  'MediaSessionService',
+  ...(isLinux ? ['WaylandWpColorManagerV1'] : []),
+]);
 if (!settings.smoothScrolling) app.commandLine.appendSwitch('disable-smooth-scrolling');
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+if (process.platform === 'win32') app.commandLine.appendSwitch('force-color-profile', 'srgb');
 
 if (process.platform !== 'darwin') Menu.setApplicationMenu(null);
 if (process.platform === 'win32') {
@@ -176,24 +192,6 @@ async function pagePolicy(file: string): Promise<string> {
   return computed;
 }
 
-const CONTENT_TYPES: Record<string, string> = {
-  '.css': 'text/css',
-  '.html': 'text/html; charset=utf-8',
-  '.ico': 'image/x-icon',
-  '.js': 'text/javascript',
-  '.json': 'application/json',
-  '.mjs': 'text/javascript',
-  '.png': 'image/png',
-  '.svg': 'image/svg+xml',
-  '.ttf': 'font/ttf',
-  '.txt': 'text/plain; charset=utf-8',
-  '.wasm': 'application/wasm',
-  '.webm': 'video/webm',
-  '.webmanifest': 'application/manifest+json',
-  '.woff': 'font/woff',
-  '.woff2': 'font/woff2',
-};
-
 async function serveApp(request: Request): Promise<Response> {
   const path = resolve(distDir, `.${decodeURIComponent(new URL(request.url).pathname)}`);
   const fromDist = relative(distDir, path);
@@ -202,9 +200,10 @@ async function serveApp(request: Request): Promise<Response> {
   const file = entry?.isDirectory() ? join(path, 'index.html') : path;
   const found = entry !== undefined && (await stat(file).catch(() => undefined))?.isFile();
   const target = found ? file : join(distDir, '404.html');
+  const type = mime.getType(target) ?? 'application/octet-stream';
 
   const headers = new Headers({
-    'Content-Type': CONTENT_TYPES[extname(target)] ?? 'application/octet-stream',
+    'Content-Type': type === 'text/html' || type === 'text/plain' ? `${type}; charset=utf-8` : type,
     'Content-Security-Policy': target.endsWith('.html')
       ? await pagePolicy(target)
       : cspHeader(__SABLE_CSP__),
@@ -218,6 +217,10 @@ let core: UtilityProcess | null = null;
 let quitting = false;
 let pageListening = false;
 let savedWindowState = readWindowState(windowStatePath);
+let startHidden = settings.startMinimized || process.argv.includes('--start-minimized');
+let lastCrashReload = 0;
+const CRASH_RELOAD_INTERVAL_MS = 30_000;
+const MAX_ZOOM_LEVEL = 3;
 
 function rememberWindowState(window: BrowserWindow): void {
   if (window.isDestroyed()) return;
@@ -251,7 +254,7 @@ function showMainWindow(): void {
 function trayIconPath(): string {
   const extension = process.platform === 'win32' ? 'ico' : 'png';
   return app.isPackaged
-    ? join(process.resourcesPath, `sable-tray.${extension}`)
+    ? join(resourcesDir, `sable-tray.${extension}`)
     : join(app.getAppPath(), `../src-tauri/icons/icon.${extension}`);
 }
 
@@ -273,10 +276,16 @@ function isCustomTitleBarRequested(value: unknown): boolean {
   return (value as { useCustomTitleBar?: unknown } | null)?.useCustomTitleBar === true;
 }
 
+function persistSettings(): void {
+  void writeJson(settingsPath, settings).catch((error: unknown) => {
+    console.error('[sable settings] could not save settings', error);
+  });
+}
+
 function setCustomTitleBar(custom: boolean): void {
   if (custom === settings.customTitleBar) return;
   settings = { ...settings, customTitleBar: custom };
-  void writeFile(settingsPath, JSON.stringify(settings));
+  persistSettings();
   if (!mainWindow || mainWindow.isDestroyed()) return;
 
   const previous = mainWindow;
@@ -293,6 +302,57 @@ function deliverDeepLinks(urls: string[]): void {
   else pendingDeepLinks.push(...urls);
 }
 
+const authWindows = new AuthWindows();
+
+const authLoopback = new AuthLoopback((url) => {
+  deliverDeepLinks([url]);
+  showMainWindow();
+});
+
+ipcMain.handle('sable-auth-open', async (event, id: string, url: string) => {
+  if (!isAppFrame(event.senderFrame) || event.sender !== mainWindow?.webContents) {
+    throw new Error('Invalid authentication origin');
+  }
+  if (typeof id !== 'string' || typeof url !== 'string') {
+    throw new Error('Invalid authentication request');
+  }
+  await authWindows.open(mainWindow, id, url);
+});
+
+ipcMain.handle('sable-auth-close', (event, id: string) => {
+  if (
+    isAppFrame(event.senderFrame) &&
+    event.sender === mainWindow?.webContents &&
+    typeof id === 'string'
+  ) {
+    authWindows.close(id);
+  }
+});
+
+ipcMain.handle('sable-auth-external', async (event, url: string) => {
+  if (!isAppFrame(event.senderFrame) || event.sender !== mainWindow?.webContents) {
+    throw new Error('Invalid authentication origin');
+  }
+  const parsed = typeof url === 'string' ? URL.parse(url) : null;
+  if (!parsed || !['http:', 'https:'].includes(parsed.protocol)) {
+    throw new Error('Authentication requires an HTTP or HTTPS URL');
+  }
+  await shell.openExternal(url);
+});
+
+ipcMain.handle('sable-auth-loopback-start', (event) => {
+  if (!isAppFrame(event.senderFrame) || event.sender !== mainWindow?.webContents) {
+    throw new Error('Invalid authentication origin');
+  }
+  return authLoopback.start();
+});
+
+ipcMain.handle('sable-auth-loopback-close', (event) => {
+  if (isAppFrame(event.senderFrame) && event.sender === mainWindow?.webContents) {
+    authLoopback.close();
+  }
+});
+
 ipcMain.handle('sable-take-deep-links', (event) =>
   isAppFrame(event.senderFrame) ? pendingDeepLinks.splice(0) : []
 );
@@ -301,33 +361,58 @@ ipcMain.on('sable-deep-links-listening', (event) => {
   if (isAppFrame(event.senderFrame)) pageListening = true;
 });
 
+const PANIC_GRACE_MS = 1000;
+
 function startCore(): UtilityProcess {
   const child = utilityProcess.fork(join(__dirname, 'core-host.cjs'), [], {
     serviceName: 'Sable Core',
     // Explorer launches on Windows have no stdout handle for Chromium to inherit.
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, SABLE_DATA_DIR: dataDir },
+    env: {
+      ...process.env,
+      SABLE_DATA_DIR: dataDir,
+      SABLE_IDENTIFIER: IDENTIFIER,
+      SABLE_PROXY: app.commandLine.hasSwitch('no-proxy-server')
+        ? ''
+        : app.commandLine.getSwitchValue('proxy-server'),
+      ...(app.commandLine.getSwitchValue('password-store') === 'basic' && {
+        SABLE_SECRET_STORE: 'files',
+      }),
+    },
+  });
+
+  child.on('message', (message: unknown) => {
+    if (typeof message !== 'object' || message === null || !('keyringUnavailable' in message))
+      return;
+    quitting = true;
+    dialog.showErrorBox(
+      'No system keyring',
+      'Sable keeps your login and message keys in the system keyring, and none is available.\n\n' +
+        'On Linux, install and unlock a Secret Service provider such as GNOME Keyring or KWallet, ' +
+        'then start Sable again, or start it with --password-store=basic to keep them in files.\n\n' +
+        String(message.keyringUnavailable)
+    );
+    app.exit(1);
   });
 
   child.stdout?.on('data', (chunk: Buffer) => {
     process.stdout.write(chunk);
   });
 
-  let panic: string | undefined;
-  let partial = '';
   child.stderr?.on('data', (chunk: Buffer) => {
     process.stderr.write(chunk);
-    const lines = (partial + chunk.toString()).split('\n');
-    partial = lines.pop() ?? '';
-    for (const line of lines) {
-      if (line.startsWith(PANIC_MARKER)) panic ??= line.slice(PANIC_MARKER.length);
-    }
+  });
+  const panic = captureCorePanic(child.stderr).catch((error: unknown) => {
+    console.error('[sable core] could not read stderr', error);
+    return undefined;
   });
 
   child.once('exit', (code) => {
     if (core === child) core = null;
-    if (quitting || !mainWindow || mainWindow.isDestroyed()) return;
-    mainWindow.webContents.send('sable-core-exit', panic ?? `core exited with code ${code}`);
+    void Promise.race([panic, delay(PANIC_GRACE_MS, undefined, { ref: false })]).then((message) => {
+      if (quitting || !mainWindow || mainWindow.isDestroyed()) return;
+      mainWindow.webContents.send('sable-core-exit', message ?? `core exited with code ${code}`);
+    });
   });
 
   return child;
@@ -341,9 +426,18 @@ ipcMain.on('sable-apply-settings', (event, value: unknown) => {
   if (!isAppFrame(event.senderFrame)) return;
   const next = { ...sanitize(value), customTitleBar: settings.customTitleBar };
   if (JSON.stringify(next) === JSON.stringify(settings)) return;
+  if (next.launchAtLogin !== settings.launchAtLogin && autostartAvailable()) {
+    void setLaunchAtLogin(
+      next.launchAtLogin,
+      IDENTIFIER,
+      join(app.getPath('appData'), 'autostart')
+    ).catch((error: unknown) => {
+      console.error('[sable autostart] could not update the login item', error);
+    });
+  }
   settings = next;
   setUpdateChannel(next.updateChannel);
-  void writeFile(settingsPath, JSON.stringify(next));
+  persistSettings();
   for (const contents of webContents.getAllWebContents()) {
     contents.setWebRTCIPHandlingPolicy(next.webRtcIpPolicy);
   }
@@ -354,10 +448,35 @@ ipcMain.on('sable-telemetry-consent', (event, enabled: unknown) => {
   setTelemetryConsent(enabled);
 });
 
-ipcMain.handle('sable-tray-unread', (event, unread: unknown) => {
-  if (!isAppFrame(event.senderFrame) || typeof unread !== 'boolean') return;
-  desktopTray.setUnread(unread);
+ipcMain.handle('sable-badge', (event, count: unknown, overlay: unknown) => {
+  if (!isAppFrame(event.senderFrame) || !Number.isInteger(count) || (count as number) < 0) return;
+  const unread = count as number;
+  desktopTray.setUnread(unread > 0);
+  if (process.platform !== 'win32') {
+    app.setBadgeCount(unread);
+    return;
+  }
+  const window = BrowserWindow.fromWebContents(event.sender);
+  if (!window) return;
+  if (unread > 0 && typeof overlay === 'string') {
+    window.setOverlayIcon(nativeImage.createFromDataURL(overlay), `${unread} unread`);
+  } else {
+    window.setOverlayIcon(null, '');
+  }
 });
+
+ipcMain.on('sable-request-attention', (event) => {
+  const window = windowOf(event);
+  if (window && !window.isFocused()) window.flashFrame(true);
+});
+
+ipcMain.handle('sable-clear-web-caches', async (event) => {
+  if (!isAppFrame(event.senderFrame)) return;
+  await event.sender.session.clearCache();
+  await event.sender.session.clearCodeCaches({});
+});
+
+ipcMain.handle('sable-data-dir', (event) => (isAppFrame(event.senderFrame) ? dataDir : null));
 
 ipcMain.handle('sable-apply-window-settings', (event, value: unknown) => {
   if (!isAppFrame(event.senderFrame)) return null;
@@ -411,9 +530,11 @@ function createWindow(): BrowserWindow {
       preload: join(__dirname, 'preload.cjs'),
       sandbox: true,
       contextIsolation: true,
+      backgroundThrottling: false,
       additionalArguments: [
         ...(supportsAutoUpdate() ? [] : ['--sable-disable-auto-update']),
         ...(screenAudioAvailable ? ['--sable-screen-audio'] : []),
+        ...(autostartAvailable() ? ['--sable-autostart'] : []),
       ],
     },
   });
@@ -425,9 +546,18 @@ function createWindow(): BrowserWindow {
   window.on('resize', remember);
 
   window.once('ready-to-show', () => {
+    if (startHidden) {
+      startHidden = false;
+      if (process.platform === 'darwin' || desktopTray.available) return;
+      window.minimize();
+      return;
+    }
     if (restored?.fullscreen) window.setFullScreen(true);
     else if (restored?.maximized) window.maximize();
     window.show();
+  });
+  window.on('focus', () => {
+    window.flashFrame(false);
   });
   window.on('closed', () => {
     if (mainWindow !== window) return;
@@ -454,7 +584,25 @@ function createWindow(): BrowserWindow {
     }
   });
   window.webContents.on('before-input-event', (event, input) => {
-    if (input.type !== 'keyDown' || input.isAutoRepeat) return;
+    if (input.type !== 'keyDown') return;
+    if (process.platform !== 'darwin' && input.control && !input.alt && !input.meta) {
+      const step = { '=': 0.5, '+': 0.5, '-': -0.5, '0': 0 }[input.key];
+      if (step !== undefined) {
+        event.preventDefault();
+        const level = step === 0 ? 0 : window.webContents.getZoomLevel() + step;
+        window.webContents.setZoomLevel(Math.min(MAX_ZOOM_LEVEL, Math.max(-MAX_ZOOM_LEVEL, level)));
+        return;
+      }
+    }
+    if (input.isAutoRepeat) return;
+    const direction = historyDirection(input, process.platform);
+    if (direction) {
+      event.preventDefault();
+      const history = window.webContents.navigationHistory;
+      if (direction === 'back' && history.canGoBack()) history.goBack();
+      if (direction === 'forward' && history.canGoForward()) history.goForward();
+      return;
+    }
     const f12 = input.key === 'F12' && !input.control && !input.shift && !input.alt && !input.meta;
     const inspect =
       input.key.toLowerCase() === 'i' &&
@@ -471,8 +619,13 @@ function createWindow(): BrowserWindow {
     cancelPicks();
     screenAudio.stop();
   });
-  window.webContents.on('render-process-gone', () => {
+  window.webContents.on('render-process-gone', (_event, details) => {
     screenAudio.stop();
+    if (details.reason === 'clean-exit' || quitting) return;
+    const now = Date.now();
+    if (now - lastCrashReload < CRASH_RELOAD_INTERVAL_MS) return;
+    lastCrashReload = now;
+    window.webContents.reload();
   });
   window.webContents.setWindowOpenHandler(({ url }) => {
     openExternal(url);
@@ -541,6 +694,31 @@ ipcMain.handle('sable-pick-files', async (event, request: unknown) => {
     picked.push({ name: basename(filePath), bytes: new Uint8Array(await readFile(filePath)) });
   }
   return picked;
+});
+
+ipcMain.handle('sable-pick-theme-files', async (event) => {
+  if (!isAppFrame(event.senderFrame)) return [];
+  const window = BrowserWindow.fromWebContents(event.sender);
+  const options: OpenDialogOptions = {
+    properties: ['openFile', 'multiSelections'],
+    filters: [{ name: 'CSS', extensions: ['css'] }],
+  };
+  const { canceled, filePaths } = window
+    ? await dialog.showOpenDialog(window, options)
+    : await dialog.showOpenDialog(options);
+  if (canceled) return [];
+
+  const picked: ThemeFileSnapshot[] = [];
+  for (const filePath of filePaths) {
+    const file = await readThemeFile(filePath, null);
+    if (file) picked.push(file);
+  }
+  return picked;
+});
+
+ipcMain.handle('sable-read-theme-file', (event, path: unknown, since: unknown) => {
+  if (!isAppFrame(event.senderFrame) || typeof path !== 'string') return null;
+  return readThemeFile(path, typeof since === 'number' ? since : null);
 });
 
 ipcMain.handle('sable-save-file', async (event, request: unknown) => {
@@ -642,8 +820,9 @@ function registerScreenShare(): void {
 }
 
 function registerDeepLinks(): void {
-  if (isLinux && process.env.FLATPAK_ID) return;
   if (isLinux) {
+    // Flatpak, deb, rpm and Nix install a desktop entry that declares the schemes.
+    if (process.env.FLATPAK_ID || existsSync(join(resourcesDir, 'package-type'))) return;
     void claimSchemes(join(xdgDataHome(), 'applications'), IDENTIFIER, DEEP_LINK_SCHEMES);
   } else if (app.isPackaged) {
     for (const scheme of DEEP_LINK_SCHEMES) {
@@ -670,12 +849,17 @@ if (!app.requestSingleInstanceLock()) {
     showMainWindow();
   });
 
-  app.on('before-quit', () => {
-    quitting = true;
-    screenAudio.stop();
-    if (mainWindow && !mainWindow.isDestroyed()) rememberWindowState(mainWindow);
-    persistWindowState();
-    desktopTray.destroy();
+  app.on('before-quit', (event) => {
+    if (!quitting) {
+      quitting = true;
+      screenAudio.stop();
+      if (mainWindow && !mainWindow.isDestroyed()) rememberWindowState(mainWindow);
+      persistWindowState();
+      desktopTray.destroy();
+    }
+    flushWritesBeforeQuit(event, () => {
+      app.quit();
+    });
   });
 
   app.on('window-all-closed', () => {
@@ -699,6 +883,16 @@ if (!app.requestSingleInstanceLock()) {
       () => mainWindow
     );
     registerScreenShare();
+    if (process.platform !== 'darwin') {
+      const available = new Set(session.defaultSession.availableSpellCheckerLanguages);
+      const languages = app
+        .getPreferredSystemLanguages()
+        .flatMap((language) => [language, language.split('-')[0]])
+        .filter(
+          (language, index, all) => available.has(language) && all.indexOf(language) === index
+        );
+      if (languages.length > 0) session.defaultSession.setSpellCheckerLanguages(languages);
+    }
     registerUpdater(isAppFrame);
     setUpdateChannel(settings.updateChannel);
     mainWindow = createWindow();

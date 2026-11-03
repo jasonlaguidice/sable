@@ -6,6 +6,7 @@ import ChecksIcon from 'phosphor-svelte/lib/ChecksIcon';
 import ClockIcon from 'phosphor-svelte/lib/ClockIcon';
 import DotsThreeIcon from 'phosphor-svelte/lib/DotsThreeIcon';
 import GlobeIcon from 'phosphor-svelte/lib/GlobeIcon';
+import HandSwipeLeftIcon from 'phosphor-svelte/lib/HandSwipeLeftIcon';
 import HeartIcon from 'phosphor-svelte/lib/HeartIcon';
 import LayoutIcon from 'phosphor-svelte/lib/LayoutIcon';
 import DatabaseIcon from 'phosphor-svelte/lib/DatabaseIcon';
@@ -79,6 +80,13 @@ export const timelineCategory: SettingsCategory = {
       icon: LayoutIcon,
       name: 'settings.alignOwnMessages',
       description: 'settings.alignOwnMessagesHint',
+      type: 'boolean',
+    },
+    {
+      key: 'showAllTimestamps',
+      section: 'message-layout',
+      icon: ClockIcon,
+      name: 'settings.showAllTimestamps',
       type: 'boolean',
     },
     {
@@ -296,6 +304,25 @@ export const timelineCategory: SettingsCategory = {
       name: 'settings.doubleTapReact',
       type: 'boolean',
       supported: supportsTouch,
+    },
+    {
+      key: 'messageSwipeAction',
+      section: 'messages',
+      icon: HandSwipeLeftIcon,
+      name: 'settings.messageSwipeAction',
+      type: 'select',
+      options: [
+        { value: 'reply', label: 'settings.messageSwipeActionReply' },
+        { value: 'members', label: 'settings.messageSwipeActionMembers' },
+      ],
+      supported: supportsTouch,
+    },
+    {
+      key: 'showSingleReactionCount',
+      section: 'messages',
+      icon: SmileyIcon,
+      name: 'settings.showSingleReactionCount',
+      type: 'boolean',
     },
     {
       key: 'showRoleTooltip',

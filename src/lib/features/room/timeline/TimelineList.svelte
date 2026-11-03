@@ -23,11 +23,13 @@
   import { MOTION_MS, motionMs, shouldReduceMotion } from '#lib/ui/motion.js';
   import {
     TimelineWindow,
+    timelineSizes,
     type TimelineEntry,
     type TimelineRow,
     type TimelineWindowState,
   } from '#lib/timeline/timeline-window.js';
   import { flushed } from '#lib/ui/flushed.js';
+  import TooltipHost, { provideTooltipHost } from '#lib/ui/primitives/TooltipHost.svelte';
   import Alert from '#lib/ui/primitives/Alert.svelte';
   import Button from '#lib/ui/primitives/Button.svelte';
   import EmptyState from '#lib/ui/primitives/EmptyState.svelte';
@@ -63,6 +65,7 @@
     unreadCountAfter,
     visibleAggregations,
     visibleTimelineItems,
+    withDateDividers,
     withReadMarkerBefore,
     type ReplyDirection,
   } from './timeline-format';
@@ -84,6 +87,7 @@
 
   interface Props extends MessageCallbacks {
     timeline: TimelineSnapshot;
+    onSwipeMembers?: () => void;
     focusEventId?: string | null;
     landingEventId?: string | null;
     replyEventId?: string | null;
@@ -173,6 +177,7 @@
     currentUserId,
     onToggleReaction,
     onReply,
+    onSwipeMembers,
     onCancelContext,
     onOpenThread,
     onEdit,
@@ -206,6 +211,7 @@
 
   const dialogs = provideMessageDialogs(new MessageDialogs());
   const messageMenu = provideMessageMenu(new OpenMessageMenu());
+  const tooltips = provideTooltipHost();
 
   interface RowValue {
     item: TimelineItemView;
@@ -245,10 +251,12 @@
   let followingRead = $state(false);
   let eventItems = $derived(visibleTimelineItems(timeline.items, preferences, { readOnly }));
   let allItems = $derived(
-    mergeAggregations(eventItems, visibleAggregations(timeline.aggregations ?? [], preferences), {
-      start: timeline.backwardPagination === 'end',
-      end: timeline.mode.kind === 'live' || timeline.forwardPagination === 'end',
-    })
+    withDateDividers(
+      mergeAggregations(eventItems, visibleAggregations(timeline.aggregations ?? [], preferences), {
+        start: timeline.backwardPagination === 'end',
+        end: timeline.mode.kind === 'live' || timeline.forwardPagination === 'end',
+      })
+    )
   );
   // `itemRoomIds` is only ever populated for a merged timeline, so this
   // falls straight through to the plain `roomId` prop for a real room.
@@ -284,11 +292,32 @@
         ? allItems.filter((item) => item.content.kind !== 'read_marker')
         : allItems
   );
+  function sameRow(next: RowValue, previous: RowValue): boolean {
+    const sameItem =
+      next.item === previous.item ||
+      (next.item.event_id === null &&
+        next.item.id === previous.item.id &&
+        next.item.timestamp === previous.item.timestamp);
+    const sameGroup =
+      next.group === previous.group ||
+      (next.group !== null &&
+        previous.group !== null &&
+        next.group.length === previous.group.length &&
+        next.group.every((member, index) => member === previous.group?.[index]));
+    return (
+      sameItem &&
+      sameGroup &&
+      next.collapsed === previous.collapsed &&
+      next.groupStart === previous.groupStart &&
+      next.unreadCount === previous.unreadCount
+    );
+  }
+  let previousEntries = new Map<string, TimelineEntry<RowValue>>();
   let entries = $derived.by((): readonly TimelineEntry<RowValue>[] => {
     identity.reconcile(visibleItems);
     const units = groupMemberEvents(visibleItems);
     const unitItems = units.map((unit) => unit.item);
-    return units.map(({ item, index: source, group }, index) => {
+    const next = units.map(({ item, index: source, group }, index) => {
       // A merged timeline interleaves messages from several real rooms, so a
       // consecutive same-sender run must not silently span two source rooms,
       // hiding the second message's header/badge/actions under the first.
@@ -304,7 +333,7 @@
         ) &&
         !crossesRoomBoundary &&
         isCollapsed(unitItems, index, preferences.replyPreviewStyle);
-      return {
+      const entry = {
         key: identity.key(visibleItems, source),
         value: {
           item,
@@ -315,7 +344,11 @@
             item.content.kind === 'read_marker' ? unreadCountAfter(visibleItems, source) : 0,
         },
       };
+      const previous = previousEntries.get(entry.key);
+      return previous && sameRow(entry.value, previous.value) ? previous : entry;
     });
+    previousEntries = new Map(next.map((entry) => [entry.key, entry]));
+    return next;
   });
   let events = $derived(new TimelineEventIndex(timeline.items, timeline.aggregations ?? []));
   function holdsEvent({ item, group }: RowValue, eventId: string | null): boolean {
@@ -590,6 +623,9 @@
       },
       isAnchor: ({ item }) => item.event_id !== null,
       estimateSize: ({ item }) => estimateRowSize(item.content, mediaColumn),
+      sizes: readRoomId
+        ? timelineSizes(`${readRoomId}:${untrack(() => threadRootId) ?? ''}`)
+        : undefined,
       canFollowLatest: () => untrack(() => timeline.reachesLatest),
     });
     controller = engine;
@@ -686,6 +722,8 @@
           !disposed
         ) {
           await jumpToUnread();
+        } else if (!landed && !engine.state.pinned && timeline.reachesLatest) {
+          await engine.jumpTo(null, 'start');
         }
       }
     } catch (error) {
@@ -1076,6 +1114,7 @@
     {currentUserId}
     {onToggleReaction}
     {onReply}
+    {onSwipeMembers}
     {onCancelContext}
     {onOpenThread}
     {onEdit}
@@ -1110,6 +1149,7 @@
 />
 <TimelineAnnouncements {timeline} {visibleItems} />
 <MessageContextMenu menu={messageMenu} />
+<TooltipHost tether={tooltips} />
 <MessageDialogHost
   {dialogs}
   {events}

@@ -276,6 +276,14 @@ impl Credentials {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum BuildError {
+    #[error(transparent)]
+    Sdk(#[from] matrix_sdk::ClientBuildError),
+    #[error(transparent)]
+    Store(#[from] crate::store::StoreError),
+}
+
 /// A filesystem path natively, an `IndexedDB` name on the web.
 /// # Errors
 ///
@@ -285,7 +293,7 @@ pub async fn build_client(
     store_id: &str,
     homeserver: &str,
     persistent_event_cache: bool,
-) -> Result<Client, matrix_sdk::ClientBuildError> {
+) -> Result<Client, BuildError> {
     build_account_client(
         apply_server(Client::builder(), homeserver),
         store_id,
@@ -302,7 +310,7 @@ pub async fn build_client_at(
     store_id: &str,
     homeserver_url: &Url,
     persistent_event_cache: bool,
-) -> Result<Client, matrix_sdk::ClientBuildError> {
+) -> Result<Client, BuildError> {
     let builder = crate::tls::apply_sdk(Client::builder()).homeserver_url(homeserver_url.as_str());
 
     build_account_client(
@@ -321,7 +329,7 @@ pub async fn restore_client(
     store_id: &str,
     persisted: &PersistedSession,
     persistent_event_cache: bool,
-) -> Result<Client, matrix_sdk::ClientBuildError> {
+) -> Result<Client, BuildError> {
     match &persisted.resolved_homeserver {
         Some(url) => build_client_at(store_id, url, persistent_event_cache).await,
         None => build_client(store_id, &persisted.homeserver, persistent_event_cache).await,
@@ -427,11 +435,18 @@ pub(crate) async fn validate_saved_crypto_store(
         if !metadata.is_file() {
             return Err("saved crypto database is not a file".into());
         }
-        matrix_sdk::SqliteCryptoStore::open(path, None)
-            .await
-            .map_err(|error| {
-                CoreError::context("saved crypto database could not be opened", error)
-            })?
+        let key = match crate::store_encryption::saved_key(store_id) {
+            Err(crate::store::StoreError::KeyMissing) => {
+                return Err(CoreError::Invalid("saved crypto database key is missing"));
+            }
+            key => key?,
+        };
+        matrix_sdk::SqliteCryptoStore::open_with_config(&crate::store_encryption::config(
+            path,
+            key.as_ref(),
+        ))
+        .await
+        .map_err(|error| CoreError::context("saved crypto database could not be opened", error))?
     };
     #[cfg(target_family = "wasm")]
     let store = matrix_sdk_indexeddb::IndexeddbStores::open(store_id, None)
@@ -489,6 +504,22 @@ impl ClientRole {
         matches!(self, Self::Account)
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    async fn store_key(
+        self,
+        store_id: &str,
+    ) -> Result<Option<crate::secrets::Key>, crate::store::StoreError> {
+        if self.is_account() {
+            crate::store_encryption::account_key(store_id).await
+        } else {
+            crate::store_encryption::saved_key(store_id)?
+                .ok_or(crate::store::StoreError::Invalid(
+                    "the store is not encrypted yet",
+                ))
+                .map(Some)
+        }
+    }
+
     /// A notification service extension is held to a few dozen megabytes.
     #[cfg(not(target_family = "wasm"))]
     fn store_config(self, path: std::path::PathBuf) -> matrix_sdk::SqliteStoreConfig {
@@ -534,7 +565,7 @@ async fn build_account_client(
     store_id: &str,
     role: ClientRole,
     persistent_event_cache: bool,
-) -> Result<Client, matrix_sdk::ClientBuildError> {
+) -> Result<Client, BuildError> {
     let builder = if role.is_account() {
         builder.handle_refresh_tokens()
     } else {
@@ -558,7 +589,10 @@ async fn build_account_client(
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let lock = matrix_sdk_common::cross_process_lock::CrossProcessLockConfig::SingleProcess;
 
-        let store = role.store_config(std::path::Path::new(store_id).join("store"));
+        let key = role.store_key(store_id).await?;
+        let store = role
+            .store_config(std::path::Path::new(store_id).join("store"))
+            .key(key.as_ref().map(|key| key.as_slice()));
         let cache = store
             .clone()
             .path(std::path::Path::new(store_id).join("cache"));
@@ -567,7 +601,8 @@ async fn build_account_client(
             matrix_sdk::SqliteEventCacheStore::open_with_config(&cache),
             matrix_sdk::SqliteMediaStore::open_with_config(&cache),
             matrix_sdk::SqliteCryptoStore::open_with_config(&store),
-        )?;
+        )
+        .map_err(matrix_sdk::ClientBuildError::from)?;
         let config = matrix_sdk_base::store::StoreConfig::new(lock.clone())
             .state_store(state)
             .event_cache_store(event_cache)
@@ -601,7 +636,9 @@ async fn build_account_client(
     {
         // The SharedWorker is the sole IndexedDB owner in the web runtime.
         let lock = matrix_sdk::cross_process_lock::CrossProcessLockConfig::SingleProcess;
-        let stores = matrix_sdk_indexeddb::IndexeddbStores::open(store_id, None).await?;
+        let stores = matrix_sdk_indexeddb::IndexeddbStores::open(store_id, None)
+            .await
+            .map_err(matrix_sdk::ClientBuildError::from)?;
         let config = matrix_sdk_base::store::StoreConfig::new(lock.clone())
             .state_store(stores.state)
             .media_store(stores.media)
@@ -657,16 +694,15 @@ pub(crate) type SharedBaseClient = std::sync::Arc<matrix_sdk_base::BaseClient>;
 
 #[cfg(not(target_family = "wasm"))]
 static BASE_CLIENTS: std::sync::LazyLock<
-    std::sync::Mutex<
+    parking_lot::Mutex<
         std::collections::HashMap<String, std::sync::Weak<matrix_sdk_base::BaseClient>>,
     >,
-> = std::sync::LazyLock::new(std::sync::Mutex::default);
+> = std::sync::LazyLock::new(parking_lot::Mutex::default);
 
 #[cfg(not(target_family = "wasm"))]
 fn register_base_client(store_id: &str, base: SharedBaseClient, client: &Client) {
     BASE_CLIENTS
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(store_id.to_owned(), std::sync::Arc::downgrade(&base));
     client.add_event_handler(
         move |_: matrix_sdk::ruma::events::dummy::ToDeviceDummyEvent| {
@@ -705,11 +741,7 @@ pub(crate) fn base_client(store_id: &str) -> Option<SharedBaseClient> {
 
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn base_client(store_id: &str) -> Option<SharedBaseClient> {
-    BASE_CLIENTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(store_id)?
-        .upgrade()
+    BASE_CLIENTS.lock().get(store_id)?.upgrade()
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -728,18 +760,13 @@ pub(crate) fn store_lease(_store_id: &str) -> std::future::Ready<StoreLease> {
 #[cfg(not(target_family = "wasm"))]
 pub(crate) async fn store_lease(store_id: &str) -> StoreLease {
     static LEASES: std::sync::LazyLock<
-        std::sync::Mutex<
+        parking_lot::Mutex<
             std::collections::HashMap<std::path::PathBuf, Arc<tokio::sync::Mutex<()>>>,
         >,
-    > = std::sync::LazyLock::new(std::sync::Mutex::default);
+    > = std::sync::LazyLock::new(parking_lot::Mutex::default);
 
     let store = std::fs::canonicalize(store_id).unwrap_or_else(|_| store_id.into());
-    let lease = LEASES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .entry(store)
-        .or_default()
-        .clone();
+    let lease = LEASES.lock().entry(store).or_default().clone();
     lease.lock_owned().await
 }
 
@@ -765,30 +792,16 @@ pub fn qr_client_metadata(redirect_uri: &Url) -> Raw<ClientMetadata> {
     reason = "metadata serialization is an invariant of this typed value"
 )]
 fn metadata_with(redirect_uri: &Url, device_code: bool) -> Raw<ClientMetadata> {
-    let loopback = matches!(
-        redirect_uri.host_str(),
-        Some("localhost" | "127.0.0.1" | "[::1]")
-    );
-
     let client_uri = Url::parse("https://sable.moe").expect("this is a valid URL");
 
     let application_type = match redirect_uri.scheme() {
-        "http" if loopback => ApplicationType::Native,
+        _ if is_loopback_redirect(redirect_uri) => ApplicationType::Native,
         "https" | "http" => ApplicationType::Web,
         _ => ApplicationType::Native,
     };
 
-    // RFC 8252 §7.3: a loopback redirect registers without its port; authorization uses the real URI.
-    let mut registered_uri = redirect_uri.clone();
-    if redirect_uri.scheme() == "http"
-        && loopback
-        && let Err(error) = registered_uri.set_port(None)
-    {
-        tracing::warn!("loopback redirect URI kept its port: {error:?}");
-    }
-
     let mut grant_types = vec![OAuthGrantType::AuthorizationCode {
-        redirect_uris: vec![registered_uri],
+        redirect_uris: vec![registration_redirect_uri(redirect_uri)],
     }];
     if device_code {
         grant_types.push(OAuthGrantType::DeviceCode);
@@ -810,12 +823,33 @@ fn metadata_with(redirect_uri: &Url, device_code: bool) -> Raw<ClientMetadata> {
 }
 
 #[must_use]
+pub fn is_loopback_redirect(redirect_uri: &Url) -> bool {
+    redirect_uri.scheme() == "http"
+        && matches!(
+            redirect_uri.host_str(),
+            Some("localhost" | "127.0.0.1" | "[::1]")
+        )
+}
+
+/// RFC 8252 §7.3: a loopback redirect registers without its port, and authorization may use any port.
+#[must_use]
+pub fn registration_redirect_uri(redirect_uri: &Url) -> Url {
+    let mut registered = redirect_uri.clone();
+    if is_loopback_redirect(redirect_uri)
+        && let Err(error) = registered.set_port(None)
+    {
+        tracing::warn!("loopback redirect URI kept its port: {error:?}");
+    }
+    registered
+}
+
+#[must_use]
 pub fn registered_redirect_uri(session: &PersistedSession, requested: &Url) -> Url {
     if let Some(uri) = &session.oauth_redirect_uri {
         return uri.clone();
     }
     if matches!(requested.scheme(), "http" | "https") {
-        return requested.clone();
+        return registration_redirect_uri(requested);
     }
     let legacy = if session.oauth_issuer.is_some() {
         "moe.sable.app:/login"
@@ -899,8 +933,8 @@ mod tests {
 
     use super::{
         AccountRegistry, PROXIED_SESSION_TIMEOUT, SESSION_TIMEOUT, account_store_id,
-        build_account_client, registered_redirect_uri, removable_account_store,
-        repair_room_key_sharing, session_timeout,
+        build_account_client, registered_redirect_uri, registration_redirect_uri,
+        removable_account_store, repair_room_key_sharing, session_timeout,
     };
 
     #[cfg(not(target_family = "wasm"))]
@@ -942,6 +976,14 @@ mod tests {
         assert_eq!(registered_redirect_uri(&session, &next), app);
         session.oauth_redirect_uri = Some(next.clone());
         assert_eq!(registered_redirect_uri(&session, &app), next);
+
+        let loopback = url::Url::parse("http://127.0.0.1:41000/callback").unwrap();
+        session.oauth_redirect_uri = Some(registration_redirect_uri(&loopback));
+        assert_eq!(
+            registered_redirect_uri(&session, &loopback),
+            url::Url::parse("http://127.0.0.1/callback").unwrap()
+        );
+        session.oauth_redirect_uri = Some(next.clone());
 
         let mut refreshed = session.clone();
         refreshed.oauth_redirect_uri = None;
@@ -1033,6 +1075,9 @@ mod tests {
     #[tokio::test]
     async fn account_clients_decrypt_messages_from_all_devices() {
         let store = tempfile::tempdir().unwrap();
+        crate::store_encryption::account_key(store.path().to_str().unwrap())
+            .await
+            .unwrap();
         let client = build_account_client(
             matrix_sdk::Client::builder().homeserver_url("https://example.org"),
             store.path().to_str().unwrap(),

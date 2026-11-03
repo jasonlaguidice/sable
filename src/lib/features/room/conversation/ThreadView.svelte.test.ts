@@ -45,6 +45,7 @@ function image(eventId: string, filename: string): TimelineItemView {
       filename,
       caption: null,
       source: `mxc://example.org/${filename}`,
+      external_url: null,
       mime: 'image/png',
       width: 800,
       height: 600,
@@ -67,6 +68,7 @@ function image(eventId: string, filename: string): TimelineItemView {
     mention: 'none',
     forwarded: null,
     forum_title: null,
+    shield: null,
   });
 }
 
@@ -96,8 +98,7 @@ test('the header keeps a spoiler-safe topic visible', async () => {
     kind: 'message',
     body: 'Release secret',
     html: 'Release <span data-mx-spoiler>secret</span>',
-    emote: false,
-    notice: false,
+    msgtype: 'text',
     edited: false,
     jumbo: null,
   };
@@ -113,6 +114,21 @@ test('the header keeps a spoiler-safe topic visible', async () => {
   expect(await screen.findByRole('heading', { name: 'Release [Spoiler]' })).toBeVisible();
   expect(screen.getByRole('button', { name: 'Back to conversation' })).toBeVisible();
   expect(screen.getByRole('button', { name: 'Jump to original message' })).toBeVisible();
+});
+
+test('the header shows the post title of a forum topic', async () => {
+  const root = image('$root', 'first.png');
+  root.forum_title = 'Release notes';
+  vi.spyOn(RoomTimeline.prototype, 'startThread').mockImplementation(function (this: RoomTimeline) {
+    this.items = [root];
+    this.hasSnapshot = true;
+    return Promise.resolve();
+  });
+  vi.spyOn(RoomTimeline.prototype, 'stop').mockResolvedValue();
+  render(ThreadViewHarness, {
+    panel: { roomId: '!room:example.org', rootEventId: '$root', onClose: () => {} },
+  });
+  expect(await screen.findByRole('heading', { name: 'Release notes' })).toBeVisible();
 });
 
 test('a linked reply missing from the thread opens on its context', async () => {
@@ -257,8 +273,7 @@ test.each([false, true])(
       kind: 'message',
       body: 'Read-only discussion',
       html: 'Read-only discussion',
-      emote: false,
-      notice: false,
+      msgtype: 'text',
       edited: false,
       jumbo: null,
     };

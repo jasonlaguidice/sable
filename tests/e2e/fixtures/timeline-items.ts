@@ -20,8 +20,7 @@ export function timelineItem(id: string, body: string): TimelineItemView {
       kind: 'message',
       body,
       html: body,
-      emote: false,
-      notice: false,
+      msgtype: 'text',
       edited: false,
       jumbo: null,
     },
@@ -38,6 +37,7 @@ export function timelineItem(id: string, body: string): TimelineItemView {
     mention: 'none',
     forwarded: null,
     forum_title: null,
+    shield: null,
   });
 }
 
@@ -69,6 +69,7 @@ export function timelineImage(id: string): TimelineItemView {
       caption: null,
       html: null,
       source: 'mxc://example.test/history-image',
+      external_url: null,
       mime: 'image/png',
       size: null,
       blurhash: null,
@@ -111,6 +112,7 @@ export function timelineWideImageWithoutDimensions(id: string): TimelineItemView
       caption: null,
       html: null,
       source: JSON.stringify({ Plain: 'mxc://example.test/wide-history-image' }),
+      external_url: null,
       mime: 'image/png',
       size: null,
       blurhash: null,

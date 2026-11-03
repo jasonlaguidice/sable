@@ -7,6 +7,7 @@ mod accounts;
 pub mod api;
 mod attachments;
 mod auth;
+pub mod binding;
 mod bookmarks;
 mod bot_commands;
 mod calendar;
@@ -15,6 +16,7 @@ mod cosmetics;
 #[cfg(not(target_family = "wasm"))]
 mod credentials;
 mod delayed_events;
+mod encryption_details;
 mod errors;
 mod gestures;
 pub use errors::CoreError;
@@ -30,6 +32,7 @@ mod media_health;
 mod member_look;
 mod messages;
 pub mod notifications;
+mod oauth_metadata;
 mod outgoing;
 mod pack_edits;
 mod password_reset;
@@ -59,20 +62,24 @@ mod schedule_encryption;
 mod scheduled;
 mod sealed_account_data;
 pub mod search;
+#[cfg(not(target_family = "wasm"))]
+pub mod secrets;
 pub mod session;
 mod space_parents;
 pub mod spaces;
 pub mod store;
 mod store_disposal;
+#[cfg(not(target_family = "wasm"))]
+mod store_encryption;
 mod subscriptions;
 mod sync_support;
+#[cfg(test)]
+mod test_support;
 mod thread_receipts;
 mod timeline_overlay;
 mod timelines;
 pub mod tls;
 mod utd;
-#[cfg(not(target_family = "wasm"))]
-pub mod v1_migration;
 mod verification;
 pub mod view;
 mod watchers;
@@ -110,7 +117,7 @@ pub(crate) type Task = AbortOnDrop<()>;
 
 /// Lets pushes and pusher upkeep use the clients of the core that owns their store.
 #[cfg(not(target_family = "wasm"))]
-static CORES: std::sync::Mutex<Vec<std::sync::Weak<Core>>> = std::sync::Mutex::new(Vec::new());
+static CORES: parking_lot::Mutex<Vec<std::sync::Weak<Core>>> = parking_lot::Mutex::new(Vec::new());
 
 /// Owns every piece of Matrix state. A carrier only moves `Command`s in and
 /// `CoreEvent`s out.
@@ -121,23 +128,20 @@ pub struct Core {
     events: mpsc::UnboundedSender<CoreEvent>,
     next_subscription: AtomicU32,
     next_log_id: AtomicU64,
-    next_timeline_access: AtomicU64,
     next_registration_attempt: AtomicU64,
     session_generation: AtomicU64,
     account_locked: AtomicBool,
     session_attempt_generation: AtomicU64,
     session_activation_lock: Mutex<()>,
     session_store_lock: Mutex<()>,
-    #[cfg(not(target_family = "wasm"))]
-    v1_migration: Mutex<Option<v1_migration::Import>>,
     credential_writers: Mutex<HashMap<String, u64>>,
     next_credential_writer: AtomicU64,
     account_clients: Mutex<HashMap<String, matrix_sdk::Client>>,
-    session_handlers: std::sync::Mutex<Vec<matrix_sdk::event_handler::EventHandlerDropGuard>>,
-    probed_pinned_rooms: std::sync::Mutex<
+    session_handlers: parking_lot::Mutex<Vec<matrix_sdk::event_handler::EventHandlerDropGuard>>,
+    probed_pinned_rooms: parking_lot::Mutex<
         HashMap<matrix_sdk::ruma::OwnedRoomId, Vec<matrix_sdk::ruma::OwnedEventId>>,
     >,
-    pinned_caches: std::sync::Mutex<
+    pinned_caches: parking_lot::Mutex<
         HashMap<
             matrix_sdk::ruma::OwnedRoomId,
             (
@@ -146,14 +150,14 @@ pub struct Core {
             ),
         >,
     >,
-    cosmetics: std::sync::Mutex<cosmetics::CosmeticsCache>,
-    cosmetics_fetches: std::sync::Mutex<HashMap<matrix_sdk::ruma::OwnedRoomId, Arc<Mutex<()>>>>,
-    probed_state: std::sync::Mutex<probed_state::ProbedState>,
-    recent_state: std::sync::Mutex<probed_state::RecentState>,
-    media_health: std::sync::Mutex<media_health::MediaHealth>,
+    cosmetics: parking_lot::Mutex<cosmetics::CosmeticsCache>,
+    cosmetics_fetches: parking_lot::Mutex<HashMap<matrix_sdk::ruma::OwnedRoomId, Arc<Mutex<()>>>>,
+    probed_state: parking_lot::Mutex<probed_state::ProbedState>,
+    recent_state: parking_lot::Mutex<probed_state::RecentState>,
+    media_health: parking_lot::Mutex<media_health::MediaHealth>,
     media_downloads: tokio::sync::Semaphore,
     key_backup_downloads: tokio::sync::Semaphore,
-    key_backup_download: std::sync::Mutex<Option<protocol::KeyBackupDownloadView>>,
+    key_backup_download: parking_lot::Mutex<Option<protocol::KeyBackupDownloadView>>,
     notification_routes: Mutex<HashMap<String, watchers::NotificationRoute>>,
     session_swap_lock: Mutex<()>,
     restore_lock: Mutex<()>,
@@ -164,18 +168,18 @@ pub struct Core {
     pending_registration: Mutex<Option<registration::PendingRegistration>>,
     qr_flow: Mutex<Option<qr_login::QrFlow>>,
     pending_identity_reset: Mutex<Option<verification::PendingIdentityReset>>,
-    session_tasks: std::sync::Mutex<Vec<Task>>,
+    session_tasks: parking_lot::Mutex<Vec<Task>>,
     subscriptions: Mutex<HashMap<SubscriptionId, Subscription>>,
     room_subscriptions: Mutex<std::collections::BTreeSet<OwnedRoomId>>,
-    warm_rooms: std::sync::Mutex<std::collections::VecDeque<OwnedRoomId>>,
+    warm_rooms: parking_lot::Mutex<std::collections::VecDeque<OwnedRoomId>>,
     account_data_lock: Mutex<()>,
     inbox_lock: Mutex<()>,
     account_data_types: Mutex<std::collections::BTreeSet<String>>,
     pack_cache: Mutex<image_packs::PackCache>,
     calendars: Mutex<HashMap<OwnedRoomId, calendar::RoomCalendar>>,
     push_rules: Mutex<Option<Arc<push_rules::PushRules>>>,
-    timelines: Mutex<HashMap<OwnedRoomId, CachedTimeline>>,
-    thread_timelines: Mutex<HashMap<ThreadKey, CachedTimeline>>,
+    timelines: Mutex<hashlink::LinkedHashMap<OwnedRoomId, CachedTimeline>>,
+    thread_timelines: Mutex<hashlink::LruCache<ThreadKey, CachedTimeline>>,
     notification_content: AtomicBool,
     notification_encrypted_content: AtomicBool,
     notification_sounds: AtomicBool,
@@ -193,13 +197,13 @@ pub struct Core {
     activity_lock: Mutex<()>,
     stores_open: watch::Sender<bool>,
     server_search_enabled: AtomicBool,
-    read_room: std::sync::Mutex<Option<OwnedRoomId>>,
+    read_room: parking_lot::Mutex<Option<OwnedRoomId>>,
     search_index: Mutex<search::MessageIndex>,
     search_crawl: Mutex<search::CrawlProgress>,
     server_search: Mutex<search::ServerSearch>,
     foreground_paginations: AtomicU32,
     call_sessions: Mutex<HashMap<protocol::CallSessionId, CallSession>>,
-    desired_presence: std::sync::Mutex<protocol::PresenceView>,
+    desired_presence: parking_lot::Mutex<protocol::PresenceView>,
 }
 
 struct CallSession {
@@ -230,32 +234,28 @@ type ThreadKey = (OwnedRoomId, OwnedEventId);
 struct CachedTimeline {
     timeline: Arc<Timeline>,
     hidden_events: bool,
-    last_access: u64,
 }
 
-enum PendingLogin {
-    Oidc(
-        String,
-        String,
-        String,
-        Url,
-        matrix_sdk::Client,
-        Option<session::PersistedAccount>,
-    ),
-    Sso(
-        String,
-        String,
-        String,
-        Url,
-        matrix_sdk::Client,
-        Option<session::PersistedAccount>,
-    ),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoginMethod {
+    Oidc,
+    Sso,
+}
+
+struct PendingLogin {
+    method: LoginMethod,
+    account_id: String,
+    account_store_id: String,
+    homeserver: String,
+    redirect_uri: Url,
+    client: matrix_sdk::Client,
+    reauth: Option<session::PersistedAccount>,
 }
 
 struct Subscription {
     tasks: Vec<Task>,
     timeline: Option<Arc<Timeline>>,
-    overlay: Option<Arc<std::sync::Mutex<timeline_overlay::TimelineOverlay>>>,
+    overlay: Option<Arc<parking_lot::Mutex<timeline_overlay::TimelineOverlay>>>,
     thread_root: Option<OwnedEventId>,
     kind: SubscriptionKind,
 }
@@ -310,31 +310,28 @@ impl Core {
             activity_lock: Mutex::new(()),
             stores_open: watch::Sender::new(true),
             server_search_enabled: AtomicBool::new(true),
-            read_room: std::sync::Mutex::new(None),
+            read_room: parking_lot::Mutex::new(None),
             next_subscription: AtomicU32::new(1),
             foreground_paginations: AtomicU32::new(0),
             next_log_id: AtomicU64::new(1),
-            next_timeline_access: AtomicU64::new(1),
             next_registration_attempt: AtomicU64::new(1),
             session_generation: AtomicU64::new(1),
             key_backup_downloads: tokio::sync::Semaphore::new(1),
-            key_backup_download: std::sync::Mutex::new(None),
+            key_backup_download: parking_lot::Mutex::new(None),
             session_attempt_generation: AtomicU64::new(1),
             session_activation_lock: Mutex::new(()),
             session_store_lock: Mutex::new(()),
-            #[cfg(not(target_family = "wasm"))]
-            v1_migration: Mutex::new(None),
             credential_writers: Mutex::new(HashMap::new()),
             next_credential_writer: AtomicU64::new(1),
             account_clients: Mutex::new(HashMap::new()),
-            session_handlers: std::sync::Mutex::new(Vec::new()),
-            probed_pinned_rooms: std::sync::Mutex::new(HashMap::new()),
-            pinned_caches: std::sync::Mutex::new(HashMap::new()),
-            cosmetics: std::sync::Mutex::new(cosmetics::CosmeticsCache::default()),
-            cosmetics_fetches: std::sync::Mutex::new(HashMap::new()),
-            probed_state: std::sync::Mutex::new(probed_state::ProbedState::default()),
-            recent_state: std::sync::Mutex::new(probed_state::RecentState::default()),
-            media_health: std::sync::Mutex::new(media_health::MediaHealth::default()),
+            session_handlers: parking_lot::Mutex::new(Vec::new()),
+            probed_pinned_rooms: parking_lot::Mutex::new(HashMap::new()),
+            pinned_caches: parking_lot::Mutex::new(HashMap::new()),
+            cosmetics: parking_lot::Mutex::new(cosmetics::CosmeticsCache::default()),
+            cosmetics_fetches: parking_lot::Mutex::new(HashMap::new()),
+            probed_state: parking_lot::Mutex::new(probed_state::ProbedState::default()),
+            recent_state: parking_lot::Mutex::new(probed_state::RecentState::default()),
+            media_health: parking_lot::Mutex::new(media_health::MediaHealth::default()),
             media_downloads: tokio::sync::Semaphore::new(media::MAX_MEDIA_DOWNLOADS),
             notification_routes: Mutex::new(HashMap::new()),
             session_swap_lock: Mutex::new(()),
@@ -346,29 +343,28 @@ impl Core {
             pending_registration: Mutex::new(None),
             qr_flow: Mutex::new(None),
             pending_identity_reset: Mutex::new(None),
-            session_tasks: std::sync::Mutex::new(Vec::new()),
+            session_tasks: parking_lot::Mutex::new(Vec::new()),
             subscriptions: Mutex::new(HashMap::new()),
             room_subscriptions: Mutex::new(std::collections::BTreeSet::new()),
-            warm_rooms: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            warm_rooms: parking_lot::Mutex::new(std::collections::VecDeque::new()),
             account_data_lock: Mutex::new(()),
             inbox_lock: Mutex::new(()),
             account_data_types: Mutex::new(std::collections::BTreeSet::new()),
             pack_cache: Mutex::new(image_packs::PackCache::default()),
             calendars: Mutex::new(HashMap::new()),
             push_rules: Mutex::new(None),
-            timelines: Mutex::new(HashMap::new()),
-            thread_timelines: Mutex::new(HashMap::new()),
+            timelines: Mutex::new(hashlink::LinkedHashMap::new()),
+            thread_timelines: Mutex::new(hashlink::LruCache::new(
+                timelines::MAX_CACHED_THREAD_TIMELINES,
+            )),
             search_index: Mutex::new(search::MessageIndex::new()),
             search_crawl: Mutex::new(search::CrawlProgress::default()),
             server_search: Mutex::new(search::ServerSearch::default()),
             call_sessions: Mutex::new(HashMap::new()),
-            desired_presence: std::sync::Mutex::new(protocol::PresenceView::Online),
+            desired_presence: parking_lot::Mutex::new(protocol::PresenceView::Online),
         });
         #[cfg(not(target_family = "wasm"))]
-        CORES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(Arc::downgrade(&core));
+        CORES.lock().push(Arc::downgrade(&core));
         #[cfg(not(target_family = "wasm"))]
         notifications::evict_push_cache(std::path::Path::new(&core.store_id));
         (core, rx)
@@ -378,9 +374,7 @@ impl Core {
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn owning(base_store: &std::path::Path) -> Option<Arc<Self>> {
         let wanted = std::fs::canonicalize(base_store).unwrap_or_else(|_| base_store.into());
-        let mut cores = CORES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cores = CORES.lock();
         cores.retain(|core| core.strong_count() > 0);
         cores
             .iter()
@@ -421,19 +415,12 @@ impl Core {
     }
 
     pub(crate) fn set_read_room(&self, room_id: Option<OwnedRoomId>) {
-        *self
-            .read_room
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = room_id;
+        *self.read_room.lock() = room_id;
     }
 
     #[must_use]
     pub(crate) fn is_read_room(&self, room_id: &RoomId) -> bool {
-        self.read_room
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_deref()
-            == Some(room_id)
+        self.read_room.lock().as_deref() == Some(room_id)
     }
 
     /// No carrier means no UI, and syncing continues, so a drop is not an error.
@@ -443,10 +430,7 @@ impl Core {
 
     /// Session tasks must outlive their spawn call. Dropping `Task` aborts it.
     pub(crate) fn track_session_task(&self, task: Task) {
-        self.session_tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(task);
+        self.session_tasks.lock().push(task);
     }
 
     pub(crate) fn track_session_handler(
@@ -456,7 +440,6 @@ impl Core {
     ) {
         self.session_handlers
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(client.event_handler_drop_guard(handle));
     }
 
@@ -541,10 +524,8 @@ impl Core {
             .cloned()
             .collect();
         clients.extend(self.client().await.ok());
-        if let Some(PendingLogin::Oidc(.., client, _) | PendingLogin::Sso(.., client, _)) =
-            self.pending_login.lock().await.as_ref()
-        {
-            clients.push(client.clone());
+        if let Some(pending) = self.pending_login.lock().await.as_ref() {
+            clients.push(pending.client.clone());
         }
         clients.extend(
             self.pending_registration
@@ -621,10 +602,6 @@ impl Core {
         SubscriptionId(self.next_subscription.fetch_add(1, Ordering::Relaxed))
     }
 
-    pub(crate) fn next_timeline_access(&self) -> u64 {
-        self.next_timeline_access.fetch_add(1, Ordering::Relaxed)
-    }
-
     pub(crate) async fn accounts(&self) -> Result<AccountRegistry, RpcError> {
         let mut accounts = self.accounts.lock().await;
         if let Some(accounts) = accounts.as_ref() {
@@ -685,7 +662,7 @@ impl Core {
         &self,
         store_id: &str,
         homeserver: &str,
-    ) -> Result<matrix_sdk::Client, matrix_sdk::ClientBuildError> {
+    ) -> Result<matrix_sdk::Client, session::BuildError> {
         let resolved = self
             .discovered_homeservers
             .lock()
@@ -1258,49 +1235,3 @@ mod live_member_tests;
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod sdk_verification_tests;
-
-#[cfg(test)]
-mod live_tests {
-    use super::*;
-    use crate::protocol::RpcError;
-
-    #[tokio::test]
-    #[ignore = "hits matrix.org"]
-    async fn discovers_a_real_homeserver() {
-        let (core, _rx) = Core::new(
-            "sable-next-discover",
-            Box::new(store::MemorySessionStore::default()),
-        );
-        let homeserver = core
-            .run(api::auth::DiscoverHomeserverParams {
-                server_name: "matrix.org".into(),
-            })
-            .await
-            .expect("discovery should succeed");
-
-        assert!(homeserver.contains("matrix.org"), "got {homeserver}");
-    }
-
-    #[tokio::test]
-    #[ignore = "hits matrix.org"]
-    async fn rejects_bad_credentials() {
-        let dir = std::env::temp_dir().join("sable-next-badlogin");
-        let (core, _rx) = Core::new(
-            dir.to_string_lossy().into_owned(),
-            Box::new(store::MemorySessionStore::default()),
-        );
-        let error = core
-            .run(api::auth::LoginParams {
-                homeserver: "https://matrix.org".into(),
-                identifier: crate::api::auth::LoginIdentifier::User {
-                    user: "sable-next-does-not-exist".into(),
-                },
-                password: "definitely-wrong".into(),
-                reauth_account_id: None,
-            })
-            .await
-            .expect_err("login should fail");
-
-        assert!(matches!(error, RpcError::Denied), "got {error:?}");
-    }
-}

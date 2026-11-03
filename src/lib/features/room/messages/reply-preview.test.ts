@@ -9,6 +9,7 @@ const video: TimelineItemContentView = {
   filename: 'clip.mp4',
   caption: null,
   source: '{}',
+  external_url: null,
   mime: 'video/mp4',
   width: null,
   height: null,
@@ -43,8 +44,7 @@ test.each([
       kind: 'message',
       body,
       html,
-      emote: false,
-      notice: false,
+      msgtype: 'text',
       edited: false,
       jumbo: null,
     })
@@ -64,6 +64,7 @@ test('every renderable message kind yields a preview', () => {
       filename: 'voice.ogg',
       caption: null,
       source: '{}',
+      external_url: null,
       mime: null,
       duration_ms: null,
       waveform: null,
@@ -78,6 +79,7 @@ test('every renderable message kind yields a preview', () => {
       caption: null,
       html: null,
       source: '{}',
+      external_url: null,
       mime: null,
       size: null,
     })
@@ -115,8 +117,7 @@ test('a spoiler stays hidden in the preview', () => {
       kind: 'message',
       body: 'look ||secret|| here',
       html: 'look <span data-mx-spoiler="">sec<b>ret</b></span> here &amp; there',
-      emote: false,
-      notice: false,
+      msgtype: 'text',
       edited: false,
       jumbo: null,
     })

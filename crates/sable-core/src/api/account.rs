@@ -10,7 +10,7 @@ use super::{Handler, Json};
 use crate::media::mxc_uri;
 use crate::profile_overrides::OverrideEdit;
 use crate::profiles::profile_view;
-use crate::protocol::{BookmarkView, RpcError, FieldEdit, InviteTriageView, MediaPreviewConfigView, MutualRoomView, PresenceView, ProfileOverridesView, ProfileView, SealedAccountDataView, UserDirectoryEntryView};
+use crate::protocol::{BookmarkView, RpcError, FieldEdit, InviteTriageView, MediaPreviewConfigView, MediaPreviewsView, MutualRoomView, PresenceView, ProfileOverridesView, ProfileView, SealedAccountDataView, UserDirectoryEntryView};
 use crate::{Core, ResultExt, presence};
 
 domain! {
@@ -42,6 +42,9 @@ domain! {
     set_bookmark,
     media_preview_config,
     set_media_preview_config,
+    set_room_media_previews,
+    dm_spaces,
+    set_dm_spaces,
     profile_overrides,
     set_profile_override,
 }
@@ -221,6 +224,10 @@ impl Handler for SetDataParams {
     type Ok = ();
 
     async fn run(self, core: &Arc<Core>) -> Result<(), RpcError> {
+        // Server-managed since MSC4010.
+        if matches!(self.event_type.as_str(), "m.push_rules" | "m.fully_read") {
+            return Err(RpcError::Unsupported);
+        }
         core.set_account_data(&self.event_type, &self.content).await
     }
 }
@@ -615,7 +622,7 @@ impl Handler for SetPresenceParams {
         client
             .set_presence(presence::state(self.presence), self.status_message, true)
             .await
-            .or_failed(core, "set_presence")?;
+            .map_err(|error| core.room_error("set_presence", error))?;
 
         if let Some(user_id) = client.user_id() {
             core.fetch_presence(vec![user_id.to_owned()]).await;
@@ -697,6 +704,57 @@ impl Handler for SetInviteDismissedParams {
     }
 }
 
+#[derive(Debug, Serialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+pub struct DmSpaceLink {
+    pub room_id: String,
+    pub space_ids: Vec<String>,
+}
+
+fn dm_space_links(
+    links: std::collections::BTreeMap<OwnedRoomId, Vec<OwnedRoomId>>,
+) -> Vec<DmSpaceLink> {
+    links
+        .into_iter()
+        .map(|(room_id, space_ids)| DmSpaceLink {
+            room_id: room_id.into(),
+            space_ids: room_id_strings(space_ids),
+        })
+        .collect()
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
+pub struct DmSpacesParams {}
+
+impl Handler for DmSpacesParams {
+    type Ok = Vec<DmSpaceLink>;
+
+    async fn run(self, core: &Arc<Core>) -> Result<Vec<DmSpaceLink>, RpcError> {
+        Ok(dm_space_links(core.dm_spaces().await?))
+    }
+}
+
+/// An empty `space_ids` takes the chat out of every space.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
+pub struct SetDmSpacesParams {
+    #[cfg_attr(feature = "typegen", specta(type = String))]
+    pub room_id: OwnedRoomId,
+    #[cfg_attr(feature = "typegen", specta(type = Vec<String>))]
+    pub space_ids: Vec<OwnedRoomId>,
+}
+
+impl Handler for SetDmSpacesParams {
+    type Ok = Vec<DmSpaceLink>;
+
+    async fn run(self, core: &Arc<Core>) -> Result<Vec<DmSpaceLink>, RpcError> {
+        Ok(dm_space_links(
+            core.set_dm_spaces(self.room_id, self.space_ids).await?,
+        ))
+    }
+}
+
 fn room_id_strings(room_ids: Vec<OwnedRoomId>) -> Vec<String> {
     room_ids.into_iter().map(String::from).collect()
 }
@@ -764,6 +822,24 @@ impl Handler for SetMediaPreviewConfigParams {
 
     async fn run(self, core: &Arc<Core>) -> Result<MediaPreviewConfigView, RpcError> {
         core.set_media_preview_settings(self).await
+    }
+}
+
+/// `None` drops the room's own value so the account's applies.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
+pub struct SetRoomMediaPreviewsParams {
+    #[cfg_attr(feature = "typegen", specta(type = String))]
+    pub room_id: OwnedRoomId,
+    pub media_previews: Option<MediaPreviewsView>,
+}
+
+impl Handler for SetRoomMediaPreviewsParams {
+    type Ok = MediaPreviewConfigView;
+
+    async fn run(self, core: &Arc<Core>) -> Result<MediaPreviewConfigView, RpcError> {
+        core.set_room_media_previews(&self.room_id, self.media_previews)
+            .await
     }
 }
 

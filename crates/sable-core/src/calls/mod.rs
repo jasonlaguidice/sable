@@ -1,3 +1,5 @@
+mod content;
+mod discover;
 mod invite_service;
 mod invites;
 mod keys;
@@ -72,10 +74,10 @@ mod transport_discovery {
     }
 
     #[request]
-    pub struct Request {}
+    pub(super) struct Request {}
 
     #[response]
-    pub struct Response {
+    pub(super) struct Response {
         #[serde(default)]
         pub transports: Vec<ruma::api::client::rtc::RtcTransport>,
         #[serde(default)]
@@ -140,11 +142,15 @@ fn pick_focus(
         .or_else(|| configured.filter(|url| !url.trim().is_empty()))
 }
 
+#[expect(
+    deprecated,
+    reason = "calls still get their token from the JWT service of the earlier MSC4195"
+)]
 fn livekit_service_urls(transports: Vec<RtcTransport>) -> Vec<String> {
     transports
         .into_iter()
         .filter_map(|transport| match transport {
-            RtcTransport::LiveKit(livekit) => Some(livekit.service_url),
+            RtcTransport::LiveKit(livekit) => livekit.service_url,
             _ => None,
         })
         .filter(|url| !url.trim().is_empty())
@@ -575,18 +581,17 @@ impl Core {
                         .is_empty();
             }
         }
+        let member_type = if room.encryption_state().is_encrypted() {
+            "m.room.encrypted"
+        } else if stable {
+            "m.rtc.member"
+        } else {
+            membership::RTC_MEMBER_EVENT_TYPE
+        };
         let can_join = can_join_call(
             state_allowed,
             sticky_available,
-            levels.user_can_send_message(
-                &user_id,
-                if stable {
-                    "m.rtc.member"
-                } else {
-                    membership::RTC_MEMBER_EVENT_TYPE
-                }
-                .into(),
-            ),
+            levels.user_can_send_message(&user_id, member_type.into()),
         );
 
         Ok(CallSupportView {
@@ -944,8 +949,10 @@ impl Core {
             let result = self.send_left_membership(call, slot_closed).await;
             if result.is_ok()
                 && let Ok(client) = self.client().await
+                && let Err(error) =
+                    delayed_events::update(&client, delay_id, UpdateAction::Cancel).await
             {
-                let _ = delayed_events::update(&client, delay_id, UpdateAction::Cancel).await;
+                tracing::debug!("could not cancel the delayed leave: {error}");
             }
             return result;
         }

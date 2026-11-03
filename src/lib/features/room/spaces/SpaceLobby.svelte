@@ -77,7 +77,7 @@
   import FormattedBody from '../messages/FormattedBody.svelte';
   import { splitVia } from '#lib/rooms/join-address.js';
   import type { MatrixLink } from '#lib/rooms/matrix-link.js';
-  import { topicHtml } from '../topic-html';
+  import { topicToHtml } from '#lib/model/model.js';
   import type { AddExistingKind } from './add-existing';
   import LeaveRoomDialog from '../LeaveRoomDialog.svelte';
   import LobbyRoomPlaceholder from './LobbyRoomPlaceholder.svelte';
@@ -190,7 +190,8 @@
           section.rooms.length > 0 ||
           !section.loaded ||
           section.failed ||
-          (section.space !== null && canManageIn(section.parent_id))
+          (section.space !== null &&
+            (canManageIn(section.parent_id) || !joinedIds.has(section.parent_id)))
       );
   });
   let moveTargets = $derived(
@@ -435,7 +436,9 @@
     joining.add(child.room_id);
     joinErrors.delete(child.room_id);
     try {
-      return await attemptJoin(child, via, parentId, action);
+      const joined = await attemptJoin(child, via, parentId, action);
+      if (joined && child.is_space) hierarchy.retry(child.room_id);
+      return joined;
     } finally {
       joining.delete(child.room_id);
     }
@@ -932,7 +935,9 @@
     {/if}
     <div class="topic-full" {@attach scrollHint}>
       <FormattedBody
-        html={topicHtml((topicRoom ? topicRoom.topic : space?.topic) ?? '')}
+        html={topicRoom
+          ? topicToHtml(topicRoom.topic ?? '')
+          : (space?.topic_html ?? topicToHtml(space?.topic ?? ''))}
         onMatrixLink={openTopicLink}
       />
     </div>

@@ -25,10 +25,11 @@
     provideRoomScopes,
     RoomScopes,
   } from '#lib/features/room/messages/message-scope.svelte.js';
-  import { contextSearchPath } from '#lib/features/room/room-navigation.js';
+  import { backToRoomList, contextSearchPath } from '#lib/features/room/room-navigation.js';
   import { MESSAGE_SEARCH_FIELD_ID } from '#lib/features/search/message-search.svelte.js';
   import { InviteActions } from '#lib/rooms/invites.svelte.js';
   import { dismissedInvites } from '#lib/rooms/dismissed-invites.svelte.js';
+  import { dmSpaces } from '#lib/rooms/dm-spaces.svelte.js';
   import { profileOverrides } from '#lib/profile/profile-overrides.svelte.js';
   import { supporter } from '#lib/supporter/supporter.svelte.js';
   import { PresenceStore, providePresenceStore } from '#lib/rooms/presence.svelte.js';
@@ -46,7 +47,7 @@
   import {
     alertsNatively,
     forgetLeftNativeConversations,
-    setNativeEncryptedContentAllowed,
+    setNativeNotificationPolicy,
     watchNativePushTokens,
     watchNativeNotificationActions,
     watchNativeNotificationClicks,
@@ -57,7 +58,6 @@
   import { windowActivity } from '#lib/platform/window-activity.js';
   import { setUnreadBadge } from '#lib/platform/badge.js';
   import { keepStorage } from '#lib/platform/persistent-storage.js';
-  import { closeWindow, quitApp } from '#lib/platform/window-decorations.js';
   import { electronBridge, type ScreenShareCandidate } from '#lib/platform/electron.js';
   import { type FaviconState, faviconState, setFavicon } from '#lib/ui/favicon.js';
   import idleFavicon from '#lib/assets/favicon.png';
@@ -165,6 +165,10 @@
     roomName: (roomId) => roomList.byId(roomId)?.name,
   });
   provideCallSession(callSession);
+  $effect(() => {
+    void core.accountRevision;
+    return () => void callSession.leave();
+  });
   let screenSharePick = $state.raw<{
     sources: ScreenShareCandidate[];
     settle: (id: string | null) => void;
@@ -509,16 +513,16 @@
         console.warn('[sable notifications] enabled setting not applied', error);
       });
 
-    void setNativeEncryptedContentAllowed(
-      preferences.notificationContent && preferences.notificationEncryptedContent,
-      preferences.notificationContent,
-      preferences.systemNotifications,
-      preferences.notificationSounds,
-      preferences.notifyOnce,
-      preferences.clearNotificationsOnRead,
-      readReceiptIsPrivate(),
-      quietWhenActiveElsewhere
-    ).catch((error: unknown) => {
+    void setNativeNotificationPolicy({
+      enabled: preferences.systemNotifications,
+      content: preferences.notificationContent,
+      encryptedContent: preferences.notificationContent && preferences.notificationEncryptedContent,
+      sounds: preferences.notificationSounds,
+      notifyOnce: preferences.notifyOnce,
+      clearOnRead: preferences.clearNotificationsOnRead,
+      privateReceipts: readReceiptIsPrivate(),
+      quietWhenActiveElsewhere,
+    }).catch((error: unknown) => {
       console.debug('[sable notifications] native content policy not applied', error);
     });
 
@@ -608,6 +612,7 @@
     void core.accountRevision;
     void pushDeviceName;
     void preferences.richPushPayloads;
+    void preferences.pushEmbeddedServerUrl;
     if (core.status !== 'ready') return;
     void unregisterVoipPusher(core);
 
@@ -904,6 +909,7 @@
     notifications.start(core, openNotification);
     presence.start(core);
     dismissedInvites.start(core);
+    dmSpaces.start(core);
     mediaPreviewSettings.start(core);
     profileOverrides.start(core);
     supporter.start(core);
@@ -913,6 +919,7 @@
       notifications.stop();
       presence.stop();
       dismissedInvites.stop();
+      dmSpaces.stop();
       mediaPreviewSettings.stop();
       profileOverrides.stop();
       supporter.stop();
@@ -1126,12 +1133,6 @@
       'app.openSettings': () => {
         void goto(resolve('/(app)/settings'));
       },
-      'app.closeWindow': () => {
-        void closeWindow();
-      },
-      'app.quit': () => {
-        void quitApp();
-      },
       'navigation.previousRoom': () => {
         const target = conversationAtOffset(openConversation, -1);
         if (target) jumpTo(target);
@@ -1151,6 +1152,9 @@
       },
       'room.markAllRead': () => {
         markRoomsRead(roomList.rooms, core.rpc.timeline, readReceiptIsPrivate());
+      },
+      'room.close': () => {
+        if (openConversation) backToRoomList();
       },
       'navigation.nextUnread': () => {
         const target = unreadConversations(openConversation)[0];
@@ -1217,18 +1221,6 @@
           volumeOf={callVolumeOf}
           setVolume={(identity, volume, screen) =>
             callSession.setParticipantVolume(identity, volume, screen)}
-        />
-      {/await}
-    {/if}
-    {#if callSession.choosingScreenSource}
-      {@const monitors = callSession.choosingScreenSource}
-      {#await import('#lib/features/call/ScreenShareSourceDialog.svelte') then { default: ScreenShareSourceDialog }}
-        <ScreenShareSourceDialog
-          {monitors}
-          onShare={(source) => void callSession.shareScreenFrom(source)}
-          onCancel={() => {
-            callSession.choosingScreenSource = null;
-          }}
         />
       {/await}
     {/if}

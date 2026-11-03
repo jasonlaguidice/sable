@@ -557,8 +557,7 @@ test('a message the core sized as jumbo reads at that size', async () => {
       kind: 'message' as const,
       body: ':rotate:',
       html,
-      emote: false,
-      notice: false,
+      msgtype: 'text',
       edited: false,
       jumbo: 1,
     },
@@ -579,8 +578,7 @@ test('renders a link preview for every link in a message', async () => {
       kind: 'message',
       body: 'https://example.org/one https://example.org/two',
       html: '<a href="https://example.org/one">one</a> <a href="https://example.org/two">two</a>',
-      emote: false,
-      notice: false,
+      msgtype: 'text',
       edited: false,
       jumbo: null,
     },
@@ -599,6 +597,32 @@ test('renders a link preview for every link in a message', async () => {
   setPreference('urlPreviews', false);
 });
 
+test('a bridged attachment does not preview the link it came from', async () => {
+  setPreference('urlPreviews', true);
+  const base = imageItem();
+  const media: TimelineItemView = {
+    ...base,
+    content: {
+      ...(base.content as Extract<TimelineItemView['content'], { kind: 'image' }>),
+      caption: 'https://example.org/source https://example.org/other',
+      html: '<a href="https://example.org/source">source</a> <a href="https://example.org/other">other</a>',
+      external_url: 'https://example.org/source',
+    },
+  };
+  const instance = render(TimelineItemHarness, {
+    props: { core, item: { item: media, collapsed: false, encrypted: false } },
+  });
+  await vi.waitFor(() => {
+    expect(
+      [...document.querySelectorAll<HTMLAnchorElement>('.link-preview > a.link-preview-text')].map(
+        (link) => link.href
+      )
+    ).toEqual(['https://example.org/other']);
+  });
+  instance.unmount();
+  setPreference('urlPreviews', false);
+});
+
 test('a message whose embeds were removed renders none, bundled or found', async () => {
   setPreference('urlPreviews', true);
   const message: TimelineItemView = withRowFields({
@@ -607,8 +631,7 @@ test('a message whose embeds were removed renders none, bundled or found', async
       kind: 'message',
       body: 'https://example.org/one',
       html: '<a href="https://example.org/one">one</a>',
-      emote: false,
-      notice: false,
+      msgtype: 'text',
       edited: true,
       jumbo: null,
     },
@@ -648,8 +671,7 @@ test('whitelist-only entries preview only the selected links', async () => {
       kind: 'message' as const,
       body: 'https://example.org/allowed https://example.org/omitted',
       html: '<a href="https://example.org/allowed">allowed</a> <a href="https://example.org/omitted">omitted</a>',
-      emote: false,
-      notice: false,
+      msgtype: 'text' as const,
       edited: false,
       jumbo: null,
     },
@@ -675,7 +697,10 @@ test.each(['image', 'emote'] as const)('renders bundled previews on %s messages'
   const base = kind === 'image' ? imageItem() : item(false);
   const message = {
     ...base,
-    content: base.content.kind === 'message' ? { ...base.content, emote: true } : base.content,
+    content:
+      base.content.kind === 'message'
+        ? { ...base.content, msgtype: 'emote' as const }
+        : base.content,
     bundled_link_previews: [{ ...previewWhitelistEntry(url), title: 'Bundled preview' }],
   };
   const instance = render(TimelineItemHarness, {

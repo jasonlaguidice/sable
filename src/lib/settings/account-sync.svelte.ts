@@ -1,3 +1,5 @@
+import { on } from 'svelte/events';
+
 import type { CoreClient } from '#lib/core/client.svelte.js';
 
 import { readJson, removeLocalValue, writeJson } from '#lib/platform/local-json.js';
@@ -21,9 +23,9 @@ export interface SyncedDocument {
   debounceMs?: number;
   enabled?: () => boolean;
   snapshot: () => SyncedSnapshot;
-  adopt: (content: unknown) => boolean;
+  /** `firstSync` is true while no merge base exists yet, so local-only entries should survive the pull. */
+  adopt: (content: unknown, firstSync?: boolean) => boolean;
   merge?: (base: unknown, local: unknown, remote: unknown) => unknown;
-  legacy?: { eventType: string; convert: (content: unknown) => unknown };
 }
 
 interface DocumentState {
@@ -39,6 +41,10 @@ interface DocumentState {
 const DEFAULT_DEBOUNCE_MS = 2000;
 const BASE_KEY_PREFIX = 'sable-sync-base';
 
+function pageHidden(): boolean {
+  return globalThis.document.visibilityState === 'hidden';
+}
+
 function detach(snapshot: SyncedSnapshot): SyncedSnapshot {
   return { ...snapshot, content: $state.snapshot(snapshot.content) };
 }
@@ -51,6 +57,7 @@ export class AccountSync {
   #core: CoreClient | null = null;
   #generation = 0;
   #accountId: string | undefined;
+  #documents: readonly SyncedDocument[] = [];
   // eslint-disable-next-line svelte/prefer-svelte-reactivity -- not a render source
   readonly #states = new Map<string, DocumentState>();
 
@@ -63,6 +70,7 @@ export class AccountSync {
       this.#accountId = accountId;
     }
     this.#core = core;
+    this.#documents = documents;
 
     for (const document of documents) {
       const state = this.#stateFor(document.eventType);
@@ -88,9 +96,13 @@ export class AccountSync {
       if (document) void this.#pull(document, generation);
     });
     for (const document of documents) void this.#pull(document, generation);
+    const stopHidden = on(globalThis.document, 'visibilitychange', () => {
+      if (pageHidden()) this.#flush();
+    });
 
     return () => {
       stopEvents();
+      stopHidden();
       if (generation !== this.#generation) return;
 
       this.#generation += 1;
@@ -134,10 +146,21 @@ export class AccountSync {
     if (state.pending === null || fingerprint(state.pending.content) === state.remote) return;
 
     const generation = this.#generation;
-    state.timer = setTimeout(
-      () => void this.#upload(document, generation),
-      document.debounceMs ?? DEFAULT_DEBOUNCE_MS
-    );
+    if (pageHidden()) {
+      void this.#upload(document, generation);
+      return;
+    }
+    state.timer = setTimeout(() => {
+      state.timer = undefined;
+      void this.#upload(document, generation);
+    }, document.debounceMs ?? DEFAULT_DEBOUNCE_MS);
+  }
+
+  #flush(): void {
+    for (const document of this.#documents) {
+      const state = this.#states.get(document.eventType);
+      if (state?.timer !== undefined) this.#schedule(document, state);
+    }
   }
 
   async #pull(document: SyncedDocument, generation: number): Promise<void> {
@@ -147,7 +170,6 @@ export class AccountSync {
     const state = this.#stateFor(document.eventType);
     let content: unknown;
     let unsealed = false;
-    let migrated = false;
     try {
       if (document.sealed) {
         const sealed = await core.rpc.account.sealedData({ event_type: document.eventType });
@@ -163,14 +185,6 @@ export class AccountSync {
         unsealed = sealed.state === 'plain' && sealed.can_seal && sealed.content !== null;
       } else {
         content = await core.rpc.account.data({ event_type: document.eventType });
-        if (content === null && document.legacy) {
-          const legacy = await core.rpc.account.data({
-            event_type: document.legacy.eventType,
-          });
-          if (generation !== this.#generation) return;
-          content = document.legacy.convert(legacy);
-          migrated = content !== null;
-        }
       }
     } catch (error) {
       if (generation !== this.#generation) return;
@@ -196,7 +210,7 @@ export class AccountSync {
     }
 
     state.pulled = true;
-    if (!document.adopt(content)) {
+    if (!document.adopt(content, state.base === null)) {
       state.pending ??= detach(document.snapshot());
       this.#schedule(document, state);
       return;
@@ -205,7 +219,7 @@ export class AccountSync {
     const next = detach(document.snapshot());
     state.pending = next;
     this.#rebase(document, state, next.content);
-    state.remote = unsealed || migrated ? null : fingerprint(content ?? next.content);
+    state.remote = unsealed ? null : fingerprint(content ?? next.content);
     state.status = next.partial === true ? 'partial' : 'idle';
     this.lastSyncedAt = Date.now();
     this.#refresh();

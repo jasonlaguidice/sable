@@ -13,7 +13,6 @@ import { languageValues, SYSTEM_LANGUAGE } from '#lib/locales.js';
 import { readJson, writeJson } from '#lib/platform/local-json.js';
 import { customTitleBarDefault } from '#lib/platform/window-decorations.js';
 import type { BadgeNotificationMode } from '#lib/rooms/unread.js';
-import { readV1Preferences } from '#lib/migrations/v1/preferences.js';
 import { migrateSettings, SETTINGS_SCHEMA } from './migrations.js';
 
 export type { BadgeNotificationMode };
@@ -213,7 +212,6 @@ export interface Preferences {
   renderProfileColors: boolean;
   reducedMotion: boolean;
   pageZoom: number;
-  zoomShortcuts: boolean;
   textScale: number;
   highContrast: boolean;
   alwaysShowAltText: boolean;
@@ -265,6 +263,9 @@ export interface Preferences {
   captionPosition: CaptionPosition;
   usernameClick: UsernameClick;
   doubleTapReact: boolean;
+  messageSwipeAction: 'reply' | 'members';
+  showSingleReactionCount: boolean;
+  showAllTimestamps: boolean;
   showRoleTooltip: boolean;
   doubleTapReaction: string;
   hideTypingIndicators: boolean;
@@ -377,6 +378,8 @@ export interface Preferences {
   pushGatewayUrl: string;
   pushVapidKey: string;
   pushAppId: string;
+  /** Empty falls back to `unifiedPushEmbeddedServerUrl` in `config.json`. */
+  pushEmbeddedServerUrl: string;
 
   errorReporting: boolean;
   sessionReplay: boolean;
@@ -408,6 +411,8 @@ export interface Preferences {
   hardwareVideoAcceleration: boolean;
   smoothScrolling: boolean;
   webRtcIpPolicy: WebRtcIpPolicy;
+  launchAtLogin: boolean;
+  startMinimized: boolean;
 
   settingsSync: boolean;
   syncDrafts: boolean;
@@ -463,6 +468,7 @@ const ENUMS = {
   timeZone: timeZoneValues(),
   enterForNewline: ['adaptive', 'newline', 'send'],
   composerForm: ['short', 'adaptive', 'tall'],
+  messageSwipeAction: ['reply', 'members'],
   weekStart: ['sunday', 'monday', 'saturday'],
   gifProvider: ['default', 'klipy', 'tenor', 'giphy'],
   showRoomIcon: ['always', 'sometimes', 'collapsed', 'never'],
@@ -522,6 +528,7 @@ const FREE_TEXT = [
   'pushGatewayUrl',
   'pushVapidKey',
   'pushAppId',
+  'pushEmbeddedServerUrl',
 ] as const satisfies readonly (keyof Preferences)[];
 
 export type FreeTextPreference = (typeof FREE_TEXT)[number];
@@ -565,7 +572,6 @@ const DEFAULTS: Preferences = {
   renderProfileColors: true,
   reducedMotion: prefersReducedMotion(),
   pageZoom: 1,
-  zoomShortcuts: true,
   textScale: 1,
   highContrast: false,
   alwaysShowAltText: false,
@@ -617,6 +623,9 @@ const DEFAULTS: Preferences = {
   captionPosition: 'below',
   usernameClick: 'mention',
   doubleTapReact: true,
+  messageSwipeAction: 'reply',
+  showSingleReactionCount: true,
+  showAllTimestamps: false,
   showRoleTooltip: false,
   doubleTapReaction: '❤️',
   hideTypingIndicators: false,
@@ -722,12 +731,13 @@ const DEFAULTS: Preferences = {
   callScreenResolution: '720',
   callScreenBitrate: 'auto',
   callScreenFramerate: '30',
-  callScreenCodec: 'auto',
+  callScreenCodec: 'h264',
   callSimulcast: true,
 
   pushGatewayUrl: '',
   pushVapidKey: '',
   pushAppId: '',
+  pushEmbeddedServerUrl: '',
 
   soundsNotificationVolume: 1,
   soundsCameraOnVolume: 1,
@@ -758,6 +768,8 @@ const DEFAULTS: Preferences = {
   hardwareVideoAcceleration: true,
   smoothScrolling: true,
   webRtcIpPolicy: 'default',
+  launchAtLogin: false,
+  startMinimized: false,
 
   settingsSync: false,
   syncDrafts: true,
@@ -832,21 +844,12 @@ function load(): Preferences {
   if (typeof localStorage === 'undefined') return { ...DEFAULTS };
 
   const current = read(STORAGE_KEY) ?? read(LEGACY_STORAGE_KEY);
-  const migrated = current === null ? readV1Preferences() : null;
-  const raw = current ?? migrated;
-  if (!raw) return { ...DEFAULTS };
+  if (!current) return { ...DEFAULTS };
 
-  const stored = migrateSettings(raw, raw.schema);
+  const stored = migrateSettings(current, current.schema);
   const loaded = sanitize(stored, DEFAULTS);
   for (const key of PREFERENCE_KEYS) {
     if (key in stored || loaded[key] !== DEFAULTS[key]) explicit.add(key);
-  }
-  if (migrated !== null) {
-    writeJson(
-      STORAGE_KEY,
-      { ...stored, schema: SETTINGS_SCHEMA },
-      '[sable settings] migrated preferences not persisted'
-    );
   }
   return loaded;
 }

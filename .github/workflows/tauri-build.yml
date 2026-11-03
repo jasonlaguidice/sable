@@ -414,9 +414,6 @@ jobs:
       VITE_SENTRY_ENVIRONMENT: ${{ needs.setup-release.outputs.nightly == 'true' && 'preview' || 'production' }}
       VITE_APP_VERSION: ${{ needs.setup-release.outputs.version }}
       SABLE_BUILD_FLAVOR: ${{ needs.setup-release.outputs.nightly == 'true' && 'nightly' || 'stable' }}
-      # Nightlies read their update manifest from the release that carries
-      # them, so the endpoint is absent for a stable build.
-      UPDATER_ENDPOINT: ${{ needs.setup-release.outputs.nightly == 'true' && 'https://github.com/jasonlaguidice/sable/releases/download/nightly/latest.json' || '' }}
       GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
       ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
       ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -485,10 +482,7 @@ jobs:
             >> src-tauri/gen/android/gradle.properties
       - name: Stamp release version into tauri.conf.json
         shell: bash
-        run: |
-          args=''
-          [ -n "$UPDATER_ENDPOINT" ] && args="--updater-endpoint=$UPDATER_ENDPOINT"
-          node scripts/ci/set-tauri-version.mjs "$VERSION" $args
+        run: node scripts/ci/set-tauri-version.mjs "$VERSION"
       - name: Write Firebase config
         shell: bash
         run: |

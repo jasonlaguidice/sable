@@ -1,5 +1,10 @@
 import type { UpdateChannel, WebRtcIpPolicy } from '#lib/settings/preferences.svelte.js';
-import type { PickedFile, PickFilesRequest, SaveFileRequest } from './file-dialog-types';
+import type {
+  PickedFile,
+  PickFilesRequest,
+  SaveFileRequest,
+  ThemeFileSnapshot,
+} from './file-dialog-types';
 import type { ScreenAudioChoice } from './screen-audio-stream';
 import type { ScreenAudioListing } from './screen-audio-types';
 import type { DesktopWindowSettings, DesktopWindowState } from './window-decorations';
@@ -10,6 +15,8 @@ export interface ElectronSettings {
   smoothScrolling: boolean;
   webRtcIpPolicy: WebRtcIpPolicy;
   updateChannel: UpdateChannel;
+  launchAtLogin: boolean;
+  startMinimized: boolean;
 }
 
 export interface ScreenShareCandidate {
@@ -21,7 +28,11 @@ export interface ScreenShareCandidate {
 export interface ElectronBridge {
   platform: string;
   screenAudioAvailable: boolean;
-  setTrayUnread(unread: boolean): Promise<void>;
+  autostartAvailable: boolean;
+  setBadge(count: number, overlay: string | null): Promise<void>;
+  requestAttention(): void;
+  clearWebCaches(): Promise<void>;
+  dataDir(): Promise<string | null>;
   applyWindowSettings(settings: DesktopWindowSettings): Promise<DesktopWindowState | null>;
   minimizeWindow(): void;
   showWindow(): void;
@@ -33,6 +44,11 @@ export interface ElectronBridge {
   applySettings(settings: ElectronSettings): void;
   setTelemetryConsent(enabled: boolean): void;
   takeDeepLinks(): Promise<string[]>;
+  openAuthWindow(id: string, url: string): Promise<void>;
+  closeAuthWindow(id: string): Promise<void>;
+  openAuthInSystemBrowser(url: string): Promise<void>;
+  startAuthLoopback(): Promise<string>;
+  closeAuthLoopback(): Promise<void>;
   onDeepLinks(callback: (urls: string[]) => void): () => void;
   screenAudioApps(): Promise<ScreenAudioListing>;
   startScreenAudio(selection: Exclude<ScreenAudioChoice, { kind: 'none' }>): Promise<string>;
@@ -41,6 +57,8 @@ export interface ElectronBridge {
   stopScreenAudio(): Promise<void>;
   unmuteScreenAudio(): Promise<void>;
   pickFiles(request: PickFilesRequest): Promise<PickedFile[] | null>;
+  pickThemeFiles(): Promise<ThemeFileSnapshot[]>;
+  readThemeFile(path: string, since: number | null): Promise<ThemeFileSnapshot | null>;
   saveFile(request: SaveFileRequest): Promise<{ path: string } | null>;
   shareFile(request: PickedFile): Promise<void>;
   checkForUpdate(): Promise<{ version: string; notes: string | undefined } | null>;

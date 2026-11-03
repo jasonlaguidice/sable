@@ -19,8 +19,7 @@ function item(overrides: Partial<TimelineItemView> = {}): TimelineItemView {
       kind: 'message',
       body: 'hi',
       html: 'hi',
-      emote: false,
-      notice: false,
+      msgtype: 'text',
       edited: false,
       jumbo: null,
     },
@@ -37,6 +36,7 @@ function item(overrides: Partial<TimelineItemView> = {}): TimelineItemView {
     mention: 'none',
     forwarded: null,
     forum_title: null,
+    shield: null,
     ...overrides,
   });
 }

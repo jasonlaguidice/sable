@@ -19,8 +19,7 @@ function message(): TimelineItemView {
       kind: 'message',
       body: 'hello',
       html: '<b>hello</b>',
-      emote: false,
-      notice: false,
+      msgtype: 'text',
       edited: false,
       jumbo: null,
     },
@@ -37,6 +36,7 @@ function message(): TimelineItemView {
     mention: 'none',
     forwarded: null,
     forum_title: null,
+    shield: null,
   });
 }
 
@@ -59,6 +59,7 @@ function fixture() {
     source: string;
     encrypted: boolean;
     original: string | null;
+    encryption: string | null;
   }>();
   const removeLinkPreviews = vi.fn(() => Promise.resolve());
   const deps = {
@@ -125,6 +126,7 @@ test('source lookup keeps the event selected when the action began', async () =>
     source: '{"event_id":"$item"}',
     encrypted: true,
     original: '{"type":"m.room.encrypted"}',
+    encryption: '{"session":null}',
   });
   await source.promise;
   await Promise.resolve();
@@ -133,6 +135,7 @@ test('source lookup keeps the event selected when the action began', async () =>
     source: '{"event_id":"$item"}',
     encrypted: true,
     original: '{"type":"m.room.encrypted"}',
+    encryption: '{"session":null}',
   });
 });
 

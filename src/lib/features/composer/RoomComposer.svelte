@@ -30,6 +30,7 @@
   import { i18n } from '#lib/i18n.js';
   import { isPackChange } from '#lib/emoji/load-packs.js';
   import { capturesFromCamera, pickFiles } from '#lib/platform/files.js';
+  import { isAndroid } from '#lib/platform/os.js';
   import { usePersonaStore } from '#lib/personas/personas.svelte.js';
   import { outgoingPersona } from '#lib/personas/outgoing-persona.js';
   import { personaSpaces } from './persona-spaces.js';
@@ -190,6 +191,7 @@
     onCancelContext?: () => void;
     onEditPersona?: (persona: PersonaView | null) => void;
     onToggleSilentReply?: () => void;
+    onJumpToContext?: (eventId: string) => void;
     onDeleteEdited?: (eventId: string, reason: string | null) => void;
     onEditLast?: (before?: string) => void;
     onEditNext?: (after: string) => void;
@@ -228,6 +230,7 @@
     onCancelContext,
     onEditPersona,
     onToggleSilentReply,
+    onJumpToContext,
     onDeleteEdited,
     onEditLast,
     onEditNext,
@@ -242,8 +245,11 @@
   const personas = usePersonaStore();
   const appLayout = new AppLayout();
   const roomyPointer = new MediaQuery('(width >= 32rem) and (any-pointer: fine)');
+  const keyboardResizesViewport = isAndroid();
+  let heldCompactHeight = $state<boolean | null>(null);
+  const compactHeight = $derived(heldCompactHeight ?? appLayout.compactHeight);
   const composerShort = $derived(
-    appLayout.compactHeight ||
+    compactHeight ||
       preferences.composerForm === 'short' ||
       (preferences.composerForm === 'adaptive' && roomyPointer.current)
   );
@@ -309,7 +315,7 @@
   let multiline = $state(false);
   let pointerHidden = $state(false);
   const shortLayout = $derived(
-    appLayout.compactHeight || (composerShort && (!multiline || preferences.alwaysInlineEditor))
+    compactHeight || (composerShort && (!multiline || preferences.alwaysInlineEditor))
   );
   let layoutFrame: number | undefined;
   let empty = $state(true);
@@ -845,13 +851,14 @@
           preferences.sendAttachmentsAsGallery &&
           onSendGallery !== undefined &&
           unsent.length > 1 &&
-          unsent.every((item) => !item.spoiler && previewKind(item.file) !== null);
+          unsent.every((item) => previewKind(item.file) !== null);
 
         if (gallery) {
           await onSendGallery(roomId, await Promise.all(unsent.map(outgoingFile)), {
             caption: message.body || null,
             formattedCaption: message.formatted,
             mentions: message.mentions,
+            spoilers: unsent.map((item) => item.spoiler),
           });
           unsent = [];
           return;
@@ -1332,6 +1339,12 @@
   }}
 />
 
+<svelte:document
+  onvisibilitychange={() => {
+    if (document.visibilityState === 'hidden') draft.flush();
+  }}
+/>
+
 <ComposerDropZone {roomName} {readOnly} onFiles={stage} />
 
 <div
@@ -1349,7 +1362,12 @@
     <div class="composer-shell">
       <div class="composer" role="group" aria-label={i18n.t('timeline.messagePlaceholder')}>
         {#if context}
-          <ComposerContextBanner {context} onCancel={cancelContext} {onToggleSilentReply} />
+          <ComposerContextBanner
+            {context}
+            onCancel={cancelContext}
+            {onToggleSilentReply}
+            onJump={onJumpToContext}
+          />
         {/if}
         {#if activeBotCommand}
           {#key activeBotCommand}
@@ -1410,7 +1428,14 @@
           hidden={activeBotCommand !== null}
           bind:this={rowEl}
           onmousedown={focusFromRow}
-          onfocusin={() => (lastFocusedRow = rowEl)}
+          onfocusin={(event) => {
+            lastFocusedRow = rowEl;
+            if (keyboardResizesViewport && isEditableTarget(event.target))
+              heldCompactHeight ??= appLayout.compactHeight;
+          }}
+          onfocusout={(event) => {
+            if (!isEditableTarget(event.relatedTarget)) heldCompactHeight = null;
+          }}
           onkeydown={(event) => {
             stepReply(event);
             stepEdit(event);

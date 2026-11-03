@@ -801,6 +801,7 @@
         : conversation.toggleReaction}
       onDelete={conversation.redact}
       onReply={roomSession.permissions?.can_post === false ? undefined : conversation.reply}
+      onSwipeMembers={toggleMembers}
       onCancelContext={conversation.clearContext}
       onOpenThread={openThread}
       onEdit={roomSession.permissions?.can_post === false ? undefined : conversation.edit}
@@ -879,6 +880,7 @@
           onEditNext={conversation.editNext}
           onReplyStep={(direction) =>
             conversation.moveReply(timelineList?.stepReply(direction) ?? null)}
+          onJumpToContext={jumpToEvent}
         />
       {/if}
     {/if}
@@ -948,6 +950,7 @@
           onMembers={toggleMembers}
           onSettings={() => (settingsOpen = true)}
           onJumpToTime={() => (jumpOpen = true)}
+          onClose={desktop ? backToRoomList : undefined}
           onAttachments={voiceView ? undefined : toggleAttachments}
           onThreads={phone && !voiceView ? toggleThreads : undefined}
           onPins={phone ? () => (pinsOpen = true) : undefined}

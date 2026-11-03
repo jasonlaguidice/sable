@@ -66,6 +66,12 @@ final class NotificationService: UNNotificationServiceExtension {
                 return
             }
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let keychain = Bundle.main.object(forInfoDictionaryKey: "SableKeychainGroup") as? String,
+                      keychain.withCString({ sable_push_install_keychain($0) }) else {
+                    Self.log.error("keychain unavailable, showing the generic alert")
+                    self?.finish(content)
+                    return
+                }
                 let result = root.path.withCString { path in
                     payload.withCString { json in sable_push_render(path, json) }
                 }
@@ -113,6 +119,11 @@ final class NotificationService: UNNotificationServiceExtension {
                 if rendered["active_elsewhere"] as? Bool == true {
                     self?.lock.lock()
                     self?.activeElsewhere = true
+                    self?.lock.unlock()
+                }
+                if rendered["noisy"] as? Bool == true {
+                    self?.lock.lock()
+                    self?.originalSound = self?.originalSound ?? .default
                     self?.lock.unlock()
                 }
                 guard let user = rendered["user_id"] as? String, let room = rendered["room_id"] as? String else {
@@ -411,7 +422,7 @@ final class NotificationService: UNNotificationServiceExtension {
         let quiet = !duplicates.isEmpty
             || activeElsewhere
             || cooling
-        // Dropping the alert needs the filtering entitlement; until then it arrives silently.
+        // Dropping the alert needs the filtering entitlement. Without it the generic fallback stays visible.
         if activeElsewhere || cooling { updated.interruptionLevel = .passive }
         updated.sound = !quiet && root?.withCString { sable_push_sounds($0) } == true ? sound : nil
         if let stamp = quiet ? alertedAt : Optional(now) {

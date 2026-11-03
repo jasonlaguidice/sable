@@ -62,6 +62,7 @@ function space(roomId = '!space:example.org', name = 'Space'): RoomListItemView 
     canonical_alias: null,
     name,
     topic: null,
+    topic_html: null,
     avatar_url: null,
     is_direct: false,
     direct_targets: [],
@@ -127,7 +128,13 @@ test.each([
     const parent = {
       ...space(),
       space_children: [
-        { room_id: child.room_id, via: [], order: null, origin_server_ts: 1, suggested: false },
+        {
+          room_id: child.room_id,
+          via: ['example.org'],
+          order: null,
+          origin_server_ts: 1,
+          suggested: false,
+        },
       ],
     };
     const rooms = [

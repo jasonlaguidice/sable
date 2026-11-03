@@ -3,29 +3,6 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-#[cfg(target_os = "linux")]
-fn consent_path() -> Option<std::path::PathBuf> {
-    let path = crate::app_dirs::config_dir()?.join("sentry-consent");
-    let state = std::env::var_os("XDG_STATE_HOME")
-        .map(std::path::PathBuf::from)
-        .filter(|dir| dir.is_absolute())
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".local/state"))
-        })?;
-    let legacy = state.join("sable-next/sentry-consent");
-    if crate::app_dirs::adopt_file(&legacy, &path).is_ok() && path.exists() {
-        let _ = std::fs::remove_file(&legacy);
-    }
-    Some(path)
-}
-
-#[cfg(target_os = "windows")]
-fn consent_path() -> Option<std::path::PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("APPDATA"))
-        .map(|root| std::path::PathBuf::from(root).join("sable-next/sentry-consent"))
-}
-
 #[cfg(target_os = "android")]
 fn consent_path() -> Option<std::path::PathBuf> {
     let home = std::env::var_os("HOME")?;
@@ -36,7 +13,7 @@ fn consent_path() -> Option<std::path::PathBuf> {
     Some(state.join("sable-next/sentry-consent"))
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(not(target_os = "android"))]
 fn consent_path() -> Option<std::path::PathBuf> {
     let home = std::env::var_os("HOME")?;
     Some(
@@ -52,9 +29,6 @@ fn consent() -> bool {
 fn persist_consent(enabled: bool) {
     let Some(path) = consent_path() else { return };
     if let Some(parent) = path.parent() {
-        #[cfg(target_os = "linux")]
-        let _ = crate::app_dirs::create_private_dir(parent);
-        #[cfg(not(target_os = "linux"))]
         let _ = std::fs::create_dir_all(parent);
     }
     let _ = std::fs::write(path, if enabled { b"1" } else { b"0" });
@@ -81,6 +55,7 @@ fn scrub_text(value: &str) -> String {
             (r"(?i)/%23[^/?#\s]+", "/[ROOM_ALIAS]"),
             (r"(?i)/%24[^/?#\s]+", "/[EVENT_ID]"),
             (r"(?i)([?&#](?:code|state|loginToken)=)[^&#\s]+", "$1[REDACTED]"),
+            (r"[A-Za-z0-9+/]{40,}", "[KEY]"),
         ]
         .into_iter()
         .filter_map(|(pattern, replacement)| Regex::new(pattern).ok().map(|regex| (regex, replacement)))
@@ -134,6 +109,14 @@ fn scrub_fields(fields: &mut std::collections::BTreeMap<String, serde_json::Valu
                 | "module_path"
                 | "file"
                 | "line"
+                | "cause"
+                | "age"
+                | "own_identity_trusted"
+                | "same_homeserver"
+                | "backup"
+                | "account_cross_signed"
+                | "device_cross_signed"
+                | "errors_by_olm_session"
         )
     });
     for value in fields.values_mut() {
@@ -182,26 +165,42 @@ fn scrub_log(mut log: sentry::protocol::Log) -> sentry::protocol::Log {
     log
 }
 
-const OLM_ACCOUNT: &str = "matrix_sdk_crypto::olm::account";
+const IGNORED_TARGETS: &[&str] = &[
+    "matrix_sdk_base::room::display_name",
+    "matrix_sdk::latest_events",
+    "matrix_sdk::http_client",
+];
 
-pub fn tracing_filter(
+/// Only warnings in the SDK, but the room keys they carried are lost. Our own
+/// code marks such warnings with `reported = true` instead.
+const REPORTED_SDK_WARNINGS: &[&str] = &[
+    "matrix_sdk_crypto::olm::account",
+    "matrix_sdk_crypto::session_manager::sessions",
+    "matrix_sdk_crypto::session_manager::group_sessions",
+    "matrix_sdk_crypto::gossiping",
+];
+
+pub(crate) fn tracing_filter(
     metadata: &tracing::Metadata<'_>,
 ) -> sentry::integrations::tracing::EventFilter {
     use sentry::integrations::tracing::EventFilter;
 
-    if metadata
-        .target()
-        .starts_with("matrix_sdk_base::room::display_name")
-        || metadata.target().starts_with("matrix_sdk::latest_events")
-        || metadata.target().starts_with("matrix_sdk::http_client")
+    let (target, level) = (metadata.target(), metadata.level());
+    if IGNORED_TARGETS
+        .iter()
+        .any(|ignored| target.starts_with(ignored))
     {
         return EventFilter::Ignore;
     }
-    // Only a warning in the SDK, but the room keys it carried are lost.
-    if metadata.target() == OLM_ACCOUNT && *metadata.level() == tracing::Level::WARN {
+    if *level == tracing::Level::WARN
+        && (metadata.fields().field("reported").is_some()
+            || REPORTED_SDK_WARNINGS
+                .iter()
+                .any(|reported| target.starts_with(reported)))
+    {
         return EventFilter::Event | EventFilter::Log;
     }
-    match *metadata.level() {
+    match *level {
         tracing::Level::ERROR => EventFilter::Event | EventFilter::Log,
         tracing::Level::WARN => EventFilter::Breadcrumb | EventFilter::Log,
         _ => EventFilter::Ignore,
@@ -210,7 +209,7 @@ pub fn tracing_filter(
 
 static CONSENT: AtomicBool = AtomicBool::new(false);
 
-pub fn init() -> Option<sentry::ClientInitGuard> {
+pub(crate) fn init() -> Option<sentry::ClientInitGuard> {
     let dsn = option_env!("SENTRY_DSN")?;
     CONSENT.store(consent(), Ordering::Relaxed);
     #[cfg(target_os = "ios")]
@@ -230,25 +229,17 @@ pub fn init() -> Option<sentry::ClientInitGuard> {
     options.release = option_env!("SENTRY_APP_VERSION").map(Into::into);
     options.send_default_pii = false;
     options.before_send = Some(Arc::new(|event: Event<'static>| {
-        let enabled = if cfg!(desktop) && event.level == sentry::Level::Fatal {
-            consent()
-        } else {
-            CONSENT.load(Ordering::Relaxed)
-        };
-        enabled.then(|| scrub_event(event))
+        CONSENT.load(Ordering::Relaxed).then(|| scrub_event(event))
     }));
     options.before_send_log = Some(Arc::new(|log| {
         CONSENT.load(Ordering::Relaxed).then(|| scrub_log(log))
     }));
-    #[cfg(desktop)]
-    let options =
-        options.add_integration(sentry::integrations::minidump::MinidumpIntegration::new());
 
     Some(sentry::init(options))
 }
 
 #[tauri::command]
-pub fn set_native_sentry_enabled(enabled: bool) {
+pub(crate) fn set_native_sentry_enabled(enabled: bool) {
     CONSENT.store(enabled, Ordering::Relaxed);
     persist_consent(enabled);
     #[cfg(target_os = "android")]
@@ -340,11 +331,20 @@ mod tests {
     }
 
     #[test]
-    fn reports_an_undecryptable_to_device_message_but_not_other_sdk_warnings() {
+    fn reports_decryption_failures_but_not_other_sdk_warnings() {
         let transport = record(|| {
             tracing::warn!(
                 target: "matrix_sdk_crypto::olm::account",
+                errors_by_olm_session = ?[("Xc2bUfTFHxJ0Ycs5kd8CmWyDJM5aRjMTXCVqU7yjNmE", "Decryption(InvalidMAC(MacError))")],
                 "Failed to decrypt a non-pre-key message with all available sessions"
+            );
+            tracing::warn!(
+                target: "sable_core::utd",
+                reported = true,
+                cause = "WithheldBySender",
+                age = "later",
+                backup = "Enabled",
+                "unable to decrypt a message"
             );
             tracing::warn!(target: "matrix_sdk_crypto::machine", "a routine warning");
         });
@@ -354,11 +354,27 @@ mod tests {
             .filter_map(sentry::Envelope::event)
             .collect();
 
-        assert_eq!(events.len(), 1);
+        let messages: Vec<_> = events
+            .iter()
+            .map(|event| event.message.as_deref())
+            .collect();
         assert_eq!(
-            events[0].message.as_deref(),
-            Some("Failed to decrypt a non-pre-key message with all available sessions")
+            messages,
+            [
+                Some("Failed to decrypt a non-pre-key message with all available sessions"),
+                Some("unable to decrypt a message"),
+            ]
         );
+        let olm = serde_json::to_string(&events[0]).unwrap();
+        assert!(olm.contains("InvalidMAC"), "{olm}");
+        assert!(
+            !olm.contains("Xc2bUfTFHxJ0Ycs5kd8CmWyDJM5aRjMTXCVqU7yjNmE"),
+            "{olm}"
+        );
+        let utd = serde_json::to_string(&events[1]).unwrap();
+        for field in ["WithheldBySender", "later", "Enabled"] {
+            assert!(utd.contains(field), "{field} missing from {utd}");
+        }
     }
 
     #[test]

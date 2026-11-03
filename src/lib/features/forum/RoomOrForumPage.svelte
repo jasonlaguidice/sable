@@ -22,6 +22,9 @@
   let dissolvedSuccessor = $derived(mergeId === null ? mergedRooms.successorOf(roomId) : null);
   let room = $derived(findRoomByPathId(roomList.rooms, roomId));
   let eventTimeline = $derived(page.url.searchParams.get('timeline') === 'events');
+  let roomTimeline = $derived(
+    eventTimeline || page.url.searchParams.has('event') || Boolean(page.state.notified)
+  );
   let userId = $derived(core.session?.user_id ?? null);
   let openRoomId = $derived(room?.room_id ?? null);
 
@@ -82,11 +85,9 @@
 {:else if hiddenChildMergeId}
   <!-- Redirect to render nothing rather than flashing the hidden child
        content first. -->
-{:else if eventTimeline || page.url.searchParams.has('event') || page.state.notified}
-  <RoomPage />
-{:else if room?.room_kind === 'forum'}
+{:else if !roomTimeline && room?.room_kind === 'forum'}
   <ForumPage {roomId} />
-{:else if room?.room_kind === 'calendar'}
+{:else if !roomTimeline && room?.room_kind === 'calendar'}
   <CalendarPage {roomId} />
 {:else}
   <RoomPage />

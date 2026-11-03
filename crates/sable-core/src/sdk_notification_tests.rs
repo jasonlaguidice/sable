@@ -6,7 +6,7 @@ use matrix_sdk::{
     test_utils::mocks::MatrixMockServer,
 };
 use matrix_sdk_test::{
-    ALICE, InvitedRoomBuilder, JoinedRoomBuilder, event_factory::EventFactory, stripped_state_event,
+    InvitedRoomBuilder, JoinedRoomBuilder, User, event_factory::EventFactory, stripped_state_event,
 };
 use matrix_sdk_ui::sync_service::SyncService;
 use serde_json::json;
@@ -73,11 +73,11 @@ async fn stripped_invite_notifies_without_an_invented_event_id() {
             .ok_and_run(&client, |builder| {
                 builder.add_invited_room(InvitedRoomBuilder::new(room_id).add_state_bulk([
                     stripped_state_event!({
-                        "type": "m.room.member", "sender": *ALICE, "state_key": *ALICE,
+                        "type": "m.room.member", "sender": User::Alice, "state_key": User::Alice,
                         "content": { "membership": "join", "displayname": "Alice" }
                     }),
                     stripped_state_event!({
-                        "type": "m.room.member", "sender": *ALICE, "state_key": own,
+                        "type": "m.room.member", "sender": User::Alice, "state_key": own,
                         "content": { "membership": "invite", "is_direct": true }
                     }),
                 ]));
@@ -86,11 +86,11 @@ async fn stripped_invite_notifies_without_an_invented_event_id() {
         let view = next_notification(&mut events).await;
         assert_eq!(view.room_id, room_id);
         assert_eq!(view.event_id, None);
-        assert_eq!(view.sender, *ALICE);
+        assert_eq!(view.sender, User::Alice);
         assert_eq!(view.sender_name.as_deref(), Some("Alice"));
         assert_eq!(view.body, "invited you");
         assert!(view.is_direct);
-        core.session_tasks.lock().unwrap().clear();
+        core.session_tasks.lock().clear();
         core.watch_notifications(
             &client,
             core.session_generation
@@ -98,7 +98,7 @@ async fn stripped_invite_notifies_without_an_invented_event_id() {
         )
         .await;
     }
-    core.session_tasks.lock().unwrap().clear();
+    core.session_tasks.lock().clear();
 }
 
 #[tokio::test]
@@ -108,7 +108,7 @@ async fn a_replayed_invite_alerts_once() {
     let own = client.user_id().unwrap().to_owned();
     let invite = |room_id: &matrix_sdk::ruma::RoomId| {
         InvitedRoomBuilder::new(room_id).add_state_event(stripped_state_event!({
-            "type": "m.room.member", "sender": *ALICE, "state_key": own,
+            "type": "m.room.member", "sender": User::Alice, "state_key": own,
             "content": { "membership": "invite" }
         }))
     };
@@ -139,7 +139,7 @@ async fn a_replayed_invite_alerts_once() {
         .await;
     assert_eq!(next_notification(&mut events).await.room_id, fresh);
     assert_eq!(next_notification(&mut events).await.room_id, after);
-    core.session_tasks.lock().unwrap().clear();
+    core.session_tasks.lock().clear();
 }
 
 #[tokio::test]
@@ -148,7 +148,7 @@ async fn a_replayed_message_alerts_once() {
     let client = server.client_builder().build().await;
     let room_id = room_id!("!replay:example.org");
     server.mock_room_state_encryption().plain().mount().await;
-    let factory = EventFactory::new().room(room_id).sender(*ALICE);
+    let factory = EventFactory::new().room(room_id).sender(User::Alice);
     server
         .sync_room(
             &client,
@@ -175,7 +175,7 @@ async fn a_replayed_message_alerts_once() {
     let message = |event_id: &str, body: &str| {
         json!({
             "type": "m.room.message", "event_id": event_id, "room_id": room_id,
-            "sender": *ALICE, "origin_server_ts": MilliSecondsSinceUnixEpoch::now(),
+            "sender": User::Alice, "origin_server_ts": MilliSecondsSinceUnixEpoch::now(),
             "content": { "msgtype": "m.text", "body": body }
         })
     };
@@ -229,7 +229,7 @@ async fn a_replayed_message_alerts_once() {
         Some("$two".to_owned()),
         "the replayed event must not alert a second time"
     );
-    core.session_tasks.lock().unwrap().clear();
+    core.session_tasks.lock().clear();
 }
 
 #[tokio::test]
@@ -238,7 +238,7 @@ async fn a_message_delivered_late_by_a_resumed_sync_does_not_alert() {
     let client = server.client_builder().build().await;
     let room_id = room_id!("!late:example.org");
     server.mock_room_state_encryption().plain().mount().await;
-    let factory = EventFactory::new().room(room_id).sender(*ALICE);
+    let factory = EventFactory::new().room(room_id).sender(User::Alice);
     server
         .sync_room(
             &client,
@@ -256,7 +256,7 @@ async fn a_message_delivered_late_by_a_resumed_sync_does_not_alert() {
     let message = |event_id: &str, sent: MilliSecondsSinceUnixEpoch| {
         json!({
             "type": "m.room.message", "event_id": event_id, "room_id": room_id,
-            "sender": *ALICE, "origin_server_ts": sent,
+            "sender": User::Alice, "origin_server_ts": sent,
             "content": { "msgtype": "m.text", "body": event_id }
         })
     };
@@ -303,7 +303,7 @@ async fn a_message_delivered_late_by_a_resumed_sync_does_not_alert() {
         Some("$live".to_owned()),
         "a message from before the gap is a catch-up, not an arrival"
     );
-    core.session_tasks.lock().unwrap().clear();
+    core.session_tasks.lock().clear();
 }
 
 #[tokio::test]
@@ -437,7 +437,7 @@ async fn bridge_status_events_do_not_notify() {
         notification.event_id.as_deref(),
         Some(event_id!("$message"))
     );
-    core.session_tasks.lock().unwrap().clear();
+    core.session_tasks.lock().clear();
 }
 
 #[tokio::test]
@@ -446,7 +446,7 @@ async fn a_message_alerts_when_the_server_reports_no_counts() {
     let client = server.client_builder().build().await;
     let room_id = room_id!("!synapse:example.org");
     server.mock_room_state_encryption().plain().mount().await;
-    let factory = EventFactory::new().room(room_id).sender(*ALICE);
+    let factory = EventFactory::new().room(room_id).sender(User::Alice);
     server
         .sync_room(
             &client,
@@ -471,7 +471,7 @@ async fn a_message_alerts_when_the_server_reports_no_counts() {
         .unwrap();
     let message = json!({
         "type": "m.room.message", "event_id": "$fresh", "room_id": room_id,
-        "sender": *ALICE, "origin_server_ts": MilliSecondsSinceUnixEpoch::now(),
+        "sender": User::Alice, "origin_server_ts": MilliSecondsSinceUnixEpoch::now(),
         "content": { "msgtype": "m.text", "body": "hello" }
     });
     Mock::given(method("GET"))
@@ -507,7 +507,7 @@ async fn a_message_alerts_when_the_server_reports_no_counts() {
             .map(|event_id| event_id.to_string()),
         Some("$fresh".to_owned())
     );
-    core.session_tasks.lock().unwrap().clear();
+    core.session_tasks.lock().clear();
 }
 
 #[tokio::test]
@@ -521,7 +521,7 @@ async fn sticker_notifications_do_not_block_sync_or_reappear_after_reading() {
         let client = server.client_builder().build().await;
         let room_id = room_id!("!stickers:example.org");
         server.mock_room_state_encryption().plain().mount().await;
-        let factory = EventFactory::new().room(room_id).sender(*ALICE);
+        let factory = EventFactory::new().room(room_id).sender(User::Alice);
         server
             .sync_room(
                 &client,
@@ -547,7 +547,7 @@ async fn sticker_notifications_do_not_block_sync_or_reappear_after_reading() {
         let sent = MilliSecondsSinceUnixEpoch::now();
         let event = json!({
             "type": "m.sticker", "event_id": "$sticker", "room_id": room_id,
-            "sender": *ALICE, "origin_server_ts": sent,
+            "sender": User::Alice, "origin_server_ts": sent,
             "content": { "body": "wave", "url": "mxc://example.org/wave", "info": { "w": 1, "h": 1, "mimetype": "image/png", "size": 1 } }
         });
         let requested = Arc::new(tokio::sync::Notify::new());
@@ -601,7 +601,7 @@ async fn sticker_notifications_do_not_block_sync_or_reappear_after_reading() {
                     Some(MilliSecondsSinceUnixEpoch::now()),
                 ).into_event()));
             builder.add_invited_room(InvitedRoomBuilder::new(invite_room).add_state_event(stripped_state_event!({
-                "type": "m.room.member", "sender": *ALICE, "state_key": client.user_id().unwrap(),
+                "type": "m.room.member", "sender": User::Alice, "state_key": client.user_id().unwrap(),
                 "content": { "membership": "invite" }
             })));
         })).await.expect("read sync completes before context response");
@@ -621,7 +621,7 @@ async fn sticker_notifications_do_not_block_sync_or_reappear_after_reading() {
             );
             assert_eq!(view.body, "sent a sticker");
         }
-        core.session_tasks.lock().unwrap().clear();
+        core.session_tasks.lock().clear();
     }
 }
 
@@ -632,7 +632,7 @@ async fn an_encrypted_room_defaults_to_the_rule_its_decrypted_messages_hit() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
     let room_id = room_id!("!settings:example.org");
-    let factory = EventFactory::new().room(room_id).sender(*ALICE);
+    let factory = EventFactory::new().room(room_id).sender(User::Alice);
     let mut rules = Ruleset::server_default(client.user_id().unwrap());
     rules
         .set_actions(
@@ -750,7 +750,7 @@ async fn a_missing_rule_on_delete_is_not_a_failure() {
 }
 
 #[tokio::test]
-async fn a_bridged_dm_uses_the_direct_defaults() {
+async fn a_bridged_dm_uses_the_group_defaults_like_the_server() {
     use std::collections::BTreeSet;
 
     let server = MatrixMockServer::new().await;
@@ -787,11 +787,11 @@ async fn a_bridged_dm_uses_the_direct_defaults() {
         .await;
     let room = client.get_room(room_id).unwrap();
 
-    assert!(notifications::uses_direct_push_rules(&room));
+    assert!(!notifications::uses_direct_push_rules(&room));
 }
 
 #[tokio::test]
-async fn a_two_member_room_not_marked_direct_uses_the_group_defaults() {
+async fn a_two_member_room_not_marked_direct_uses_the_direct_defaults() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
     let room_id = room_id!("!pair:example.org");
@@ -803,71 +803,7 @@ async fn a_two_member_room_not_marked_direct_uses_the_group_defaults() {
         .await;
     let room = client.get_room(room_id).unwrap();
 
-    assert!(!notifications::uses_direct_push_rules(&room));
-}
-
-#[tokio::test]
-async fn rooms_whose_flag_disagrees_with_their_member_count_get_their_own_rules() {
-    let server = MatrixMockServer::new().await;
-    let client = server.client_builder().build().await;
-    let flagged = room_id!("!flagged:example.org");
-    let pair = room_id!("!pair:example.org");
-    let factory = EventFactory::new().room(flagged);
-    let rules = matrix_sdk::ruma::push::Ruleset::server_default(client.user_id().unwrap());
-    for verb in ["PUT", "DELETE"] {
-        Mock::given(method(verb))
-            .and(path_regex(r"/_matrix/client/v3/pushrules/global/.*"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
-            .mount(server.server())
-            .await;
-    }
-    server
-        .mock_sync()
-        .ok_and_run(&client, |builder| {
-            builder.add_global_account_data(factory.push_rules(rules));
-            builder.add_global_account_data(factory.direct().add_user(ALICE.to_owned(), flagged));
-            builder.add_joined_room(JoinedRoomBuilder::new(flagged).set_joined_members_count(3));
-            builder.add_joined_room(JoinedRoomBuilder::new(pair).set_joined_members_count(2));
-        })
-        .await;
-    let (core, _events) = watching(&server, &client).await;
-    let shaped = |mut ids: Vec<String>| {
-        ids.retain(|id| id.starts_with("moe.sable.shape.message."));
-        ids.sort();
-        ids
-    };
-    let rule_ids = || async {
-        core.push_rules()
-            .await
-            .unwrap()
-            .snapshot()
-            .await
-            .underride
-            .iter()
-            .map(|rule| rule.rule_id.clone())
-            .collect::<Vec<_>>()
-    };
-
-    core.align_notification_rules().await;
-    assert_eq!(
-        shaped(rule_ids().await),
-        [
-            format!("moe.sable.shape.message.{flagged}"),
-            format!("moe.sable.shape.message.{pair}"),
-        ]
-    );
-
-    server
-        .mock_sync()
-        .ok_and_run(&client, |builder| {
-            builder.add_global_account_data(factory.direct());
-        })
-        .await;
-    core.align_notification_rules().await;
-    assert_eq!(
-        shaped(rule_ids().await),
-        [format!("moe.sable.shape.message.{pair}")]
-    );
+    assert!(notifications::uses_direct_push_rules(&room));
 }
 
 #[tokio::test]
@@ -980,5 +916,25 @@ async fn resetting_a_bridged_dm_to_default_does_not_create_a_room_push_rule() {
             .unwrap();
         assert_eq!(settings.room, Some(NotificationModeView::All));
     }
-    core.session_tasks.lock().unwrap().clear();
+    core.session_tasks.lock().clear();
+}
+
+#[tokio::test]
+async fn push_rules_are_not_written_as_account_data() {
+    use crate::api::account::SetDataParams;
+    use crate::protocol::RpcError;
+
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let (core, _events) = watching(&server, &client).await;
+
+    for event_type in ["m.push_rules", "m.fully_read"] {
+        let result = core
+            .run(SetDataParams {
+                event_type: event_type.to_owned(),
+                content: serde_json::json!({}),
+            })
+            .await;
+        assert!(matches!(result, Err(RpcError::Unsupported)), "{event_type}");
+    }
 }

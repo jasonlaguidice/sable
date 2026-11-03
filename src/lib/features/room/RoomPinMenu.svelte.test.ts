@@ -55,6 +55,7 @@ const image = {
     filename: 'photo.png',
     caption: null,
     source: 'mxc://example.org/photo',
+    external_url: null,
     mime: 'image/png',
     width: 800,
     height: 600,
@@ -77,6 +78,7 @@ const image = {
   mention: 'none',
   forwarded: null,
   forum_title: null,
+  shield: null,
 } satisfies TimelineItemView;
 
 const secondImage = withRowFields({

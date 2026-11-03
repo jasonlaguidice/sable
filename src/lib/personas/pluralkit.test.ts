@@ -1,9 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { PersonaView } from '#src/generated/protocol';
 
 import {
   matchImported,
+  fetchPluralkitMembers,
   parsePluralkitExport,
   personaFromPluralkit,
   systemIdFromInput,
@@ -23,6 +24,8 @@ const member = {
     { prefix: null, suffix: null },
   ],
 };
+
+afterEach(() => vi.unstubAllGlobals());
 
 describe('systemIdFromInput', () => {
   it('takes a bare id', () => {
@@ -48,6 +51,27 @@ describe('parsePluralkitExport', () => {
     expect(parsePluralkitExport(JSON.stringify([member]))).toEqual([member]);
   });
 
+  it('keeps additional member and proxy-tag fields', () => {
+    const extended = {
+      ...member,
+      created: '2026-01-01',
+      proxy_tags: [{ prefix: 'k:', custom: true }],
+    };
+    expect(parsePluralkitExport(JSON.stringify([extended]))).toEqual([extended]);
+  });
+
+  it.each([
+    { display_name: 42 },
+    { pronouns: ['they/them'] },
+    { proxy_tags: {} },
+    { proxy_tags: [null] },
+    { proxy_tags: [{ prefix: 42 }] },
+  ])('rejects malformed optional fields before persona conversion: %j', (fields) => {
+    expect(() => parsePluralkitExport(JSON.stringify([{ ...member, ...fields }]))).toThrow(
+      'not a PluralKit member list'
+    );
+  });
+
   it.each([
     ['malformed JSON', '{'],
     ['an object without members', JSON.stringify({ id: 'sysid' })],
@@ -60,9 +84,30 @@ describe('parsePluralkitExport', () => {
   });
 });
 
+describe('fetchPluralkitMembers', () => {
+  it('validates fetched members and keeps authenticated requests', async () => {
+    const fetch = vi.fn().mockResolvedValue(Response.json([member]));
+    vi.stubGlobal('fetch', fetch);
+    expect(await fetchPluralkitMembers('sysid', 'token')).toEqual([member]);
+    expect(fetch).toHaveBeenCalledWith('https://api.pluralkit.me/v2/systems/sysid/members', {
+      headers: { Authorization: 'token' },
+    });
+  });
+
+  it('rejects malformed API members before import', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(Response.json([{ ...member, proxy_tags: [{ suffix: [] }] }]))
+    );
+    await expect(fetchPluralkitMembers('sysid')).rejects.toThrow(
+      'pluralkit returned an invalid member list'
+    );
+  });
+});
+
 describe('personaFromPluralkit', () => {
   it('maps the member onto a persona', () => {
-    const persona = personaFromPluralkit(member, 'mxc://example.org/kris');
+    const persona = personaFromPluralkit('kris', member, 'mxc://example.org/kris');
 
     expect(persona.id).toBe('kris');
     expect(persona.display_name).toBe('Kris');
@@ -80,18 +125,18 @@ describe('personaFromPluralkit', () => {
   });
 
   it('falls back to the name when there is no display name', () => {
-    const persona = personaFromPluralkit({ ...member, display_name: '  ' }, null);
+    const persona = personaFromPluralkit('kris', { ...member, display_name: '  ' }, null);
     expect(persona.display_name).toBe('kris');
   });
 
   it('drops a colour PluralKit did not set', () => {
-    const persona = personaFromPluralkit({ ...member, color: null }, null);
+    const persona = personaFromPluralkit('kris', { ...member, color: null }, null);
     expect(persona.color_on_light).toBeNull();
   });
 });
 
 describe('matchImported', () => {
-  const imported = personaFromPluralkit(member, null);
+  const imported = personaFromPluralkit('kris', member, null);
   const handwritten: PersonaView = { ...imported, id: 'other', pluralkit: null };
 
   it('matches on the PluralKit uuid even after a rename', () => {
@@ -110,6 +155,7 @@ describe('matchImported', () => {
 describe('pluralkitPronounExtraction', () => {
   it('maps the member onto a persona', () => {
     const persona = personaFromPluralkit(
+      'kris',
       { ...member, display_name: 'Kris (they/she)', pronouns: undefined },
       'mxc://example.org/kris',
       { extractPronouns: true }
@@ -129,6 +175,7 @@ describe('pluralkitPronounExtraction', () => {
 
   it('reads several groups and less common forms from the display name', () => {
     const persona = personaFromPluralkit(
+      'kris',
       { ...member, display_name: 'Kris (it/its) [ey/em/eir/eirs]', pronouns: undefined },
       null,
       { extractPronouns: true }
@@ -143,6 +190,7 @@ describe('pluralkitPronounExtraction', () => {
 
   it('name pronouns override stored pronouns', () => {
     const persona = personaFromPluralkit(
+      'kris',
       { ...member, display_name: 'Kris (they/she)', pronouns: 'evil/bad' },
       'mxc://example.org/kris',
       { extractPronouns: true }
@@ -162,6 +210,7 @@ describe('pluralkitPronounExtraction', () => {
 
   it('no pronoun extraction when disabled', () => {
     const persona = personaFromPluralkit(
+      'kris',
       { ...member, display_name: 'Kris (they/she)', pronouns: undefined },
       'mxc://example.org/kris',
       { extractPronouns: false }

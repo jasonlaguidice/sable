@@ -29,6 +29,7 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import moe.sable.push.ConversationShortcuts
+import moe.sable.push.Secrets
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -45,6 +46,8 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onCreate(savedInstanceState: Bundle?) {
+    // Before Tauri starts the core, which reads saved logins.
+    Secrets.install(this)
     NativeSentry.apply(this, getSharedPreferences("sentry", MODE_PRIVATE).getBoolean("enabled", false))
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
@@ -240,17 +243,24 @@ class MainActivity : TauriActivity() {
 
     @Keep
     @JvmStatic
-    fun openAuthUrlNative(url: String) {
+    fun openAuthUrlNative(id: String, url: String, sheet: Boolean): Boolean {
       val activity = checkNotNull(instance) { "Activity is unavailable" }
-      val result = CompletableFuture<Unit>()
+      val result = CompletableFuture<Boolean>()
       activity.runOnUiThread {
         runCatching {
-          activity.authBrowser.open(Uri.parse(url)) { opened ->
+          activity.authBrowser.open(id, Uri.parse(url), sheet) { opened ->
             opened.fold(result::complete) { result.completeExceptionally(it) }
           }
         }.onFailure { result.completeExceptionally(it) }
       }
-      result.get(10, TimeUnit.SECONDS)
+      return result.get(10, TimeUnit.SECONDS)
+    }
+
+    @Keep
+    @JvmStatic
+    fun closeAuthWindowNative(id: String) {
+      val activity = instance ?: return
+      activity.runOnUiThread { activity.authBrowser.dismiss(id) }
     }
 
     @Keep
