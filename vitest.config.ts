@@ -34,6 +34,7 @@ const HAPPY_DOM_TESTS = [
   'src/lib/settings/theme-styles.test.ts',
   'src/lib/features/room/messages/reply-preview.test.ts',
   'src/lib/ui/primitives/Switcher.svelte.test.ts',
+  'src/lib/rooms/merged-timeline-reactivity.svelte.test.ts',
 ];
 
 export default mergeConfig(

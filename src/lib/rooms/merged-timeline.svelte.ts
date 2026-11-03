@@ -17,6 +17,11 @@ const MERGED_MODE: TimelineMode = { kind: 'live' };
 
 type ChildEntry = readonly [roomId: string, timeline: RoomTimeline];
 
+interface MergedView {
+  items: readonly TimelineItemView[];
+  itemRoomIds: WeakMap<TimelineItemView, string>;
+}
+
 // The core gives read_marker/timeline_start a timestamp of 0, a position
 // within one room's own list rather than a real moment in time. Sorting by
 // raw timestamp would send it to the top of the merged feed. Anchors each
@@ -78,22 +83,49 @@ export class MergedTimeline implements TimelineSnapshot {
   private paginating = $state(false);
   private session = 0;
 
-  // Derived from the children's own items, so the merge always reflects what
+  // Built from the children's own items, so the merge always reflects what
   // each child currently holds regardless of the order diffs are applied in.
-  // items and itemRoomIds come from the same computation.
-  private readonly view = $derived.by(() => this.computeView());
+  // items and itemRoomIds come from the same computation. Memoized by hand
+  // instead of with $derived: a derived belongs to the effect that was running
+  // when it was created and freezes once that effect is destroyed, while this
+  // instance is cached for the whole session but first created inside
+  // whichever page renders it. The reads below stay tracked by the caller.
+  private memo: {
+    children: readonly ChildEntry[];
+    itemLists: ReadonlyArray<readonly TimelineItemView[]>;
+    exhausted: readonly boolean[];
+    view: MergedView;
+  } | null = null;
 
   constructor(private readonly core: CoreClient) {}
+
+  private readView(): MergedView {
+    const children = this.children;
+    const itemLists = children.map(([, timeline]) => timeline.items);
+    const exhausted = children.map(([, timeline]) => timeline.backwardPagination === 'end');
+    const memo = this.memo;
+    if (
+      memo !== null &&
+      memo.children === children &&
+      memo.itemLists.every((items, index) => items === itemLists[index]) &&
+      memo.exhausted.every((end, index) => end === exhausted[index])
+    ) {
+      return memo.view;
+    }
+    const view = this.computeView();
+    this.memo = { children, itemLists, exhausted, view };
+    return view;
+  }
 
   // Items at or after the frontier: older history that some child has not
   // paginated far enough to cover is held back.
   get items(): readonly TimelineItemView[] {
-    return this.view.items;
+    return this.readView().items;
   }
 
   // Extra field beyond TimelineSnapshot. RoomTimeline has no equivalent.
   get itemRoomIds(): WeakMap<TimelineItemView, string> {
-    return this.view.itemRoomIds;
+    return this.readView().itemRoomIds;
   }
 
   // 'loading' while a pagination round is in flight, 'end' once every child
@@ -214,10 +246,7 @@ export class MergedTimeline implements TimelineSnapshot {
     await Promise.all(children.map(([, timeline]) => timeline.stop()));
   }
 
-  private computeView(): {
-    items: readonly TimelineItemView[];
-    itemRoomIds: WeakMap<TimelineItemView, string>;
-  } {
+  private computeView(): MergedView {
     const pairs: Array<readonly [item: TimelineItemView, roomId: string, sortKey: number]> = [];
     for (const [roomId, timeline] of this.children) {
       const items = timeline.items;
