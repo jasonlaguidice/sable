@@ -1,4 +1,5 @@
 import * as DesktopUpdateAlert from '#lib/features/sidebar/DesktopUpdateAlert.svelte';
+import * as MobileUpdateAlert from '#lib/features/sidebar/MobileUpdateAlert.svelte';
 import * as RecoveryIncompleteAlert from '#lib/features/sidebar/RecoveryIncompleteAlert.svelte';
 import * as UnverifiedDeviceAlert from '#lib/features/sidebar/UnverifiedDeviceAlert.svelte';
 import * as WebUpdateAlert from '#lib/features/sidebar/WebUpdateAlert.svelte';
@@ -21,6 +22,7 @@ export const ALERT_MODULES: BannerModule<any>[] = [
   RecoveryIncompleteAlert,
   WebUpdateAlert,
   DesktopUpdateAlert,
+  MobileUpdateAlert,
 ];
 
 export const [useAlertProviders, provideAlertProviders] =

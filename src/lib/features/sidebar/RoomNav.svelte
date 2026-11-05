@@ -861,14 +861,17 @@
             </mask>
           </defs>
           <g mask={`url(#${maskId})`}>
+            <!-- The spinning paint is a square centred on the row. Its side
+                 exceeds the row's diagonal (a row is at most as wide as the
+                 viewport), so the ring stays covered at every angle. -->
             <rect
               class="merge-ring-color"
               class:merge-ring-color-spin={spinning}
               fill={`url(#${gradientId})`}
-              style:x="calc(50% - 150vmax)"
-              style:y="calc(50% - 150vmax)"
-              style:width="300vmax"
-              style:height="300vmax"
+              style:x="calc(50% - var(--merge-ring-side) / 2)"
+              style:y="calc(50% - var(--merge-ring-side) / 2)"
+              style:width="var(--merge-ring-side)"
+              style:height="var(--merge-ring-side)"
             />
           </g>
         </svg>
@@ -1264,6 +1267,8 @@
   }
 
   .merge-ring-color {
+    --merge-ring-side: calc(100vw + 4rem);
+
     transform-box: fill-box;
     transform-origin: center;
   }
