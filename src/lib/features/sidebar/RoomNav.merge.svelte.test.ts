@@ -416,23 +416,38 @@ test('a merge row wears the animated ring, and stops animating on reduced motion
   const wrap = rowNamed('Merged')?.closest('.room-row-wrap');
   expect(wrap).toHaveClass('merged');
 
-  const ring = wrap?.querySelector('svg.merge-ring');
-  const mask = ring?.querySelector('mask');
-  const colorRect = ring?.querySelector('rect.merge-ring-color');
-  expect(mask?.querySelector('rect.merge-ring-shape')?.getAttribute('stroke')).toBe('white');
-  expect(colorRect?.getAttribute('fill')).toMatch(/^url\(#merge-ring-gradient-/);
-  expect(colorRect?.getAttribute('class')).toContain('merge-ring-color-spin');
-  expect(ring?.querySelector('linearGradient stop')).not.toBeNull();
+  const ring = wrap?.querySelector('.merge-ring');
+  const spin = ring?.querySelector('.merge-ring-spin');
+  expect(ring?.tagName).toBe('DIV');
+  expect(ring?.getAttribute('aria-hidden')).toBe('true');
+  expect(spin).not.toBeNull();
+  expect(spin?.classList.contains('merge-ring-spinning')).toBe(true);
 
   setPreference('reducedMotion', true);
   await tick();
   expect(
     rowNamed('Merged')
       ?.closest('.room-row-wrap')
-      ?.querySelector('rect.merge-ring-color')
-      ?.getAttribute('class')
-  ).not.toContain('merge-ring-color-spin');
+      ?.querySelector('.merge-ring-spin')
+      ?.classList.contains('merge-ring-spinning')
+  ).toBe(false);
 
   setPreference('reducedMotion', false);
+  instance.unmount();
+});
+
+test('a row that is not a merge wears no ring', async () => {
+  roomsFixture.rooms = [
+    makeRoom({ room_id: '!a:example.org', name: 'A', is_direct: true }),
+    makeRoom({ room_id: '!b:example.org', name: 'B', is_direct: true }),
+    makeRoom({ room_id: '!c:example.org', name: 'Unrelated', is_direct: true }),
+  ];
+  mergedRooms.createMerge('Merged', ['!a:example.org', '!b:example.org'], '!a:example.org');
+
+  const instance = await mountNav();
+  const wrap = rowNamed('Unrelated')?.closest('.room-row-wrap');
+  expect(wrap).toBeDefined();
+  expect(wrap?.querySelector('.merge-ring')).toBeNull();
+
   instance.unmount();
 });

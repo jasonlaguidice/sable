@@ -828,53 +828,10 @@
         {/if}
       {/if}
       {#if merge}
-        {@const gradientId = `merge-ring-gradient-${merge.id}`}
-        {@const maskId = `merge-ring-mask-${merge.id}`}
         {@const spinning = !prefersReducedMotion.current && !preferences.reducedMotion}
-        <svg class="merge-ring" aria-hidden="true">
-          <defs>
-            <linearGradient
-              id={gradientId}
-              gradientUnits="userSpaceOnUse"
-              x1="0%"
-              y1="0%"
-              x2="100%"
-              y2="0%"
-            >
-              <stop offset="0%" style:stop-color="var(--merge-ring-start)" />
-              <stop offset="100%" style:stop-color="var(--merge-ring-end)" />
-            </linearGradient>
-            <mask id={maskId} maskUnits="userSpaceOnUse" x="0" y="0" width="100%" height="100%">
-              <!-- style: The 0.5px inset keeps the stroke inside
-                   .room-row-wrap's own box. -->
-              <rect
-                class="merge-ring-shape"
-                fill="none"
-                stroke="white"
-                style:x="0.5px"
-                style:y="0.5px"
-                style:width="calc(100% - 3px)"
-                style:height="calc(100% - 3px)"
-                style:rx="var(--radius)"
-                style:ry="var(--radius)"
-              />
-            </mask>
-          </defs>
-          <g mask={`url(#${maskId})`}>
-            <!-- The spinning paint is a square centred on the row. Its side
-                 exceeds the row's diagonal (a row is at most as wide as the
-                 viewport), so the ring stays covered at every angle. -->
-            <rect
-              class="merge-ring-color"
-              class:merge-ring-color-spin={spinning}
-              fill={`url(#${gradientId})`}
-              style:x="calc(50% - var(--merge-ring-side) / 2)"
-              style:y="calc(50% - var(--merge-ring-side) / 2)"
-              style:width="var(--merge-ring-side)"
-              style:height="var(--merge-ring-side)"
-            />
-          </g>
-        </svg>
+        <div class="merge-ring" aria-hidden="true">
+          <div class="merge-ring-spin" class:merge-ring-spinning={spinning}></div>
+        </div>
       {/if}
     </div>
     {#if room?.room_kind === 'voice' && live > 0}
@@ -1250,31 +1207,48 @@
     margin-right: var(--space-100);
   }
 
-  /* Fills .room-row-wrap's own box, so its stroked rect can trace the same
-     border-radius: var(--radius) pill. Stroke paint straddles that path,
-     so overflow stays visible rather than clipping the outer half. */
+  /* Fills .room-row-wrap's own box. A mask that never changes subtracts the
+     content box from the full box, leaving only the border-width band, and
+     the rounded overflow clips the turning child below. */
   .merge-ring {
-    height: 100%;
-    inset: 0;
-    overflow: visible;
-    pointer-events: none;
-    position: absolute;
-    width: 100%;
-  }
-
-  .merge-ring-shape {
-    stroke-width: var(--border-width-300);
-  }
-
-  .merge-ring-color {
+    --merge-ring-half: 50cqw;
     --merge-ring-side: calc(100vw + 4rem);
 
-    transform-box: fill-box;
-    transform-origin: center;
+    border-radius: var(--radius);
+    box-sizing: border-box;
+    contain: paint;
+    container-type: inline-size;
+    inset: 0;
+    mask:
+      linear-gradient(black 0 0) content-box,
+      linear-gradient(black 0 0);
+    mask-composite: exclude;
+    overflow: hidden;
+    padding: var(--border-width-300);
+    pointer-events: none;
+    position: absolute;
+  }
+
+  /* A square centred on the row and larger than its diagonal, so the
+     two-colour band stays under the ring at every angle. --merge-ring-half is
+     half the row's width. */
+  .merge-ring-spin {
+    aspect-ratio: 1;
+    background: linear-gradient(
+      90deg,
+      var(--merge-ring-start) calc(50% - var(--merge-ring-half)),
+      var(--merge-ring-end) calc(50% + var(--merge-ring-half))
+    );
+    left: 50%;
+    position: absolute;
+    top: 50%;
+    translate: -50% -50%;
+    width: var(--merge-ring-side);
+    will-change: transform;
   }
 
   @media (prefers-reduced-motion: no-preference) {
-    .merge-ring-color-spin {
+    .merge-ring-spinning {
       animation: merge-ring-spin 7s linear infinite;
     }
   }
