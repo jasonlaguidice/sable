@@ -401,12 +401,13 @@ async fn room_list_keeps_joined_rooms_redirected_to_a_joined_successor() {
         .await;
     let (core, mut events) = core_with_events(&server, client).await;
     let SubscribeRoomListOk { subscription, .. } =
-        core.run(SubscribeRoomListParams {}).await.unwrap();
+        core.run(SubscribeRoomListParams::default()).await.unwrap();
     let diffs = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             if let Some(CoreEvent::RoomListDiff {
                 subscription: current,
                 diffs,
+                ..
             }) = events.recv().await
                 && current == subscription
             {
@@ -441,13 +442,14 @@ async fn a_synced_room_rule_reaches_the_listed_room() {
     server.sync_joined_room(&client, room_id).await;
     let (core, mut events) = core_with_events(&server, client.clone()).await;
     let SubscribeRoomListOk { subscription, .. } =
-        core.run(SubscribeRoomListParams {}).await.unwrap();
+        core.run(SubscribeRoomListParams::default()).await.unwrap();
     let mut next_room = async || {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 if let Some(CoreEvent::RoomListDiff {
                     subscription: current,
                     diffs,
+                    ..
                 }) = events.recv().await
                     && current == subscription
                     && let Some(room) = diffs.into_iter().find_map(|diff| match diff {
@@ -485,6 +487,200 @@ async fn a_synced_room_rule_reaches_the_listed_room() {
         Some(crate::protocol::NotificationModeView::Mentions)
     );
     core.run(UnsubscribeParams { subscription }).await.unwrap();
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "shares sync fixtures across room states, join rules and moderation capabilities"
+)]
+async fn join_requests_include_only_moderatable_joined_knock_rooms() {
+    use matrix_sdk::ruma::{events::room::member::MembershipState, user_id};
+    use matrix_sdk_test::{InvitedRoomBuilder, LeftRoomBuilder, event_factory::EventFactory};
+
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let own_user_id = client.user_id().unwrap();
+    let alice = user_id!("@alice:example.org");
+    let cases = [
+        (room_id!("!invite:example.org"), "knock", 0, 100, true),
+        (
+            room_id!("!kick:example.org"),
+            "knock_restricted",
+            100,
+            0,
+            true,
+        ),
+        (room_id!("!both:example.org"), "knock", 0, 0, true),
+        (room_id!("!forbidden:example.org"), "knock", 100, 100, true),
+        (room_id!("!private:example.org"), "invite", 0, 0, true),
+        (room_id!("!public:example.org"), "public", 0, 0, true),
+        (room_id!("!empty:example.org"), "knock", 0, 0, false),
+        (room_id!("!left:example.org"), "knock", 0, 0, true),
+        (room_id!("!invited:example.org"), "knock", 0, 0, true),
+    ];
+    for (room_id, join_rule, invite, kick, knocking) in cases {
+        let factory = EventFactory::new().room(room_id).sender(own_user_id);
+        let mut members = vec![factory.member(own_user_id).into_raw()];
+        if knocking {
+            members.push(
+                factory
+                    .member(alice)
+                    .membership(MembershipState::Knock)
+                    .display_name("Alice")
+                    .into_raw(),
+            );
+        }
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id)
+                    .add_state_bulk(members.clone())
+                    .add_state_event(factory.create(own_user_id, "10".try_into().unwrap()))
+                    .add_state_event(
+                        Raw::new(&json!({
+                            "type": "m.room.join_rules", "state_key": "", "sender": own_user_id,
+                            "event_id": "$rules", "origin_server_ts": 1,
+                            "content": {"join_rule": join_rule}
+                        }))
+                        .unwrap()
+                        .cast_unchecked(),
+                    )
+                    .add_state_event(
+                        Raw::new(&json!({
+                            "type": "m.room.power_levels", "state_key": "", "sender": own_user_id,
+                            "event_id": "$levels", "origin_server_ts": 1,
+                            "content": {"invite": invite, "kick": kick}
+                        }))
+                        .unwrap()
+                        .cast_unchecked(),
+                    ),
+            )
+            .await;
+        let eligible = matches!(join_rule, "knock" | "knock_restricted")
+            && (invite == 0 || kick == 0)
+            && !matches!(
+                room_id.as_str(),
+                "!left:example.org" | "!invited:example.org"
+            );
+        Mock::given(method("GET"))
+            .and(path(format!("/_matrix/client/v3/rooms/{room_id}/members")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"chunk": members})))
+            .expect(u64::from(eligible))
+            .mount(server.server())
+            .await;
+    }
+    server
+        .mock_sync()
+        .ok_and_run(&client, |builder| {
+            builder
+                .add_invited_room(
+                    InvitedRoomBuilder::new(room_id!("!invited:example.org")).add_state_event(
+                        Raw::new(&json!({
+                            "type": "m.room.join_rules", "state_key": "", "sender": own_user_id,
+                            "content": {"join_rule": "knock"}
+                        }))
+                        .unwrap()
+                        .cast_unchecked(),
+                    ),
+                )
+                .add_left_room(LeftRoomBuilder::new(room_id!("!left:example.org")));
+        })
+        .await;
+    let core = core(&server, client).await;
+    let response = core.call("members.join_requests", "{}").await.unwrap();
+    let response: serde_json::Value = serde_json::from_str(response.get()).unwrap();
+    assert_eq!(response["failed"], false);
+    let rooms = response["rooms"].as_array().unwrap();
+    assert_eq!(rooms.len(), 3);
+    for (room_id, _, invite, kick, _) in cases.into_iter().take(3) {
+        let group = rooms
+            .iter()
+            .find(|group| group["room_id"] == room_id.as_str())
+            .unwrap();
+        let members = core
+            .run(crate::api::members::ListParams {
+                room_id: room_id.to_owned(),
+                memberships: vec![crate::protocol::MembershipView::Knock],
+            })
+            .await
+            .unwrap();
+        let permissions = core
+            .run(crate::api::members::PermissionsParams {
+                room_id: room_id.to_owned(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(group["members"], serde_json::to_value(&members).unwrap());
+        assert_eq!(
+            group["permissions"],
+            serde_json::to_value(&permissions).unwrap()
+        );
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].user_id, alice);
+        assert_eq!(members[0].display_name.as_deref(), Some("Alice"));
+        assert_eq!(permissions.can_invite, invite == 0);
+        assert_eq!(permissions.can_kick, kick == 0);
+    }
+}
+
+#[tokio::test]
+async fn join_requests_keep_other_rooms_when_members_fail_to_load() {
+    use matrix_sdk::ruma::{
+        events::room::member::{MembershipState, RoomMemberEvent},
+        user_id,
+    };
+    use matrix_sdk_test::event_factory::EventFactory;
+
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let own_user_id = client.user_id().unwrap();
+    let alice = user_id!("@alice:example.org");
+    let good = room_id!("!good:example.org");
+    let bad = room_id!("!bad:example.org");
+    for room_id in [good, bad] {
+        let factory = EventFactory::new().room(room_id).sender(own_user_id);
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id)
+                    .add_state_event(factory.member(own_user_id))
+                    .add_state_event(factory.create(own_user_id, "10".try_into().unwrap()))
+                    .add_state_event(
+                        Raw::new(&json!({
+                            "type": "m.room.join_rules", "state_key": "", "sender": own_user_id,
+                            "event_id": "$rules", "origin_server_ts": 1,
+                            "content": {"join_rule": "knock"}
+                        }))
+                        .unwrap()
+                        .cast_unchecked(),
+                    ),
+            )
+            .await;
+        let response = if room_id == good {
+            ResponseTemplate::new(200).set_body_json(json!({"chunk": [
+                factory.member(own_user_id).into_raw::<RoomMemberEvent>(),
+                factory.member(alice).membership(MembershipState::Knock).into_raw::<RoomMemberEvent>()
+            ]}))
+        } else {
+            ResponseTemplate::new(403)
+                .set_body_json(json!({"errcode": "M_FORBIDDEN", "error": "Forbidden"}))
+        };
+        Mock::given(method("GET"))
+            .and(path(format!("/_matrix/client/v3/rooms/{room_id}/members")))
+            .respond_with(response)
+            .expect(1)
+            .mount(server.server())
+            .await;
+    }
+    let core = core(&server, client).await;
+    let response = core.call("members.join_requests", "{}").await.unwrap();
+    let response: serde_json::Value = serde_json::from_str(response.get()).unwrap();
+    assert_eq!(response["failed"], true);
+    let rooms = response["rooms"].as_array().unwrap();
+    assert_eq!(rooms.len(), 1);
+    assert_eq!(rooms[0]["room_id"], good.as_str());
+    assert_eq!(rooms[0]["members"][0]["user_id"], alice.as_str());
 }
 
 #[tokio::test]
@@ -578,7 +774,12 @@ async fn room_members_use_cached_or_fetched_power_levels() {
                 .members_no_sync(matrix_sdk::RoomMemberships::JOIN)
                 .await
                 .unwrap();
-            let expected: Vec<_> = expected.iter().map(crate::view::member_view).collect();
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|member| {
+                    crate::view::member_view(member, &crate::nicknames::Nicknames::default())
+                })
+                .collect();
             assert_eq!(
                 serde_json::to_value(members).unwrap(),
                 serde_json::to_value(expected).unwrap()
@@ -740,8 +941,12 @@ async fn healthy_space_summary_does_not_fetch_missing_tombstone_state() {
         &mut cache,
     )
     .await;
-    let summary =
-        crate::view::room_list_item(&item, &cache, &matrix_sdk::ruma::push::Ruleset::new());
+    let summary = crate::view::room_list_item(
+        &item,
+        &cache,
+        &matrix_sdk::ruma::push::Ruleset::new(),
+        &crate::nicknames::Nicknames::default(),
+    );
     assert_eq!(summary.room_kind, Some(RoomKind::Space));
     assert!(!summary.is_tombstoned);
 }
@@ -849,6 +1054,7 @@ async fn next_room_list_diff(
             if let Some(CoreEvent::RoomListDiff {
                 subscription: current,
                 diffs,
+                ..
             }) = events.recv().await
                 && current == subscription
             {
@@ -966,7 +1172,7 @@ async fn room_list_waits_for_stores_to_open() {
 
     let subscribing = tokio::spawn({
         let core = core.clone();
-        async move { core.run(SubscribeRoomListParams {}).await }
+        async move { core.run(SubscribeRoomListParams::default()).await }
     });
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert!(!subscribing.is_finished());
@@ -1027,7 +1233,7 @@ async fn room_list_retries_stale_spaces_when_stores_reopen() {
         .unwrap();
 
     let SubscribeRoomListOk { subscription, .. } =
-        core.run(SubscribeRoomListParams {}).await.unwrap();
+        core.run(SubscribeRoomListParams::default()).await.unwrap();
     let diffs = next_room_list_diff(&mut events, subscription).await;
     let [crate::protocol::VectorDiff::Reset { values }] = diffs.as_slice() else {
         panic!("expected initial room list, got {diffs:?}");
@@ -1454,7 +1660,8 @@ async fn messaging_a_user_reuses_the_dm_that_already_exists() {
         .await;
     let core = core(&server, client).await;
     let params: crate::api::rooms::CreateDmParams =
-        serde_json::from_value(json!({"user_id": "@bob:example.org"})).unwrap();
+        serde_json::from_value(json!({"user_id": "@bob:example.org", "encrypt_new": true}))
+            .unwrap();
     let found = core.run(params).await.unwrap();
     assert_eq!(found, room_id.as_str());
 }
@@ -1476,8 +1683,10 @@ async fn an_unencrypted_dm_request_reuses_an_unencrypted_dm() {
         })
         .await;
     let core = core(&server, client).await;
-    let params: crate::api::rooms::CreateDmParams =
-        serde_json::from_value(json!({"user_id": "@bob:example.org", "encrypted": false})).unwrap();
+    let params: crate::api::rooms::CreateDmParams = serde_json::from_value(
+        json!({"user_id": "@bob:example.org", "encrypted": false, "encrypt_new": true}),
+    )
+    .unwrap();
     let found = core.run(params).await.unwrap();
     assert_eq!(found, room_id.as_str());
 }
@@ -2648,11 +2857,11 @@ async fn recover_identity_accepts_the_passphrase_as_well_as_the_key() {
     ));
     assert!(matches!(
         recover("correct horse".to_owned()).await,
-        Err(RpcError::Failed { .. })
+        Err(RpcError::KeyStorageOutOfSync)
     ));
     assert!(matches!(
         recover(key.to_base58()).await,
-        Err(RpcError::Failed { .. })
+        Err(RpcError::KeyStorageOutOfSync)
     ));
 }
 
@@ -2746,7 +2955,14 @@ async fn an_identity_reset_retries_a_wrong_password_and_returns_the_new_key() {
         .await;
     server
         .mock_upload_cross_signing_keys()
-        .uiaa()
+        .respond_with_code_and_json(
+            401,
+            json!({
+                "flows": [{ "stages": ["m.login.password"] }],
+                "params": {},
+                "session": "oFIJVvtEOCKmRUTYKTYIIPHL"
+            }),
+        )
         .with_priority(3)
         .expect(1)
         .mount()
@@ -3577,4 +3793,216 @@ async fn knock_by_alias_targets_the_resolved_room_id() {
         .unwrap();
 
     assert_eq!(room_id, "!target:creator.example");
+}
+
+#[tokio::test]
+async fn dehydrated_device_reports_the_server_and_the_preference() {
+    use matrix_sdk::ruma::owned_device_id;
+
+    use crate::api::encryption::{DehydratedDeviceParams, SetDehydratedDeviceParams};
+    use crate::dehydrated_device::PREFERENCE_EVENT;
+    use crate::protocol::DehydratedDeviceView;
+
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let core = core(&server, client).await;
+    let preference = format!(r"/account_data/{}$", regex_lite::escape(PREFERENCE_EVENT));
+    let not_found = ResponseTemplate::new(404).set_body_json(json!({
+        "errcode": "M_NOT_FOUND",
+        "error": "not found",
+    }));
+
+    {
+        let _device = server
+            .mock_get_dehydrated_device()
+            .error_unrecognized()
+            .mount_as_scoped()
+            .await;
+        assert_eq!(
+            core.run(DehydratedDeviceParams {}).await.unwrap(),
+            DehydratedDeviceView::Unsupported
+        );
+    }
+
+    let unset = Mock::given(method("GET"))
+        .and(path_regex(&preference))
+        .respond_with(not_found)
+        .mount_as_scoped(server.server())
+        .await;
+    {
+        let _device = server
+            .mock_get_dehydrated_device()
+            .not_found()
+            .mount_as_scoped()
+            .await;
+        assert_eq!(
+            core.run(DehydratedDeviceParams {}).await.unwrap(),
+            DehydratedDeviceView::NeedsRecoveryKey
+        );
+    }
+    {
+        let _device = server
+            .mock_get_dehydrated_device()
+            .ok(&owned_device_id!("DEHYDRATED"), json!({}))
+            .mount_as_scoped()
+            .await;
+        assert_eq!(
+            core.run(DehydratedDeviceParams {}).await.unwrap(),
+            DehydratedDeviceView::Active
+        );
+    }
+    drop(unset);
+
+    Mock::given(method("PUT"))
+        .and(path_regex(&preference))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(1)
+        .mount(server.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(preference))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "enabled": false })))
+        .mount(server.server())
+        .await;
+    server
+        .mock_delete_dehydrated_device()
+        .ok(&owned_device_id!("DEHYDRATED"))
+        .mock_once()
+        .mount()
+        .await;
+    server
+        .mock_get_dehydrated_device()
+        .not_found()
+        .mount()
+        .await;
+
+    assert_eq!(
+        core.run(SetDehydratedDeviceParams { enabled: false })
+            .await
+            .unwrap(),
+        DehydratedDeviceView::Disabled
+    );
+    assert_eq!(
+        last_put_body(&server, PREFERENCE_EVENT).await,
+        json!({ "enabled": false })
+    );
+}
+
+#[tokio::test]
+async fn a_revoked_token_reads_as_logged_out() {
+    use crate::errors::ResultExt;
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    Mock::given(method("GET"))
+        .and(path_regex("/profile/"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(
+            json!({"errcode": "M_UNKNOWN_TOKEN", "error": "Token not active", "soft_logout": false}),
+        ))
+        .mount(server.server())
+        .await;
+    let (core, _events) = Core::new("test", Box::new(MemorySessionStore::default()));
+    let result = client
+        .account()
+        .fetch_user_profile()
+        .await
+        .or_failed(&core, "webpusher_support");
+    assert!(matches!(result, Err(RpcError::NotLoggedIn)));
+}
+
+#[tokio::test]
+async fn an_unchanged_room_row_is_rebuilt_without_reading_room_state() {
+    use matrix_sdk_test::{User, event_factory::EventFactory};
+
+    let server = MatrixMockServer::new().await;
+    let (client, reads) = crate::store_reads::counting_client(&server).await;
+    let room_id = room_id!("!group:example.org");
+    let factory = EventFactory::new().room(room_id).sender(User::Alice);
+    let first = matrix_sdk::ruma::mxc_uri!("mxc://example.org/first");
+    let second = matrix_sdk::ruma::mxc_uri!("mxc://example.org/second");
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id).add_state_event(factory.room_avatar().url(first)),
+        )
+        .await;
+    let item = RoomListItem::from(client.get_room(room_id).unwrap());
+    let diffs = [VectorDiff::Set {
+        index: 0,
+        value: item.clone(),
+    }];
+    let mut cache = HashMap::new();
+    crate::view::enrich_room_batch(&diffs, &mut cache).await;
+    assert_eq!(cache[room_id].avatar_url.as_deref(), Some(first.as_str()));
+
+    reads.reset();
+    for _ in 0..10 {
+        crate::view::enrich_room_batch(&diffs, &mut cache).await;
+    }
+    assert_eq!(
+        reads.state(),
+        0,
+        "re-emitted rows reuse their resolved avatar"
+    );
+
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id).add_state_event(factory.room_avatar().url(second)),
+        )
+        .await;
+    reads.reset();
+    crate::view::enrich_room_batch(&diffs, &mut cache).await;
+    assert_eq!(cache[room_id].avatar_url.as_deref(), Some(second.as_str()));
+    assert_eq!(reads.state(), 1, "a new avatar is resolved once");
+}
+
+#[tokio::test]
+async fn opening_a_room_returns_its_power_levels() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room_id = room_id!("!levels:example.org");
+    let own = client.user_id().unwrap().to_owned();
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_state_event(
+                    Raw::new(&json!({
+                        "type": "m.room.create", "state_key": "", "sender": own,
+                        "event_id": "$create", "origin_server_ts": 1,
+                        "content": { "room_version": "10", "creator": own },
+                    }))
+                    .unwrap()
+                    .cast_unchecked(),
+                )
+                .add_state_event(
+                    Raw::new(&json!({
+                        "type": "m.room.power_levels", "state_key": "", "sender": own,
+                        "event_id": "$levels", "origin_server_ts": 2,
+                        "content": { "invite": 75, "users": { own.as_str(): 75 } },
+                    }))
+                    .unwrap()
+                    .cast_unchecked(),
+                ),
+        )
+        .await;
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::path_regex(r"/state(/[^/]+/)?$"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "errcode": "M_NOT_FOUND", "error": "not found"
+        })))
+        .mount(server.server())
+        .await;
+    let core = core(&server, client).await;
+
+    let opened = core
+        .run(crate::api::rooms::OpenParams {
+            room_id: room_id.to_owned(),
+        })
+        .await
+        .unwrap();
+
+    assert!(opened.permissions.can_invite);
+    assert_eq!(opened.power_levels.invite, 75);
+    assert_eq!(opened.power_levels.users.get(own.as_str()), Some(&75));
 }

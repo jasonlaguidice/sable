@@ -11,6 +11,8 @@ function member(userId: string, overrides: Partial<MemberView> = {}): MemberView
     avatar_url: null,
     power_level: 0,
     membership: 'join',
+    real_name: null,
+    real_avatar_url: null,
     member_ts: null,
     kicked: false,
     service: false,

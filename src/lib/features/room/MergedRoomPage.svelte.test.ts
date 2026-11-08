@@ -1692,6 +1692,8 @@ function member(userId: string, displayName: string): MemberView {
     member_ts: null,
     kicked: false,
     service: false,
+    real_name: null,
+    real_avatar_url: null,
   };
 }
 
@@ -1935,6 +1937,8 @@ test('the header menu opens one members list across every child, each user liste
     member_ts: null,
     kicked: false,
     service: false,
+    real_name: null,
+    real_avatar_url: null,
   });
   coreStub.roomMembers.mockImplementation((roomId: string) =>
     Promise.resolve(

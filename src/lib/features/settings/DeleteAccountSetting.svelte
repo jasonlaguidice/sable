@@ -1,5 +1,7 @@
 <script lang="ts">
+  import { logoutRedirectUrl } from '#lib/deployment/policy.js';
   import { CoreError } from '#src/transport';
+  import { redirectAfterLogout } from '#lib/auth/logout-redirect.js';
   import { useCoreClient } from '#lib/core/context.js';
   import { i18n } from '#lib/i18n.js';
   import { openExternalAuthUrl } from '#lib/platform/external-auth.js';
@@ -49,7 +51,9 @@
         open = false;
         return;
       }
+      const redirectUrl = logoutRedirectUrl();
       await core.logout();
+      redirectAfterLogout(core, redirectUrl);
     } catch (cause) {
       error = messageFor(cause);
     } finally {

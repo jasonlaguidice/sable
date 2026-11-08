@@ -12,7 +12,7 @@
   import { voiceChat } from '#lib/features/room/voice-chat.svelte.js';
 
   import { useCoreClient } from '#lib/core/context.js';
-  import { ancestorSpaceIds } from './abbreviations';
+  import { ancestorSpaceIds } from '#lib/rooms/spaces.js';
   import {
     abbreviationChanges,
     provideRoomAbbreviations,
@@ -28,14 +28,14 @@
   import ConversationComposer from './conversation/ConversationComposer.svelte';
   import InlineEdit from './conversation/InlineEdit.svelte';
   import { Conversation } from './conversation/conversation.svelte.js';
+  import { donateSentMessage } from '#lib/features/share/donate-sent-message.js';
   import { personaSpaces } from '#lib/features/composer/persona-spaces.js';
   import { usePersonaStore } from '#lib/personas/personas.svelte.js';
   import { i18n } from '#lib/i18n.js';
   import { afterOverlayPops, holdOverlayBack } from '#lib/platform/overlay-back.svelte.js';
   import { matrixLinkPath, copyRoomLink, roomSectionPath } from '#lib/rooms/permalink.js';
   import { backToRoomList, searchInRoom, trackRoomEntry } from './room-navigation.js';
-  import { findRoomByPathId, roomLabel, useRoomList } from '#lib/rooms/room-list.svelte.js';
-  import { profileOverrides } from '#lib/profile/profile-overrides.svelte.js';
+  import { findRoomByPathId, useRoomList } from '#lib/rooms/room-list.svelte.js';
   import { RoomMemberLoader } from '#lib/rooms/room-members.svelte.js';
   import { provideRoomCosmetics, RoomCosmetics } from '#lib/rooms/room-cosmetics.svelte.js';
   import { activeRoomTimeline } from '#lib/rooms/timeline.svelte.js';
@@ -44,6 +44,7 @@
   import { BREAKPOINTS } from '#lib/ui/breakpoints.js';
   import { composerClearance } from '#lib/ui/composer-clearance.svelte.js';
   import { PanelWidth } from '#lib/ui/panel-width.svelte.js';
+  import { providePanelStage } from '#lib/ui/motion.js';
   import { toasts } from '#lib/ui/toasts.svelte.js';
 
   import { preferences, readReceiptIsPrivate } from '#lib/settings/preferences.svelte.js';
@@ -80,7 +81,7 @@
   import RoomVoiceChat from './RoomVoiceChat.svelte';
   import RoomSidePanels from './RoomSidePanels.svelte';
   import RoomDialogs from './RoomDialogs.svelte';
-  import { RoomCallSupport } from './room-call-support.svelte.js';
+  import { offersCall, RoomCallSupport } from './room-call-support.svelte.js';
   import { refreshRoomMembers } from './room-member-refresh.svelte.js';
   import { mediaViewerState } from '#lib/ui/media/media-viewer-state.svelte.js';
 
@@ -121,6 +122,7 @@
     spaceIds: (id) => personaSpaces(roomList.rooms, id, page.params.spaceId).order,
     encrypted: () => resolvedRoom?.encrypted ?? null,
     beforeSend: () => timelineList?.resumeLive() ?? resumeLive(),
+    afterSend: (id) => donateSentMessage(core, roomList.byId(id)),
   });
   let settingsOpen = $state(false);
   let topicOpen = $state(false);
@@ -149,6 +151,7 @@
   const pinnedEvents = new PinnedEvents(core.rpc.timeline);
   const roomSession = new RoomSession(core.rpc, pinnedEvents);
   providePinnedEvents(pinnedEvents);
+  providePanelStage();
   onDestroy(() => roomSession.dispose());
   const tombstoneJoin = new TombstoneJoin(
     core.rpc,
@@ -287,10 +290,12 @@
   );
   let callOffered = $derived(
     callable &&
-      ((resolvedRoom?.is_direct ?? false) ||
-        callParticipants.length > 0 ||
-        preferences.alwaysShowCallButton ||
-        memberLoader.members.length <= 10)
+      offersCall({
+        direct: resolvedRoom?.is_direct ?? false,
+        participants: callParticipants.length,
+        members: memberLoader.members.length,
+        alwaysShow: preferences.alwaysShowCallButton,
+      })
   );
 
   let composerMounted = $state(false);
@@ -326,7 +331,7 @@
   const voiceChatWidth = new PanelWidth('sable-voice-chat-width', 400, 300, 1000);
   voiceChatWidth.restore();
   let callShown = $derived(call.roomId === resolvedRoomId && (call.active || call.failure));
-  let roomName = $derived(resolvedRoom ? roomLabel(resolvedRoom) : roomId);
+  let roomName = $derived(resolvedRoom ? resolvedRoom.display_name : roomId);
   let roomAvatar = $derived(resolvedRoom?.avatar_url ?? null);
   let roomTopic = $derived(resolvedRoom?.topic ?? null);
   let isTombstoned = $derived(resolvedRoom?.is_tombstoned ?? false);
@@ -378,9 +383,7 @@
   let mentionCount = $derived(
     accountMentionCount(roomList.rooms, roomList.notificationsFor, mergedRooms.merges)
   );
-  let pageTitle = $derived(
-    mentionCount > 0 ? `(${mentionCount}) ${roomName} - Sable` : `${roomName} - Sable`
-  );
+  let pageTitle = $derived(mentionCount > 0 ? `(${mentionCount}) ${roomName}` : roomName);
   const appLayout = new AppLayout();
   let phone = $derived(!appLayout.current);
   let pinsOpen = $state(false);
@@ -588,13 +591,11 @@
       canonical_alias: resolvedRoom?.canonical_alias ?? null,
     };
     if (!(await copyRoomLink(core, room, eventId))) toasts.error(i18n.t('errors.copyFailed'));
+    else toasts.info(i18n.t('timeline.linkCopied'));
   }
 
   function memberDisplayName(userId: string): string | null {
-    const known = memberLoader.members.find((member) => member.user_id === userId)?.display_name;
-    return profileOverrides.of(userId)
-      ? profileOverrides.name(userId, known ?? userId)
-      : (known ?? null);
+    return memberLoader.members.find((member) => member.user_id === userId)?.display_name ?? null;
   }
   /** RoomPage is mounted by the home, direct and space routes alike, so the
       current path has to survive the rewrite. */
@@ -901,6 +902,7 @@
       <RoomHeaderActions
         {panels}
         {voiceView}
+        direct={resolvedRoom?.is_direct ?? false}
         {desktop}
         widgetCount={roomSession.widgets.length}
         {canManageWidgets}
@@ -953,6 +955,9 @@
           onClose={desktop ? backToRoomList : undefined}
           onAttachments={voiceView ? undefined : toggleAttachments}
           onThreads={phone && !voiceView ? toggleThreads : undefined}
+          onNotifications={phone && !voiceView && !resolvedRoom?.is_direct
+            ? () => panels.toggleNotifications()
+            : undefined}
           onPins={phone ? () => (pinsOpen = true) : undefined}
           {pinsUnread}
           onWidgets={phone && (roomSession.widgets.length > 0 || canManageWidgets)

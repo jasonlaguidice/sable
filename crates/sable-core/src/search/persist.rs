@@ -8,8 +8,8 @@ use tracing::{info, warn};
 use super::Document;
 use crate::store::StoreError;
 
-const SCHEMA: u32 = 5;
-pub(super) const DERIVATION: u32 = 1;
+pub(super) const SCHEMA: u32 = 5;
+pub(super) const DERIVATION: u32 = 2;
 const LEGACY_SCHEMAS: [u32; 2] = [3, 4];
 
 pub(super) type ChunkId = u32;
@@ -49,9 +49,11 @@ pub(super) struct Manifest {
     pub(super) chunks: Vec<ChunkEntry>,
     pub(super) edits: Vec<(OwnedEventId, OwnedEventId)>,
     #[serde(default)]
+    pub(super) redacted: Vec<OwnedEventId>,
+    #[serde(default)]
     pub(super) pending_redactions: Vec<OwnedEventId>,
     #[serde(default)]
-    pub(super) pending_edits: Vec<Document>,
+    pub(super) pending_replacements: Vec<matrix_sdk::deserialized_responses::TimelineEvent>,
     #[serde(default)]
     pub(super) floor: u64,
     #[serde(default)]
@@ -72,8 +74,9 @@ impl Manifest {
             next_chunk,
             chunks,
             edits,
+            redacted: Vec::new(),
             pending_redactions: Vec::new(),
-            pending_edits: Vec::new(),
+            pending_replacements: Vec::new(),
             floor,
             derived: DERIVATION,
             rederive_from: 0,
@@ -149,11 +152,11 @@ enum Read<T> {
 const ZLIB_HEADER: u8 = 0x78;
 const COMPRESSION_LEVEL: u8 = 6;
 
-fn encode(json: &[u8]) -> Vec<u8> {
+pub(super) fn encode(json: &[u8]) -> Vec<u8> {
     miniz_oxide::deflate::compress_to_vec_zlib(json, COMPRESSION_LEVEL)
 }
 
-fn decode(bytes: Vec<u8>) -> Result<Vec<u8>, StoreError> {
+pub(super) fn decode(bytes: Vec<u8>) -> Result<Vec<u8>, StoreError> {
     if bytes.first() == Some(&ZLIB_HEADER) {
         miniz_oxide::inflate::decompress_to_vec_zlib(&bytes)
             .map_err(|error| StoreError::Message(format!("{error:?}")))
@@ -374,6 +377,16 @@ pub(super) async fn open(client: &matrix_sdk::Client, room_id: &OwnedRoomId) -> 
     }
 }
 
+pub(super) async fn read_manifest(
+    client: &matrix_sdk::Client,
+    room_id: &OwnedRoomId,
+) -> Option<Manifest> {
+    match read::<Manifest>(client, &manifest_key(room_id)).await {
+        Read::Found(manifest) if manifest.version == SCHEMA => Some(manifest),
+        _ => None,
+    }
+}
+
 pub(super) async fn load_chunk(
     client: &matrix_sdk::Client,
     room_id: &OwnedRoomId,
@@ -500,6 +513,16 @@ pub(super) struct StoredCrawl {
 pub(super) struct StoredCrawlRoom {
     pub(super) token: Option<String>,
     pub(super) reached_start: bool,
+    #[serde(default)]
+    pub(super) cover: Option<Cover>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Cover {
+    pub(super) from: u64,
+    pub(super) until: u64,
+    pub(super) resume: Option<String>,
+    pub(super) stops: bool,
 }
 
 pub(super) async fn load_crawl(client: &matrix_sdk::Client) -> StoredCrawl {

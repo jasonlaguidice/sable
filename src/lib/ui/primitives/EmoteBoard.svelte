@@ -42,6 +42,7 @@
     resizable?: boolean;
     /** Reactions can be plain unicode, so the board offers both on one surface. */
     unicode?: boolean;
+    unicodeOnly?: boolean;
     /** A reaction key cannot be a sticker. */
     stickers?: boolean;
     reactions?: boolean;
@@ -58,6 +59,7 @@
     variant = 'popover',
     resizable = false,
     unicode = false,
+    unicodeOnly = false,
     stickers = true,
     reactions = false,
     gifs = null,
@@ -110,6 +112,11 @@
   let chosen = $state.raw({ key: '', row: 0, col: 0 });
 
   $effect(() => {
+    if (unicodeOnly) {
+      loading = false;
+      packs = [];
+      return;
+    }
     let cancelled = false;
     const accountId = core.session?.account_id ?? null;
     loading = true;
@@ -233,7 +240,7 @@
   );
   const emojiColumns = $derived(
     Math.max(
-      narrowSheet ? 6 : 8,
+      narrowSheet ? 6 : 7,
       Math.floor((emojiRowWidth + imageCell.gap) / (imageCell.width + imageCell.gap))
     )
   );
@@ -1160,13 +1167,13 @@
     cursor: pointer;
     font: inherit;
     font-size: var(--font-size-small);
-    margin-bottom: var(--space-300);
+    margin: var(--space-200);
     overflow: hidden;
     padding: var(--space-150) var(--space-200);
     text-align: left;
     text-overflow: ellipsis;
     white-space: nowrap;
-    width: 100%;
+    width: 98%;
   }
 
   .free-text:hover {

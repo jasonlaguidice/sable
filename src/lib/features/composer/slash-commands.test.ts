@@ -27,6 +27,7 @@ import {
 } from './slash-commands';
 
 import en from '../../../locales/en.json' with { type: 'json' };
+import { testPersona } from '#lib/personas/persona.ts';
 
 function fakeCommands() {
   return {
@@ -109,6 +110,7 @@ function context(
     roomId: '!room:example.org',
     userId: '@me:example.org',
     developerTools: true,
+    e2eePolicy: () => Promise.resolve({ defaultEncrypted: true, forceDisabled: false }),
     rpc: {
       ...rpc,
       account: commands,
@@ -244,15 +246,15 @@ test.each(['hug', 'cuddle', 'wave', 'poke', 'headpat'] as const)(
 test('a mention pill stands in for the user id a command asks for', async () => {
   const commands = fakeCommands();
 
-  await runSlash('/headpat @Erwan', {
+  await runSlash('/headpat @Kris', {
     ...context(commands),
-    formatted: '/headpat <a href="https://matrix.to/#/@erwan:example.org">@Erwan</a>',
+    formatted: '/headpat <a href="https://matrix.to/#/@kris:example.org">@Kris</a>',
   });
 
   expect(commands.sendGesture).toHaveBeenCalledWith({
     room_id: '!room:example.org',
     gesture: 'headpat',
-    target: '@erwan:example.org',
+    target: '@kris:example.org',
   });
 });
 
@@ -653,21 +655,9 @@ test('/addwidget shows its usage for a url the core refuses', async () => {
 test('/pmpproxy appends a persona trigger', async () => {
   const rpc = fakeRpc();
   const persona = {
+    ...testPersona,
     id: 'alt',
     display_name: 'Alt',
-    avatar_url: null,
-    pronouns: [],
-    color_on_light: null,
-    color_on_dark: null,
-    triggers: [],
-    pluralkit: null,
-    last_used: null,
-    alternate_avatars: null,
-    biography: null,
-    banner_url: null,
-    is_animal: null,
-    has_animal: null,
-    animal_need: null,
   } satisfies PersonaView;
   rpc.personas.list.mockResolvedValueOnce({
     personas: [persona],
@@ -884,6 +874,8 @@ function member(userId: string, membership: MemberView['membership'] = 'join'): 
   return {
     user_id: userId,
     display_name: null,
+    real_name: null,
+    real_avatar_url: null,
     avatar_url: null,
     power_level: 0,
     membership,

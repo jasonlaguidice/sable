@@ -10,7 +10,6 @@
   sable-wasm-bindgen-cli,
   binaryen,
   lld,
-  sable-deepfilternet-assets,
 }:
 
 let
@@ -26,19 +25,15 @@ stdenv.mkDerivation (finalAttrs: {
 
   cargoDeps = rustPlatform.fetchCargoVendor {
     inherit (finalAttrs) src;
-    hash = "sha256-JEPMdbY05/heDteq3ryRIQFriYgehF6x5GpSCGOBc1g=";
+    hash = "sha256-/KMNPgiuHiVvsKlKATXEGMHWVdr0lrIeSzWGpvEutBQ=";
   };
 
   pnpmDeps = fetchPnpmDeps {
     inherit (finalAttrs) pname version src;
     inherit pnpm;
     fetcherVersion = 4;
-    hash = "sha256-Az3aORaRBJ5Xi+SGHF7mVfEPaGG7/5qZEyMKgZBpAXA=";
+    hash = "sha256-R7zAnL8MApMBGHjN8hOBp3oLI01F8PsYFZcMPKMZdig=";
   };
-
-  postPatch = ''
-    cp --no-preserve all -r ${sable-deepfilternet-assets} static/deepfilternet3
-  '';
 
   nativeBuildInputs = [
     pnpm
@@ -52,7 +47,11 @@ stdenv.mkDerivation (finalAttrs: {
     rustPlatform.cargoSetupHook
   ];
 
-  env.VITE_BUILD_HASH = src.shortRev or src.dirtyShortRev or "";
+  env = {
+    SABLE_FOSS = "1";
+    VITE_APP_VERSION = finalAttrs.version;
+    VITE_BUILD_HASH = src.shortRev or src.dirtyShortRev or "";
+  };
 
   buildPhase = ''
     runHook preBuild

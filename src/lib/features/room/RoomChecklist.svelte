@@ -2,7 +2,6 @@
   import CheckIcon from 'phosphor-svelte/lib/CheckIcon';
 
   import type { RoomListItemView } from '#src/generated/protocol';
-
   import Avatar from '#lib/ui/primitives/Avatar.svelte';
   import '#lib/ui/primitives/menu.css';
   import { scrollHint } from '#lib/ui/scroll-hint.js';
@@ -36,7 +35,7 @@
           toggle(room.room_id);
         }}
       >
-        <Avatar size="small" id={room.room_id} src={room.avatar_url} name={room.name} />
+        <Avatar size="small" id={room.room_id} src={room.display_avatar_url} name={label(room)} />
         <span class="name">{label(room)}</span>
         {#if room.canonical_alias}<span class="alias">{room.canonical_alias}</span>{/if}
         <span class="tick" aria-hidden="true">

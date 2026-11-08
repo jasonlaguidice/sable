@@ -3,6 +3,7 @@ package moe.sable.client
 import android.content.Intent
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.res.Configuration
 import android.graphics.drawable.ColorDrawable
 import android.net.Uri
 import android.net.ConnectivityManager
@@ -13,6 +14,7 @@ import android.provider.OpenableColumns
 import android.util.Log
 import android.util.Base64
 import android.webkit.WebView
+import android.webkit.JavascriptInterface
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.annotation.Keep
@@ -35,9 +37,10 @@ import org.json.JSONObject
 
 class MainActivity : TauriActivity() {
   private external fun nativeInitSystemBars()
-  private external fun nativeNetworkChanged(unmetered: Boolean)
+  private external fun nativeNetworkChanged(available: Boolean, unmetered: Boolean)
   private var networkCallback: ConnectivityManager.NetworkCallback? = null
   private var fullscreenClient: FullscreenChromeClient? = null
+  private var mainWebView: WebView? = null
   private val authBrowser = AuthBrowser(this)
   private val fullscreenBackCallback = object : OnBackPressedCallback(false) {
     override fun handleOnBackPressed() {
@@ -69,13 +72,14 @@ class MainActivity : TauriActivity() {
       override fun onAvailable(network: Network) {
         if (instance !== this@MainActivity) return
         current = network
-        nativeNetworkChanged(false)
+        nativeNetworkChanged(true, false)
       }
 
       override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
         if (instance !== this@MainActivity) return
         if (network != current) return
         nativeNetworkChanged(
+          true,
           capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
           capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) &&
           !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
@@ -86,11 +90,11 @@ class MainActivity : TauriActivity() {
         if (instance !== this@MainActivity) return
         if (network != current) return
         current = null
-        nativeNetworkChanged(false)
+        nativeNetworkChanged(false, false)
       }
     }
     runCatching {
-      nativeNetworkChanged(false)
+      nativeNetworkChanged(connectivity.activeNetwork != null, false)
       connectivity.registerDefaultNetworkCallback(callback)
       networkCallback = callback
     }.onFailure { error ->
@@ -99,6 +103,8 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onWebViewCreate(webView: WebView) {
+    mainWebView = webView
+    webView.addJavascriptInterface(SystemTheme(), "__sableAndroidSystemTheme")
     onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
       override fun handleOnBackPressed() {
         webView.evaluateJavascript(
@@ -117,6 +123,21 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  @Keep
+  private inner class SystemTheme {
+    @JavascriptInterface
+    fun isDarkMode(): Boolean =
+      resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+  }
+
+  override fun onConfigurationChanged(newConfig: Configuration) {
+    super.onConfigurationChanged(newConfig)
+    mainWebView?.evaluateJavascript(
+      "window.dispatchEvent(new Event('sable:system-theme-changed'))",
+      null
+    )
+  }
+
   private fun setFullscreenVideo(active: Boolean) {
     val controller = WindowCompat.getInsetsController(window, window.decorView)
     if (active) {
@@ -129,6 +150,7 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onNewIntent(intent: Intent) {
+    setIntent(intent)
     super.onNewIntent(intent)
     stageShareIntent(intent)
   }
@@ -222,6 +244,7 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onDestroy() {
+    mainWebView = null
     authBrowser.close()
     networkCallback?.let {
       runCatching {
@@ -231,7 +254,7 @@ class MainActivity : TauriActivity() {
     networkCallback = null
     if (instance === this) {
       instance = null
-      nativeNetworkChanged(false)
+      nativeNetworkChanged(true, false)
     }
     super.onDestroy()
   }

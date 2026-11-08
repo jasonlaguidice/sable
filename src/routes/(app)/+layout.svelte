@@ -8,7 +8,7 @@
   import { followSettingsLink } from '#lib/features/settings/settings-navigation.js';
   import { AppLayout } from '#lib/ui/app-layout.svelte.js';
   import { useCoreClient } from '#lib/core/context.js';
-  import { provideRoomList, RoomList } from '#lib/rooms/room-list.svelte.js';
+  import { provideRoomList, RoomList, roomListOptions } from '#lib/rooms/room-list.svelte.js';
   import { mergeIdForChildRoom, mergedRooms, type Merge } from '#lib/rooms/merged-rooms.svelte.js';
   import { roomSectionPath } from '#lib/rooms/permalink.js';
   import {
@@ -25,15 +25,21 @@
     provideRoomScopes,
     RoomScopes,
   } from '#lib/features/room/messages/message-scope.svelte.js';
-  import { backToRoomList, contextSearchPath } from '#lib/features/room/room-navigation.js';
+  import {
+    backToRoomList,
+    contextSearchPath,
+    trackRouteFocus,
+  } from '#lib/features/room/room-navigation.js';
   import { MESSAGE_SEARCH_FIELD_ID } from '#lib/features/search/message-search.svelte.js';
   import { InviteActions } from '#lib/rooms/invites.svelte.js';
   import { dismissedInvites } from '#lib/rooms/dismissed-invites.svelte.js';
   import { dmSpaces } from '#lib/rooms/dm-spaces.svelte.js';
+  import { spaceNotifications } from '#lib/rooms/space-notifications.svelte.js';
   import { profileOverrides } from '#lib/profile/profile-overrides.svelte.js';
   import { supporter } from '#lib/supporter/supporter.svelte.js';
   import { PresenceStore, providePresenceStore } from '#lib/rooms/presence.svelte.js';
-  import { goto } from '$app/navigation';
+  import { afterNavigate, goto, onNavigate } from '$app/navigation';
+  import { tabTransition } from '#lib/ui/tab-transition.js';
   import { afterOverlayPops } from '#lib/platform/overlay-back.svelte.js';
   import { resolve } from '$app/paths';
   import { i18n } from '#lib/i18n.js';
@@ -51,6 +57,7 @@
     watchNativePushTokens,
     watchNativeNotificationActions,
     watchNativeNotificationClicks,
+    type NativeNotificationTarget,
   } from '#lib/platform/native-notifications.js';
   import { deliversWebPush } from '#lib/platform/notifications.js';
   import { hostsServiceWorker } from '#lib/platform/service-worker.js';
@@ -60,6 +67,7 @@
   import { keepStorage } from '#lib/platform/persistent-storage.js';
   import { electronBridge, type ScreenShareCandidate } from '#lib/platform/electron.js';
   import { type FaviconState, faviconState, setFavicon } from '#lib/ui/favicon.js';
+  import { faviconUrl } from '#lib/deployment/brand.js';
   import idleFavicon from '#lib/assets/favicon.png';
   import unreadFavicon from '#lib/assets/res/svg/unread.svg';
   import highlightFavicon from '#lib/assets/res/svg/highlight.svg';
@@ -89,7 +97,8 @@
   import {
     callNotificationAction,
     inviteNotificationAction,
-    openNativeNotification,
+    NativeNotificationOpener,
+    type NativeNotificationOpen,
     selectNotificationAccount,
     performNotificationAction,
   } from '#lib/features/notifications/native-actions.js';
@@ -131,9 +140,14 @@
   import ShareTargetSheet from '#lib/features/share/ShareTargetSheet.svelte';
   import { ShareInbox, watchSharedContent } from '#lib/features/share/share-inbox.svelte.js';
   import ShortcutsHelpDialog from '#lib/ui/shortcuts/ShortcutsHelpDialog.svelte';
+  import { cycleRegion, focusRegion } from '#lib/ui/shortcuts/focus-regions.js';
   import { registerGlobalShortcuts } from '#lib/ui/shortcuts/global-shortcuts.js';
+  import { registerDesktopCallShortcuts } from '#lib/features/call/desktop-shortcuts.svelte.js';
   import { paletteState, shortcutsHelpState } from '#lib/ui/shortcuts/palette-state.svelte.js';
-  import { unreadConversationsByPriority } from '#lib/ui/shortcuts/room-jump.js';
+  import {
+    unreadConversationAtOffset,
+    unreadConversationsByPriority,
+  } from '#lib/ui/shortcuts/room-jump.js';
   import { markRoomsRead } from '#lib/features/sidebar/nav-rooms.js';
   import { hasUnread } from '#lib/rooms/unread.js';
   import { visibleRoomOrder } from '#lib/features/sidebar/visible-rooms.svelte.js';
@@ -146,8 +160,13 @@
 
   let { children }: Props = $props();
   const core = useCoreClient();
+  const notificationOpener = new NativeNotificationOpener(core);
+  onDestroy(() => notificationOpener.cancel());
   const roomList = new RoomList(core);
   provideRoomList(roomList);
+  $effect(() => {
+    roomList.setOptions(roomListOptions());
+  });
   const spaceSidebar = new SpaceSidebar();
   provideSpaceSidebar(spaceSidebar);
   providePersonaStore(new PersonaStore(core));
@@ -165,6 +184,11 @@
     roomName: (roomId) => roomList.byId(roomId)?.name,
   });
   provideCallSession(callSession);
+  onMount(() => registerDesktopCallShortcuts(callSession));
+  $effect(() => {
+    const inputMode = preferences.callInputMode;
+    untrack(() => callSession.setInputMode(inputMode));
+  });
   $effect(() => {
     void core.accountRevision;
     return () => void callSession.leave();
@@ -221,6 +245,24 @@
   let openConversation = $derived(
     openConversationId(roomList.rooms, mergedRooms.merges, page.params.roomId)
   );
+
+  let routeAccountId = $state<string | null>(null);
+  afterNavigate(() => {
+    routeAccountId = core.session?.account_id ?? null;
+  });
+  $effect(() => {
+    if (routeAccountId === null && core.session) routeAccountId = core.session.account_id;
+  });
+  let previousAccountRoute = $derived(
+    routeAccountId !== null &&
+      core.session !== null &&
+      core.session.account_id !== routeAccountId &&
+      (page.params.roomId !== undefined || page.params.spaceId !== undefined)
+  );
+  $effect(() => {
+    if (previousAccountRoute) void goto(resolve('/(app)/rooms'), { replace: true });
+  });
+
   let incoming = $derived(incomingCalls.calls.at(0) ?? null);
   let loadingAnimal = $derived(preferences.loadingAnimal || null);
 
@@ -302,6 +344,7 @@
     void callSession.join(roomId, { microphone: !preferences.callMicrophoneMuted, camera: false });
   }
   const appLayout = new AppLayout();
+  onNavigate((navigation) => tabTransition(navigation, !appLayout.current));
 
   let wasSignedIn = false;
 
@@ -379,7 +422,7 @@
   }
 
   const FAVICONS: Record<FaviconState, string> = {
-    idle: idleFavicon,
+    idle: faviconUrl() ?? idleFavicon,
     unread: unreadFavicon,
     highlight: highlightFavicon,
   };
@@ -543,6 +586,8 @@
       .setSearchOptions({
         disk_budget_mb: Number(preferences.searchIndexLimit),
         crawler: preferences.searchCrawler,
+        backup: preferences.searchBackup,
+        backup_limit_mb: Number(preferences.searchBackupLimit),
         unmetered_only: preferences.searchUnmeteredOnly,
         server_search: preferences.serverSearch,
         tuning: {
@@ -791,8 +836,7 @@
         (message.outcome === 'answer' || message.outcome === 'decline')
       ) {
         const outcome = message.outcome;
-        void openNativeNotification(
-          core,
+        void openFromNotification(
           { userId: message.userId, roomId: message.roomId, eventId: message.eventId ?? null },
           (roomId, eventId) => {
             answerFromNotification(roomId, eventId, outcome);
@@ -817,13 +861,13 @@
 
     const { roomId, userId, eventId } = pushedRoom;
     pushedRoom = null;
-    const opened =
-      userId === null
-        ? openNotification(roomId, eventId)
-        : openNativeNotification(core, { userId, roomId, eventId }, openNotification);
-    void opened.catch((error: unknown) => {
-      console.warn('[sable notifications] notification not opened', error);
-    });
+    const notifiedUser = userId ?? core.session?.user_id;
+    if (!notifiedUser) return;
+    void openFromNotification({ userId: notifiedUser, roomId, eventId }, openNotification).catch(
+      (error: unknown) => {
+        console.warn('[sable notifications] notification not opened', error);
+      }
+    );
   });
 
   $effect(() => {
@@ -906,10 +950,19 @@
       console.warn('[sable rooms] room list unavailable', error);
     });
     void spaceSidebar.start(core);
-    notifications.start(core, openNotification);
+    const userId = untrack(() => core.session?.user_id);
+    notifications.start(core, (roomId, eventId) => {
+      if (!userId) return;
+      void openFromNotification({ userId, roomId, eventId }, openNotification).catch(
+        (error: unknown) => {
+          console.warn('[sable notifications] notification not opened', error);
+        }
+      );
+    });
     presence.start(core);
     dismissedInvites.start(core);
     dmSpaces.start(core);
+    spaceNotifications.start(core);
     mediaPreviewSettings.start(core);
     profileOverrides.start(core);
     supporter.start(core);
@@ -920,10 +973,15 @@
       presence.stop();
       dismissedInvites.stop();
       dmSpaces.stop();
+      spaceNotifications.stop();
       mediaPreviewSettings.stop();
       profileOverrides.stop();
       supporter.stop();
     };
+  });
+
+  $effect(() => {
+    if (roomList.settled) spaceNotifications.apply(roomList.rooms);
   });
 
   const LEFT_CONVERSATIONS_SETTLE_MS = 2_000;
@@ -956,10 +1014,26 @@
     }
   });
 
-  async function openNotification(roomId: string, eventId: string | null): Promise<void> {
+  async function openFromNotification(
+    target: NativeNotificationTarget,
+    open: NativeNotificationOpen
+  ): Promise<void> {
+    const opening = await notificationOpener.open(target, open);
+    if (opening === 'unknown_account') toasts.error(i18n.t('nav.notificationAccountMissing'));
+    if (opening === 'switch_failed') toasts.error(i18n.t('nav.switchAccountFailed'));
+  }
+
+  async function openNotification(
+    roomId: string,
+    eventId: string | null,
+    isCurrent: () => boolean
+  ): Promise<void> {
     await tick();
+    if (!isCurrent()) return;
     await roomList.start();
+    if (!isCurrent()) return;
     await roomList.whenListed(roomId, NOTIFIED_ROOM_WAIT_MS);
+    if (!isCurrent()) return;
     if (roomList.rooms.find((room) => room.room_id === roomId)?.state === 'invited') {
       await goto(resolve('/(app)/inbox'));
       return;
@@ -1004,10 +1078,9 @@
   $effect(() => {
     if (core.status !== 'ready' || !alertsNatively()) return;
 
-    let stop: (() => void) | null = null;
-    let stopped = false;
+    const controller = new AbortController();
 
-    void Promise.all([
+    for (const watching of [
       watchNativeNotificationActions((action) => {
         const invite = inviteNotificationAction(action);
         if (invite !== null) {
@@ -1018,42 +1091,37 @@
         }
         const call = callNotificationAction(action);
         if (call !== null) {
-          void openNativeNotification(core, action, (roomId, eventId) => {
+          void openFromNotification(action, (roomId, eventId) => {
             answerFromNotification(roomId, eventId, call);
           }).catch((error: unknown) => {
             console.debug('[sable notifications] call not answered', error);
           });
           return;
         }
-        void performNotificationAction(core, action, readReceiptIsPrivate()).catch(
+        void performNotificationAction(core, action, readReceiptIsPrivate).catch(
           (error: unknown) => {
             console.debug('[sable notifications] action not performed', error);
           }
         );
-      }),
+      }, controller.signal),
       watchNativeNotificationClicks((target) => {
-        void openNativeNotification(core, target, openNotification).catch((error: unknown) => {
+        void openFromNotification(target, openNotification).catch((error: unknown) => {
           console.warn('[sable notifications] notification not opened', error);
         });
-      }),
-    ])
-      .then((offs) => {
-        stop = () => {
-          for (const off of offs) off();
-        };
-        if (stopped) stop();
-      })
-      .catch((error: unknown) => {
+      }, controller.signal),
+    ]) {
+      void watching.catch((error: unknown) => {
         console.debug('[sable notifications] native listeners not attached', error);
       });
+    }
 
     return () => {
-      stopped = true;
-      stop?.();
+      controller.abort();
+      notificationOpener.cancel();
     };
   });
 
-  let unreadCycleIndex = 0;
+  trackRouteFocus();
 
   function jumpTo(conversationId: string): void {
     // eslint-disable-next-line svelte/no-navigation-without-resolve -- conversationPath() resolves the route itself
@@ -1063,8 +1131,12 @@
   // Steps through the sidebar's jump list (visible-rooms.svelte.ts). That
   // list is still a list of rooms, so children of a merge are folded into
   // the merge that shows them: a merge cycles as one conversation.
+  function conversationOrder(): string[] {
+    return [...new Set(visibleRoomOrder().map(conversationOf))];
+  }
+
   function conversationAtOffset(conversationId: string | null, offset: number): string | null {
-    const order = [...new Set(visibleRoomOrder().map(conversationOf))];
+    const order = conversationOrder();
     if (order.length === 0) return null;
 
     const index = conversationId === null ? -1 : order.indexOf(conversationId);
@@ -1083,6 +1155,18 @@
       excludeId,
       roomList.unreadFor,
       mergedRooms.list,
+      roomList.unreadForMerge
+    );
+  }
+
+  function unreadConversationAt(direction: 1 | -1): string | null {
+    return unreadConversationAtOffset(
+      conversationOrder(),
+      openConversation,
+      direction,
+      roomList.rooms,
+      mergedRooms.list,
+      roomList.unreadFor,
       roomList.unreadForMerge
     );
   }
@@ -1109,10 +1193,19 @@
       'app.showShortcuts': () => {
         shortcutsHelpState.open = true;
       },
-      'call.toggleMute': () => {
+      'call.toggleMute': (event) => {
+        if (event.repeat || callSession.desktopShortcutStatus === 'portal') return;
         if (callSession.active && callSession.mediaReady) {
-          void callSession.setMicrophoneEnabled(!callSession.transport.microphoneEnabled);
+          void callSession.toggleMicrophone();
         }
+      },
+      'call.pushToTalk': {
+        press: () => {
+          void callSession.setTalking(true);
+        },
+        release: () => {
+          void callSession.setTalking(false);
+        },
       },
       'call.toggleDeafen': () => {
         if (callSession.active) callSession.setDeafened(!callSession.deafened);
@@ -1159,21 +1252,32 @@
       'navigation.nextUnread': () => {
         const target = unreadConversations(openConversation)[0];
         if (!target) return;
-        unreadCycleIndex = 0;
         jumpTo(target);
       },
       'navigation.cycleNextUnread': () => {
-        const unread = unreadConversations(null);
-        if (unread.length === 0) return;
-        unreadCycleIndex = (unreadCycleIndex + 1) % unread.length;
-        const target = unread[unreadCycleIndex];
+        const target = unreadConversationAt(1);
         if (target) jumpTo(target);
       },
+      'navigation.focusComposer': () => {
+        focusRegion('composer');
+      },
+      'navigation.focusTimeline': () => {
+        focusRegion('timeline');
+      },
+      'navigation.focusRoomList': () => {
+        focusRegion('rooms');
+      },
+      'navigation.focusSpaces': () => {
+        focusRegion('spaces');
+      },
+      'navigation.nextRegion': () => {
+        cycleRegion(1);
+      },
+      'navigation.previousRegion': () => {
+        cycleRegion(-1);
+      },
       'navigation.cyclePreviousUnread': () => {
-        const unread = unreadConversations(null);
-        if (unread.length === 0) return;
-        unreadCycleIndex = (unreadCycleIndex - 1 + unread.length) % unread.length;
-        const target = unread[unreadCycleIndex];
+        const target = unreadConversationAt(-1);
         if (target) jumpTo(target);
       },
     });
@@ -1186,7 +1290,9 @@
   {#key core.accountRevision}
     <a class="skip-link" href="#main-content">Skip to main content</a>
     <AppShell>
-      {@render children()}
+      {#if !previousAccountRoute}
+        {@render children()}
+      {/if}
     </AppShell>
     <MediaViewerHost />
     {#if preferences.callScreenPreview && callSession.active && callSession.views === 0 && callSession.rooms.length > 0}

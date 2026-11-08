@@ -8,6 +8,7 @@
   import { windowActivity } from '#lib/platform/window-activity.js';
   import { decodeBlurhashPixels } from '#lib/ui/blurhash.js';
   import { formatByteSize } from '#lib/ui/byte-size.js';
+  import { mediaEvents } from '#lib/ui/media-events.js';
   import { dominantColor } from '#lib/ui/dominant-color.js';
   import { DEFAULT_FRAME_MS, openGifPlayback, type GifPlayback } from '#lib/ui/gif-frames.js';
   import { mediaProgress } from '#lib/ui/media-progress.svelte.js';
@@ -61,6 +62,7 @@
     uniform?: boolean;
     tint?: boolean;
     original?: boolean;
+    freeze?: boolean;
     pixelate?: boolean;
     autoplay?: boolean | null;
     emoticon?: boolean;
@@ -93,6 +95,7 @@
     uniform = false,
     tint = false,
     original = false,
+    freeze = false,
     pixelate = true,
     autoplay = null,
     emoticon = false,
@@ -224,10 +227,11 @@
       imageLoaded &&
       cachedMediaType(core, requested, requestedWidth, requestedHeight) === 'image/svg+xml'
   );
-  let animatedGif = $derived(animatedHint !== false && (mime === 'image/gif' || named('.gif')));
-  let manualGif = $derived(animatedGif && !emoticon && !(autoplay ?? preferences.autoplayGifs));
+  let manualGif = $derived(animated && !emoticon && !(autoplay ?? preferences.autoplayGifs));
   let paused = $derived(
-    (animated || original) && (animationsPaused() || (emoticon && !preferences.autoplayStickers))
+    freeze ||
+      ((animated || original) &&
+        (animationsPaused() || (emoticon && !preferences.autoplayStickers)))
   );
   let heldFrame = $derived(paused && imageLoaded && imageElement ? stillFrame(imageElement) : null);
   let heldUrl = $derived(heldFrame ?? url);
@@ -359,9 +363,10 @@
 
   $effect(() => {
     if (!url || !manualGif) return;
+    const type = cachedMediaType(core, requested, requestedWidth, requestedHeight) || mime;
     let playback: GifPlayback | null = null;
     let active = true;
-    void openGifPlayback(url).then((opened) => {
+    void openGifPlayback(url, type || undefined).then((opened) => {
       if (!active || !opened) {
         opened?.close();
         return;
@@ -537,8 +542,7 @@
     {width}
     {height}
     aria-hidden={showCanvas ? 'true' : undefined}
-    onload={freezeFrame}
-    onerror={brokenImage}
+    {@attach mediaEvents({ load: freezeFrame, error: brokenImage })}
   />
 {/snippet}
 
@@ -546,8 +550,13 @@
   <img
     {...withoutTabindex(props)}
     bind:this={imageElement}
-    bind:clientWidth={renderedWidth}
-    bind:clientHeight={renderedHeight}
+    bind:borderBoxSize={
+      null,
+      (box: ResizeObserverSize[]) => {
+        renderedWidth = box[0]?.inlineSize ?? 0;
+        renderedHeight = box[0]?.blockSize ?? 0;
+      }
+    }
     class={['media-image-content', { tinted }]}
     style:background-color={plate ?? undefined}
     src={heldUrl}
@@ -555,8 +564,7 @@
     {width}
     {height}
     decoding="async"
-    onload={imageShown}
-    onerror={brokenImage}
+    {@attach mediaEvents({ load: imageShown, error: brokenImage })}
     {@attach (node) => {
       if (node instanceof HTMLImageElement && node.complete) loadedUrl = url;
     }}

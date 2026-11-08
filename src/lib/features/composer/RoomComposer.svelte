@@ -34,7 +34,6 @@
   import { usePersonaStore } from '#lib/personas/personas.svelte.js';
   import { outgoingPersona } from '#lib/personas/outgoing-persona.js';
   import { personaSpaces } from './persona-spaces.js';
-  import { profileOverrides } from '#lib/profile/profile-overrides.svelte.js';
   import { useRoomList } from '#lib/rooms/room-list.svelte.js';
   import { enterInsertsNewline } from '#lib/settings/enter-key.svelte.js';
   import {
@@ -128,6 +127,7 @@
   import { isVoiceRecordingSupported } from './voice-recorder-support';
   import './composer-chrome.css';
   import { resolveProxy, type ProxyMatch } from '#lib/personas/persona.js';
+  import { throttle } from '#lib/ui/throttle.svelte.js';
 
   interface Props {
     roomId: string;
@@ -321,7 +321,6 @@
   let empty = $state(true);
   let showPlaceholder = $state(true);
   let shorthandHint = $state<ProxyMatch | null>(null);
-  let shorthandHintTimeout: ReturnType<typeof setTimeout> | undefined;
   let activeFormats = $state.raw<FormatAction[]>([]);
   let activeColors = $state.raw<ActiveColors>({ fg: null, bg: null });
   let formattingOpen = $derived(preferences.formattingToolbar);
@@ -423,8 +422,7 @@
       advertisedAdminCommands.length > 0
         ? adminCommandTree(advertisedAdminCommands)
         : sources.adminCommands,
-      slashBotCommands,
-      (userId, fallback) => profileOverrides.name(userId, fallback)
+      slashBotCommands
     )
   );
 
@@ -472,8 +470,7 @@
 
   const editor = new ComposerEditor({
     media,
-    mentionName: (userId) =>
-      members.find((member) => member.user_id === userId)?.display_name ?? null,
+    mentionName: (userId) => members.find((member) => member.user_id === userId)?.real_name ?? null,
     emotes: () => sources.emotes,
     label: () => i18n.t('timeline.messagePlaceholder'),
     describedBy: hintId,
@@ -494,7 +491,7 @@
       if (change.docChanged) {
         typing.update(empty);
         scheduleDraftLinks();
-        scheduleShorthandHinting();
+        throttledShorthandHinting();
         scheduleLayout();
         draft.schedulePersist();
       }
@@ -588,7 +585,6 @@
   onDestroy(() => {
     if (layoutFrame !== undefined) cancelAnimationFrame(layoutFrame);
     if (draftLinksTimeout) clearTimeout(draftLinksTimeout);
-    if (shorthandHintTimeout) clearTimeout(shorthandHintTimeout);
     typing.stop();
     queue.dispose();
     draft.dispose();
@@ -765,21 +761,19 @@
     }, 300);
   }
 
-  function scheduleShorthandHinting(): void {
-    if (shorthandHintTimeout) clearTimeout(shorthandHintTimeout);
-    shorthandHintTimeout = setTimeout(() => {
-      const doc = editor.doc();
-      const message = doc ? (richSend ? serializeComposer(doc) : serializePlain(doc)) : null;
-      if (preferences.personaProxying && preferences.personaPicker) {
-        if (message?.body) {
-          const proxy = resolveProxy(personas.personas, message.body);
-          shorthandHint = proxy ?? null;
-        } else {
-          shorthandHint = null;
-        }
+  function shorthandHinting(): void {
+    const doc = editor.doc();
+    const message = doc ? (richSend ? serializeComposer(doc) : serializePlain(doc)) : null;
+    if (preferences.personaProxying && preferences.personaPicker) {
+      if (message?.body) {
+        const proxy = resolveProxy(personas.personas, message.body);
+        shorthandHint = proxy ?? null;
+      } else {
+        shorthandHint = null;
       }
-    }, 300);
+    }
   }
+  const throttledShorthandHinting = throttle(shorthandHinting, 300);
 
   function failureText(cause: unknown): string {
     const { key, values } = sendFailure(cause);

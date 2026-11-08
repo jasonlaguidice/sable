@@ -12,6 +12,7 @@ import type {
   ProfileView,
   MemberView,
   RoomListItemView,
+  RoomSectionsUpdate,
   RpcMethods,
   TimelineFocusView,
   RpcParams,
@@ -28,6 +29,7 @@ import type {
 
 export type RoomCoreMode =
   | 'ready'
+  | 'direct'
   | 'room_name_overflow'
   | 'thread_links'
   | 'thread_error'
@@ -132,6 +134,8 @@ export async function installFakeCore(page: Page, mode: WorkerMode): Promise<voi
     const profile: ProfileView = {
       user_id: session.user_id,
       display_name: 'E2E User',
+      real_name: 'E2E User',
+      real_avatar_url: null,
       avatar_url: null,
       bio: null,
       hero_color: null,
@@ -147,8 +151,12 @@ export async function installFakeCore(page: Page, mode: WorkerMode): Promise<voi
       supporter_awards: null,
       legacy_fields: [],
     };
-    const summary = (raw: Omit<RoomListItemView, 'notification' | 'counts'>): RoomListItemView => ({
+    const summary = (
+      raw: Omit<RoomListItemView, 'notification' | 'counts' | 'display_name' | 'display_avatar_url'>
+    ): RoomListItemView => ({
       ...raw,
+      display_name: raw.name ?? raw.canonical_alias ?? raw.room_id,
+      display_avatar_url: raw.avatar_url,
       notification: { room: null, default: raw.is_direct ? 'all' : 'mentions' },
       counts: {
         unread: Math.max(raw.unread, raw.highlight),
@@ -164,8 +172,8 @@ export async function installFakeCore(page: Page, mode: WorkerMode): Promise<voi
       topic: null,
       topic_html: null,
       avatar_url: null,
-      is_direct: false,
-      direct_targets: [],
+      is_direct: workerMode === 'direct',
+      direct_targets: workerMode === 'direct' ? ['@alice:example.test'] : [],
       join_rule: 'invite',
       tags: [],
       state: 'joined',
@@ -591,6 +599,8 @@ export async function installFakeCore(page: Page, mode: WorkerMode): Promise<voi
       notices: false,
       invites: true,
       calls: true,
+      rtc_user: true,
+      rtc_room: true,
     };
     let masterMute: boolean | null = false;
     const mentionNotificationModes: MentionNotificationsView = {
@@ -600,6 +610,58 @@ export async function installFakeCore(page: Page, mode: WorkerMode): Promise<voi
       username: 'loud',
     };
     let activePort: FakePort | null = null;
+
+    function fakeSections(rooms: readonly RoomListItemView[]): RoomSectionsUpdate {
+      const listed = rooms.filter(
+        (entry) => entry.state === 'joined' && !entry.is_tombstoned && entry.room_kind !== 'space'
+      );
+      const invited = rooms.filter((entry) => entry.state === 'invited');
+      const section = (
+        key: string,
+        members: readonly RoomListItemView[],
+        invites: readonly RoomListItemView[]
+      ) => ({
+        key,
+        favourites: [],
+        rooms: members.map((entry) => entry.room_id),
+        subspaces: [],
+        calendars: [],
+        invites: invites.map((entry) => entry.room_id),
+        unread: members.reduce(
+          (total, entry) => ({
+            unread: total.unread + entry.counts.unread,
+            notifying: total.notifying + entry.counts.notifying,
+            highlight: total.highlight + entry.counts.highlight,
+            marked: total.marked || entry.counts.marked,
+          }),
+          { unread: 0, notifying: 0, highlight: 0, marked: false }
+        ),
+        unread_rooms: members
+          .filter((entry) => entry.counts.unread > 0 || entry.counts.highlight > 0)
+          .map((entry) => entry.room_id),
+        descendants: [],
+      });
+      const direct = (entry: RoomListItemView) => entry.is_direct;
+      return {
+        sections: [
+          section('home', listed, invited),
+          section(
+            'unspaced',
+            listed.filter((entry) => !direct(entry)),
+            invited.filter((entry) => !direct(entry))
+          ),
+          section('direct', listed.filter(direct), invited.filter(direct)),
+          ...rooms
+            .filter((entry) => entry.room_kind === 'space')
+            .map((space) => section(space.room_id, [], [])),
+        ],
+        removed: [],
+        badges: rooms
+          .filter((entry) => entry.counts.unread > 0 || entry.counts.highlight > 0)
+          .map((entry) => ({ room_id: entry.room_id, counts: entry.counts })),
+        quiet_rooms: [],
+      };
+    }
 
     const servedBytes = new Map<string, Promise<Uint8Array>>();
     function servedPng(source: string): Promise<Uint8Array> {
@@ -1109,6 +1171,7 @@ export async function installFakeCore(page: Page, mode: WorkerMode): Promise<voi
             encrypted: true,
             read: false,
             thread_root: null,
+            reply: false,
           },
           {
             room_id: secondRoom.room_id,
@@ -1122,6 +1185,7 @@ export async function installFakeCore(page: Page, mode: WorkerMode): Promise<voi
             encrypted: true,
             read: true,
             thread_root: null,
+            reply: false,
           },
         ].filter(
           (item) =>
@@ -1182,9 +1246,13 @@ export async function installFakeCore(page: Page, mode: WorkerMode): Promise<voi
         return null;
       },
       'session.list_accounts': () => (signedOut ? [] : (window.__e2eAccounts ?? [session])),
-      'session.switch_account': () => {
+      'session.switch_account': (params) => {
         if (window.__e2eSwitchAccountError) throw new FakeCoreError('unavailable');
-        return session;
+        const account = window.__e2eAccounts?.find(
+          (candidate) => candidate.account_id === params.account_id
+        );
+        if (account) Object.assign(session, account);
+        return { ...session };
       },
       'session.request_open_id_token': () => ({
         access_token: 'e2e-openid-token',
@@ -1237,6 +1305,16 @@ export async function installFakeCore(page: Page, mode: WorkerMode): Promise<voi
         last_request_ms: null,
         average_request_ms: null,
         running_ms: null,
+        backup: {
+          state: 'off',
+          published_bytes: 0,
+          limit_bytes: 0,
+          rooms_published: 0,
+          rooms_imported: 0,
+          progress: null,
+          next_run_ms: null,
+          failures: 0,
+        },
       }),
       'calls.join': () => ({
         session: 1,
@@ -1276,10 +1354,22 @@ export async function installFakeCore(page: Page, mode: WorkerMode): Promise<voi
       'widgets.send_delayed_event': () => 'e2e-widget-delay',
       'widgets.send_sticky_event': () => '$e2e-widget-sticky',
       'widgets.room_sticky_events': () => [],
-      'timeline.subscribe_room_list': () => ({
-        subscription: 1,
-        rooms: joinedRooms,
-      }),
+      'timeline.subscribe_room_list': () => {
+        const rooms =
+          session.account_id === 'e2e-account'
+            ? joinedRooms
+            : joinedRooms.filter((room) => room.room_kind !== 'space');
+        queueMicrotask(() =>
+          activePort?.emit({
+            type: 'room_list_diff',
+            subscription: 1,
+            diffs: [],
+            sections: fakeSections(rooms),
+          })
+        );
+        return { subscription: 1, rooms };
+      },
+      'timeline.set_room_list_options': () => null,
       'timeline.subscribe': (params) => {
         const focus = params.focus ?? { kind: 'live' };
         window.__e2eTimelineFocus.push(focus);
@@ -1634,6 +1724,8 @@ export async function installFakeCore(page: Page, mode: WorkerMode): Promise<voi
             avatar_url:
               (window as { __e2eProfilePatch?: Partial<ProfileView> }).__e2eProfilePatch
                 ?.avatar_url ?? null,
+            real_name: 'Alice',
+            real_avatar_url: null,
             power_level: 100,
             membership: 'join',
             member_ts: null,
@@ -1698,6 +1790,18 @@ export async function installFakeCore(page: Page, mode: WorkerMode): Promise<voi
       'rooms.replaced_rooms': () => [],
       'rooms.open': (params) => ({
         permissions: roomPermissions(params.room_id),
+        power_levels: {
+          ban: 50,
+          kick: 50,
+          redact: 50,
+          invite: 0,
+          events_default: 0,
+          state_default: 50,
+          users_default: 0,
+          events: {},
+          users: { [session.user_id]: 100 },
+          notifications_room: 50,
+        },
         power_level_tags: {},
         widgets: roomStateEvents(params.room_id, 'im.vector.modular.widgets'),
         pinned_event_ids: [],
@@ -1923,6 +2027,10 @@ export async function installFakeCore(page: Page, mode: WorkerMode): Promise<voi
           type: 'room_list_diff',
           subscription: 1,
           diffs: [{ op: 'set', index: 0, value: summary({ ...room, unread: room.unread + 1 }) }],
+          sections: fakeSections([
+            summary({ ...room, unread: room.unread + 1 }),
+            ...joinedRooms.slice(1),
+          ]),
         }),
     });
 

@@ -11,8 +11,9 @@ import {
   filterRoomsByQuery,
   parentSpaceNames,
   parseJumpQuery,
-  roomDisplayName,
+  unreadConversationAtOffset,
   unreadConversationsByPriority,
+  unreadRoomAtOffset,
 } from './room-jump';
 
 function room(overrides: Partial<RoomListItemView> & { room_id: string }): RoomListItemView {
@@ -48,16 +49,6 @@ function room(overrides: Partial<RoomListItemView> & { room_id: string }): RoomL
 function latest(timestamp: number): RoomListItemView['latest_event'] {
   return { sender: null, body: '', timestamp, sending: false, event_id: null };
 }
-
-test('roomDisplayName prefers the name, then the alias, then the id', () => {
-  expect(roomDisplayName(room({ room_id: '!a:example.org', name: 'Engineering' }))).toBe(
-    'Engineering'
-  );
-  expect(
-    roomDisplayName(room({ room_id: '!a:example.org', canonical_alias: '#eng:example.org' }))
-  ).toBe('#eng:example.org');
-  expect(roomDisplayName(room({ room_id: '!a:example.org' }))).toBe('!a:example.org');
-});
 
 test('filterRoomsByQuery excludes rooms that are not joined', () => {
   const rooms = [
@@ -169,6 +160,69 @@ test('a muted merge is skipped as an unread stop', () => {
   ).toEqual([]);
 });
 
+test('unread navigation skips read rooms and wraps in both directions', () => {
+  const rooms = [
+    room({ room_id: '!a:example.org', unread: 1 }),
+    room({ room_id: '!b:example.org' }),
+    room({ room_id: '!c:example.org', unread: 2 }),
+  ];
+
+  expect(unreadRoomAtOffset(rooms, '!a:example.org', 1)?.room_id).toBe('!c:example.org');
+  expect(unreadRoomAtOffset(rooms, '!c:example.org', 1)?.room_id).toBe('!a:example.org');
+  expect(unreadRoomAtOffset(rooms, '!c:example.org', -1)?.room_id).toBe('!a:example.org');
+  expect(unreadRoomAtOffset(rooms, '!a:example.org', -1)?.room_id).toBe('!c:example.org');
+});
+
+test('unread navigation starts from the current room after it becomes read', () => {
+  const rooms = [
+    room({ room_id: '!a:example.org', unread: 1 }),
+    room({ room_id: '!b:example.org', unread: 1 }),
+    room({ room_id: '!c:example.org', unread: 1 }),
+  ];
+  expect(unreadRoomAtOffset(rooms, '!a:example.org', 1)?.room_id).toBe('!b:example.org');
+  rooms[1] = room({ room_id: '!b:example.org' });
+
+  expect(unreadRoomAtOffset(rooms, '!b:example.org', 1)?.room_id).toBe('!c:example.org');
+  expect(unreadRoomAtOffset(rooms, '!b:example.org', -1)?.room_id).toBe('!a:example.org');
+});
+
+test('unread navigation includes rooms marked unread and direct messages', () => {
+  const rooms = [
+    room({ room_id: '!a:example.org' }),
+    room({ room_id: '!b:example.org', marked_unread: true, is_direct: true }),
+  ];
+
+  expect(unreadRoomAtOffset(rooms, '!a:example.org', 1)?.room_id).toBe('!b:example.org');
+});
+
+test('unread navigation skips spaces and rooms that are not joined', () => {
+  const rooms = [
+    room({ room_id: '!space:example.org', room_kind: 'space', unread: 3 }),
+    room({ room_id: '!invite:example.org', state: 'invited', unread: 2 }),
+    room({ room_id: '!left:example.org', state: 'left', unread: 1 }),
+    room({ room_id: '!joined:example.org', unread: 1 }),
+  ];
+
+  expect(unreadRoomAtOffset(rooms, null, 1)?.room_id).toBe('!joined:example.org');
+});
+
+test('unread navigation starts at either end when no room is open', () => {
+  const rooms = [
+    room({ room_id: '!a:example.org', unread: 1 }),
+    room({ room_id: '!b:example.org', unread: 1 }),
+  ];
+
+  expect(unreadRoomAtOffset(rooms, null, 1)?.room_id).toBe('!a:example.org');
+  expect(unreadRoomAtOffset(rooms, null, -1)?.room_id).toBe('!b:example.org');
+});
+
+test('unread navigation stays put when no other room is unread', () => {
+  const rooms = [room({ room_id: '!a:example.org', unread: 1 })];
+
+  expect(unreadRoomAtOffset(rooms, '!a:example.org', 1)).toBeNull();
+  expect(unreadRoomAtOffset([], null, -1)).toBeNull();
+});
+
 test('parseJumpQuery reads the type prefix off the query', () => {
   expect(parseJumpQuery('#eng')).toEqual({ kind: 'room', text: 'eng' });
   expect(parseJumpQuery('*design')).toEqual({ kind: 'space', text: 'design' });
@@ -189,12 +243,12 @@ test('filterRoomsByQuery keeps only the prefixed kind', () => {
   expect(filterRoomsByQuery(rooms, '@desi').map((r) => r.room_id)).toEqual(['!c:example.org']);
 });
 
-test('an empty query lists recent rooms, newest first, without spaces', () => {
+test('an empty query keeps the room list order, without spaces', () => {
   const rooms = [
-    room({ room_id: '!a:example.org', latest_event: latest(10) }),
-    room({ room_id: '!b:example.org', latest_event: latest(30) }),
-    room({ room_id: '!c:example.org', room_kind: 'space', latest_event: latest(40) }),
+    room({ room_id: '!b:example.org' }),
+    room({ room_id: '!c:example.org', room_kind: 'space' }),
     room({ room_id: '!d:example.org', latest_event: latest(20) }),
+    room({ room_id: '!a:example.org', latest_event: latest(30) }),
   ];
 
   expect(filterRoomsByQuery(rooms, '').map((r) => r.room_id)).toEqual([
@@ -227,4 +281,76 @@ test('parentSpaceNames names a room after the first space that lists it', () => 
   ];
 
   expect(parentSpaceNames(rooms).get('!a:example.org')).toBe('Engineering');
+});
+
+const A = '!a:example.org';
+const B = '!b:example.org';
+const C = '!c:example.org';
+
+test('unread conversation navigation wraps in both directions and skips read ones', () => {
+  const rooms = [
+    room({ room_id: A, unread: 1 }),
+    room({ room_id: B }),
+    room({ room_id: C, unread: 2 }),
+  ];
+  const order = [A, B, C];
+
+  expect(unreadConversationAtOffset(order, A, 1, rooms)).toBe(C);
+  expect(unreadConversationAtOffset(order, C, 1, rooms)).toBe(A);
+  expect(unreadConversationAtOffset(order, C, -1, rooms)).toBe(A);
+  expect(unreadConversationAtOffset(order, A, -1, rooms)).toBe(C);
+});
+
+test('unread conversation navigation skips the current conversation and returns null when nothing else is unread', () => {
+  const rooms = [room({ room_id: A, unread: 1 }), room({ room_id: B })];
+
+  expect(unreadConversationAtOffset([A, B], A, 1, rooms)).toBeNull();
+  expect(unreadConversationAtOffset([A, B], B, 1, rooms)).toBe(A);
+});
+
+test('unread conversation navigation starts at either end when nothing is open', () => {
+  const rooms = [
+    room({ room_id: A, unread: 1 }),
+    room({ room_id: B }),
+    room({ room_id: C, unread: 1 }),
+  ];
+
+  expect(unreadConversationAtOffset([A, B, C], null, 1, rooms)).toBe(A);
+  expect(unreadConversationAtOffset([A, B, C], null, -1, rooms)).toBe(C);
+});
+
+test('unread conversation navigation skips spaces and rooms that are not joined', () => {
+  const rooms = [
+    room({ room_id: '!space:example.org', room_kind: 'space', unread: 3 }),
+    room({ room_id: '!invite:example.org', state: 'invited', unread: 2 }),
+    room({ room_id: A, unread: 1 }),
+  ];
+  const order = ['!space:example.org', '!invite:example.org', A];
+
+  expect(unreadConversationAtOffset(order, null, 1, rooms)).toBe(A);
+});
+
+test('unread conversation navigation treats a merge as one stop addressed by its merge id', () => {
+  const rooms = [
+    room({ room_id: A, unread: 2 }),
+    room({ room_id: B, unread: 1 }),
+    room({ room_id: C, unread: 1 }),
+  ];
+  const merges = [merge('merge1', [A, B])];
+  const order = ['merge1', C];
+  const args = [rooms, merges, roomUnread, mergeUnreadIn(rooms)] as const;
+
+  expect(unreadConversationAtOffset(order, null, 1, ...args)).toBe('merge1');
+  expect(unreadConversationAtOffset(order, 'merge1', 1, ...args)).toBe(C);
+  expect(unreadConversationAtOffset(order, C, 1, ...args)).toBe('merge1');
+  expect(unreadConversationAtOffset(order, 'merge1', -1, ...args)).toBe(C);
+});
+
+test('unread conversation navigation skips a muted merge', () => {
+  const rooms = [room({ room_id: A, unread: 2 }), room({ room_id: C, unread: 1 })];
+  const merges = [merge('merge1', [A], 'mute')];
+
+  expect(
+    unreadConversationAtOffset(['merge1', C], C, 1, rooms, merges, roomUnread, mergeUnreadIn(rooms))
+  ).toBeNull();
 });

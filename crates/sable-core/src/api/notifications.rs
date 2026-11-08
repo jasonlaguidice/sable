@@ -23,6 +23,7 @@ domain! {
     remove_keyword,
     set_keyword_mode,
     set_room_notification_mode,
+    set_rooms_notification_mode,
     set_default_mode,
     set_mention_notifications,
     set_event_notification,
@@ -36,6 +37,7 @@ domain! {
     push_rules,
     set_push_rule_enabled,
     set_push_rule_actions,
+    add_push_rule,
     delete_push_rule,
 }
 
@@ -146,7 +148,12 @@ impl Handler for NotificationParams {
             sync_service: core.sync_service().await?,
         };
 
-        Ok(notifications::notification(&client, setup, &self.room_id, &self.event_id).await)
+        let mut notification =
+            notifications::notification(&client, setup, &self.room_id, &self.event_id).await;
+        if let Some(notification) = notification.as_mut() {
+            core.nicknames().apply_notification(notification);
+        }
+        Ok(notification)
     }
 }
 
@@ -274,15 +281,39 @@ impl Handler for SetRoomNotificationModeParams {
     type Ok = ();
 
     async fn run(self, core: &Arc<Core>) -> Result<(), RpcError> {
-        let room = core.room(&self.room_id).await?;
+        SetRoomsNotificationModeParams {
+            room_ids: vec![self.room_id],
+            mode: self.mode,
+        }
+        .run(core)
+        .await
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
+pub struct SetRoomsNotificationModeParams {
+    #[cfg_attr(feature = "typegen", specta(type = Vec<String>))]
+    pub room_ids: Vec<OwnedRoomId>,
+    #[serde(default)]
+    pub mode: Option<NotificationModeView>,
+}
+
+impl Handler for SetRoomsNotificationModeParams {
+    type Ok = ();
+
+    async fn run(self, core: &Arc<Core>) -> Result<(), RpcError> {
         let rules = core.push_rules().await?;
-        let direct = notifications::uses_direct_push_rules(&room);
-        let writes =
-            push_rules::plan_room_mode(&rules.snapshot().await, &self.room_id, direct, self.mode);
+        let mut writes = Vec::new();
+        for room_id in &self.room_ids {
+            let room = core.room(room_id).await?;
+            let direct = notifications::uses_direct_push_rules(&room);
+            writes.extend(push_rules::plan_room_mode(room_id, direct, self.mode));
+        }
         rules
             .apply(writes)
             .await
-            .or_failed(core, "set_room_notification_mode")?;
+            .or_failed(core, "set_rooms_notification_mode")?;
 
         Ok(())
     }
@@ -300,6 +331,12 @@ impl Handler for SetDefaultModeParams {
 
     async fn run(self, core: &Arc<Core>) -> Result<(), RpcError> {
         let rules = core.push_rules().await?;
+        if self.direct {
+            return rules
+                .set_direct_default(self.mode)
+                .await
+                .or_failed(core, "set_default_notification_mode");
+        }
         let before = rules.snapshot().await;
         let writes = push_rules::plan_default_mode(&before, self.direct, self.mode)
             .or_failed(core, "set_default_notification_mode")?;
@@ -346,9 +383,12 @@ impl Handler for SetEventNotificationParams {
     type Ok = ();
 
     async fn run(self, core: &Arc<Core>) -> Result<(), RpcError> {
+        let client = core.client().await?;
+        let user_id = client.user_id().ok_or(RpcError::NotLoggedIn)?;
         let rules = core.push_rules().await?;
-        let writes = push_rules::plan_event(&rules.snapshot().await, self.event, self.enabled)
-            .or_failed(core, "set_event_notification")?;
+        let writes =
+            push_rules::plan_event(&rules.snapshot().await, self.event, self.enabled, user_id)
+                .or_failed(core, "set_event_notification")?;
         rules
             .apply(writes)
             .await
@@ -387,6 +427,11 @@ pub struct InboxParams {
     #[cfg_attr(feature = "typegen", specta(type = Option<specta_typescript::Number>))]
     #[serde(default)]
     pub before_ts: Option<u64>,
+    #[cfg_attr(feature = "typegen", specta(type = Option<String>))]
+    #[serde(default)]
+    pub room_id: Option<OwnedRoomId>,
+    #[serde(default)]
+    pub query: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -401,8 +446,25 @@ impl Handler for InboxParams {
 
     async fn run(self, core: &Arc<Core>) -> Result<InboxOk, RpcError> {
         let (items, has_more) = core
-            .inbox_notifications(self.filter, self.include_read, self.limit, self.before_ts)
+            .inbox_notifications(
+                self.filter,
+                self.include_read,
+                self.limit,
+                self.before_ts,
+                crate::inbox::InboxScope {
+                    room_id: self.room_id.as_deref(),
+                    query: self.query.as_deref(),
+                },
+            )
             .await?;
+        let nicknames = core.nicknames();
+        let items = items
+            .into_iter()
+            .map(|mut item| {
+                nicknames.apply_inbox(&mut item);
+                item
+            })
+            .collect();
         Ok(InboxOk { items, has_more })
     }
 }
@@ -411,6 +473,9 @@ impl Handler for InboxParams {
 #[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
 pub struct BackfillInboxParams {
     pub include_read: bool,
+    #[cfg_attr(feature = "typegen", specta(type = Option<String>))]
+    #[serde(default)]
+    pub room_id: Option<OwnedRoomId>,
 }
 
 #[derive(Debug, Serialize)]
@@ -424,7 +489,9 @@ impl Handler for BackfillInboxParams {
     type Ok = BackfillInboxOk;
 
     async fn run(self, core: &Arc<Core>) -> Result<BackfillInboxOk, RpcError> {
-        let (recorded, has_more) = core.backfill_inbox(self.include_read).await?;
+        let (recorded, has_more) = core
+            .backfill_inbox(self.include_read, self.room_id.as_deref())
+            .await?;
         Ok(BackfillInboxOk { recorded, has_more })
     }
 }
@@ -563,6 +630,28 @@ impl Handler for SetPushRuleActionsParams {
             }])
             .await
             .or_failed(core, "set_push_rule_actions")
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
+pub struct AddPushRuleParams {
+    #[cfg_attr(feature = "typegen", specta(type = String))]
+    pub kind: RuleKind,
+    #[cfg_attr(feature = "typegen", specta(type = specta_typescript::Unknown))]
+    pub rule: serde_json::Value,
+}
+
+impl Handler for AddPushRuleParams {
+    type Ok = ();
+
+    async fn run(self, core: &Arc<Core>) -> Result<(), RpcError> {
+        let rule = push_rules::new_rule(&self.kind, self.rule).or_failed(core, "add_push_rule")?;
+        core.push_rules()
+            .await?
+            .apply(vec![push_rules::RuleWrite::Put(rule)])
+            .await
+            .or_failed(core, "add_push_rule")
     }
 }
 

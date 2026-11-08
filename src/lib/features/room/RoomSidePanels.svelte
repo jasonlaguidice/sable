@@ -10,6 +10,7 @@
   import ThreadList from './conversation/ThreadList.svelte';
   import RoomAttachments from './media/RoomAttachments.svelte';
   import MembersDrawer from './members/MembersDrawer.svelte';
+  import RoomNotificationsPanel from './RoomNotificationsPanel.svelte';
   import RoomSearchPanel from './RoomSearchPanel.svelte';
   import type { RoomPanels } from './room-panels.svelte.js';
   import type { RoomSession } from './room-session.svelte.js';
@@ -47,6 +48,8 @@
   let ownMember = $derived(
     memberLoader.members.find((member) => member.user_id === core.session?.user_id) ?? null
   );
+  let drawerMembers = $derived(memberLoader.roomId === roomId ? memberLoader.members : []);
+  let membersLoading = $derived(memberLoader.roomId !== roomId || memberLoader.loading);
 
   function loadMembership(membership: MembershipView): Promise<MemberView[]> {
     return core.rpc.members.list({ room_id: roomId, memberships: [membership] });
@@ -99,6 +102,18 @@
   {/key}
 {/if}
 
+{#if panels.notificationsOpen}
+  {#key roomId}
+    <RoomNotificationsPanel
+      {roomId}
+      members={memberLoader.members}
+      modal={!desktop}
+      {onJump}
+      onClose={() => (panels.notificationsOpen = false)}
+    />
+  {/key}
+{/if}
+
 {#if panels.attachmentsOpen}
   <RoomAttachments
     {roomId}
@@ -113,8 +128,9 @@
 {#if desktop}
   {#if panels.desktopMembersOpen && panels.threadRootId === null}
     <MembersDrawer
-      members={memberLoader.members}
-      loading={memberLoader.loading}
+      {roomId}
+      members={drawerMembers}
+      loading={membersLoading}
       powerTags={roomSession.powerTags}
       alwaysListedFrom={roomSession.alwaysListedFrom}
       {loadMembership}
@@ -138,8 +154,9 @@
 {:else}
   <DialogFrame bind:open={panels.membersOpen} variant="drawer">
     <MembersDrawer
-      members={memberLoader.members}
-      loading={memberLoader.loading}
+      {roomId}
+      members={drawerMembers}
+      loading={membersLoading}
       modal
       powerTags={roomSession.powerTags}
       alwaysListedFrom={roomSession.alwaysListedFrom}

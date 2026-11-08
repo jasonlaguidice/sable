@@ -596,6 +596,7 @@ impl Core {
                 core.prime_persisted_rooms(&client).await;
 
                 core.watch_search_crawl(&client);
+                core.watch_search_backup(&client);
                 core.watch_search_persist(&client);
                 core.watch_search_dictionary();
 
@@ -627,6 +628,11 @@ impl Core {
         );
     }
 
+    #[tracing::instrument(
+        skip_all,
+        target = "sable_core::tasks",
+        name = "search.index_room_search"
+    )]
     async fn index_room_search(&self, client: &matrix_sdk::Client, room: &matrix_sdk::Room) {
         use tokio::sync::broadcast::error::TryRecvError;
 
@@ -646,6 +652,17 @@ impl Core {
         let Ok((cache, _drop_handles)) = event_cache.room(&room_id).await else {
             return;
         };
+        let Ok(events) = cache.events().await else {
+            return;
+        };
+        {
+            let index = self.search_index.lock().await;
+            // Dropping the last SDK subscriber reloads the cache from storage.
+            if index.rooms.contains_key(&room_id) && index.unclassified(&room_id, events).is_empty()
+            {
+                return;
+            }
+        }
         // Pin only while indexing: a permanent subscriber disables SDK cache shrinking.
         let Ok((mut events, mut updates)) = cache.subscribe().await else {
             return;

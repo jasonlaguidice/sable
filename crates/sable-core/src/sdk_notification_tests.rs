@@ -2,7 +2,11 @@ use std::{sync::Arc, time::Duration};
 
 use matrix_sdk::{
     Client,
-    ruma::{MilliSecondsSinceUnixEpoch, room_id, user_id},
+    ruma::{
+        MilliSecondsSinceUnixEpoch,
+        push::{Action, PredefinedOverrideRuleId, RuleKind, Ruleset, Tweak},
+        room_id, user_id,
+    },
     test_utils::mocks::MatrixMockServer,
 };
 use matrix_sdk_test::{
@@ -22,6 +26,8 @@ use crate::{
     session::Session,
     store::MemorySessionStore,
 };
+
+mod direct;
 
 #[expect(clippy::unwrap_used, reason = "test code")]
 async fn watching(
@@ -311,7 +317,7 @@ async fn a_message_delivered_late_by_a_resumed_sync_does_not_alert() {
     clippy::too_many_lines,
     reason = "one sequential flow kept in a single function"
 )]
-async fn bridge_status_events_do_not_notify() {
+async fn an_existing_bridge_status_rule_is_respected() {
     use matrix_sdk::ruma::push::{Action, NewPushRule, NewSimplePushRule, Ruleset};
     use matrix_sdk::ruma::{
         event_id,
@@ -334,6 +340,11 @@ async fn bridge_status_events_do_not_notify() {
             None,
         )
         .unwrap();
+    rules.override_.insert(serde_json::from_value(json!({
+        "rule_id":"my-bridge-status", "default":false, "enabled":true,
+        "conditions":[{"kind":"event_match", "key":"type", "pattern":"com.beeper.message_send_status"}],
+        "actions":[],
+    })).unwrap());
     server.mock_room_state_encryption().plain().mount().await;
     server
         .mock_sync()
@@ -360,23 +371,6 @@ async fn bridge_status_events_do_not_notify() {
         })
         .await;
     let (core, mut events) = watching(&server, &client).await;
-    Mock::given(method("PUT"))
-        .and(path_regex(r"/pushrules/global/override/moe\.sable\.suppress_bridge_status$"))
-        .and(wiremock::matchers::body_json(json!({
-            "conditions": [{"kind": "event_match", "key": "type", "pattern": "com.beeper.message_send_status"}],
-            "actions": []
-        })))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
-        .expect(1)
-        .mount(server.server())
-        .await;
-    Mock::given(method("PUT"))
-        .and(path_regex(r"/pushrules/global/"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
-        .mount(server.server())
-        .await;
-    core.align_notification_rules().await;
-    let rules = core.push_rules().await.unwrap().snapshot().await;
 
     for (event_id, event_type, content, unread) in [
         (
@@ -686,7 +680,6 @@ async fn a_second_room_mode_change_before_the_sync_echo_still_lands() {
 
     rules
         .apply(plan_room_mode(
-            &rules.snapshot().await,
             room_id,
             false,
             Some(NotificationModeView::Mute),
@@ -699,12 +692,7 @@ async fn a_second_room_mode_change_before_the_sync_echo_still_lands() {
     );
 
     rules
-        .apply(plan_room_mode(
-            &rules.snapshot().await,
-            room_id,
-            false,
-            None,
-        ))
+        .apply(plan_room_mode(room_id, false, None))
         .await
         .unwrap();
 
@@ -739,14 +727,132 @@ async fn a_missing_rule_on_delete_is_not_a_failure() {
     let rules = PushRules::load(&client).await;
 
     rules
-        .apply(plan_room_mode(
-            &rules.snapshot().await,
-            room_id!("!gone:example.org"),
-            false,
-            None,
-        ))
+        .apply(plan_room_mode(room_id!("!gone:example.org"), false, None))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn notification_cleanup_reads_the_server_and_retries_a_partial_failure() {
+    use matrix_sdk::ruma::push::ConditionalPushRule;
+
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let (core, _) = watching(&server, &client).await;
+    let mut remote = Ruleset::server_default(client.user_id().unwrap());
+    for id in ["moe.sable.sticker", "moe.sable.sticker_one_to_one"] {
+        let mut conditions =
+            vec![json!({"kind":"event_match", "key":"type", "pattern":"m.sticker"})];
+        if id.ends_with("one_to_one") {
+            conditions.insert(0, json!({"kind":"room_member_count", "is":"2"}));
+        }
+        remote.underride.insert(serde_json::from_value::<ConditionalPushRule>(json!({
+            "rule_id":id, "default":false, "enabled":true, "conditions":conditions, "actions":[],
+        })).unwrap());
+    }
+    let get = Mock::given(method("GET"))
+        .and(path_regex(r"/pushrules/$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"global":remote})))
+        .mount_as_scoped(server.server())
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path_regex(r"/underride/moe\.sable\.sticker$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(1)
+        .mount(server.server())
+        .await;
+    let failure = Mock::given(method("DELETE"))
+        .and(path_regex(r"/underride/moe\.sable\.sticker_one_to_one$"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .set_body_json(json!({"errcode":"M_FORBIDDEN", "error":"temporary denial"})),
+        )
+        .expect(1)
+        .mount_as_scoped(server.server())
+        .await;
+    assert!(!core.cleanup_notification_rules().await);
+    drop(failure);
+    drop(get);
+    // The first deletion already succeeded. A new fetch must see that progress.
+    remote.underride.shift_remove("moe.sable.sticker");
+    let get = Mock::given(method("GET"))
+        .and(path_regex(r"/pushrules/$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"global":remote})))
+        .mount_as_scoped(server.server())
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path_regex(r"/underride/moe\.sable\.sticker_one_to_one$"))
+        .respond_with(
+            ResponseTemplate::new(404)
+                .set_body_json(json!({"errcode":"M_NOT_FOUND", "error":"already removed"})),
+        )
+        .expect(1)
+        .mount(server.server())
+        .await;
+    assert!(core.cleanup_notification_rules().await);
+    drop(get);
+    remote
+        .underride
+        .shift_remove("moe.sable.sticker_one_to_one");
+    Mock::given(method("GET"))
+        .and(path_regex(r"/pushrules/$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"global":remote})))
+        .mount(server.server())
+        .await;
+    let completed = std::sync::atomic::AtomicBool::new(false);
+    core.retry_rule_cleanup(
+        core.session_generation
+            .load(std::sync::atomic::Ordering::SeqCst),
+        &completed,
+    )
+    .await;
+    assert!(completed.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        server
+            .server()
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|request| request.method.as_str() != "PUT")
+    );
+    core.session_tasks.lock().clear();
+}
+
+#[tokio::test]
+async fn notification_cleanup_does_not_succeed_when_rules_cannot_be_fetched() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let (core, _) = watching(&server, &client).await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"/pushrules/$"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .set_body_json(json!({"errcode":"M_FORBIDDEN", "error":"unavailable"})),
+        )
+        .expect(1)
+        .mount(server.server())
+        .await;
+    assert!(!core.cleanup_notification_rules().await);
+    let completed = std::sync::atomic::AtomicBool::new(false);
+    core.retry_rule_cleanup(
+        core.session_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+            + 1,
+        &completed,
+    )
+    .await;
+    assert!(!completed.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        server
+            .server()
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|request| request.method.as_str() != "DELETE")
+    );
+    core.session_tasks.lock().clear();
 }
 
 #[tokio::test]
@@ -901,6 +1007,29 @@ async fn resetting_a_bridged_dm_to_default_does_not_create_a_room_push_rule() {
     })
     .await
     .unwrap();
+    Mock::given(method("GET"))
+        .and(path_regex(r"/pushrules/$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "global": core.push_rules().await.unwrap().snapshot().await
+        })))
+        .mount(server.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(
+            r"/account_data/(moe.sable.dm_notification_default|m.direct)$",
+        ))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "errcode":"M_NOT_FOUND", "error":"not set"
+        })))
+        .mount(server.server())
+        .await;
+    Mock::given(method("PUT"))
+        .and(path_regex(
+            r"/account_data/moe.sable.dm_notification_default$",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(server.server())
+        .await;
     for direct in [true, false] {
         core.run(SetDefaultModeParams {
             direct,
@@ -915,6 +1044,59 @@ async fn resetting_a_bridged_dm_to_default_does_not_create_a_room_push_rule() {
             .await
             .unwrap();
         assert_eq!(settings.room, Some(NotificationModeView::All));
+    }
+    core.session_tasks.lock().clear();
+}
+
+#[tokio::test]
+async fn setting_many_rooms_sets_each_of_them() {
+    use crate::api::notifications::{SetRoomsNotificationModeParams, SettingsParams};
+    use crate::protocol::NotificationModeView;
+    use matrix_sdk::ruma::push::{NewPushRule, NewSimplePushRule, Ruleset};
+
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let loud = room_id!("!loud:example.org");
+    let quiet = room_id!("!quiet:example.org");
+    let mut rules = Ruleset::server_default(client.user_id().unwrap());
+    rules
+        .insert(
+            NewPushRule::Room(NewSimplePushRule::new(quiet.to_owned(), vec![])),
+            None,
+            None,
+        )
+        .unwrap();
+    server
+        .mock_sync()
+        .ok_and_run(&client, |builder| {
+            builder.add_global_account_data(EventFactory::new().push_rules(rules.clone()));
+            builder.add_joined_room(JoinedRoomBuilder::new(loud));
+            builder.add_joined_room(JoinedRoomBuilder::new(quiet));
+        })
+        .await;
+    for verb in ["PUT", "DELETE"] {
+        Mock::given(method(verb))
+            .and(path_regex(r"/_matrix/client/v3/pushrules/global/.*"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(server.server())
+            .await;
+    }
+    let (core, _events) = watching(&server, &client).await;
+    core.run(SetRoomsNotificationModeParams {
+        room_ids: vec![loud.to_owned(), quiet.to_owned()],
+        mode: Some(NotificationModeView::Mute),
+    })
+    .await
+    .unwrap();
+
+    for room_id in [loud, quiet] {
+        let settings = core
+            .run(SettingsParams {
+                room_id: room_id.to_owned(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(settings.room, Some(NotificationModeView::Mute));
     }
     core.session_tasks.lock().clear();
 }
@@ -937,4 +1119,78 @@ async fn push_rules_are_not_written_as_account_data() {
             .await;
         assert!(matches!(result, Err(RpcError::Unsupported)), "{event_type}");
     }
+}
+
+#[tokio::test]
+async fn a_knock_alerts_like_a_join() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room_id = room_id!("!space:example.org");
+    server.mock_room_state_encryption().plain().mount().await;
+    let factory = EventFactory::new().room(room_id).sender(User::Alice);
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_state_event(factory.member(client.user_id().unwrap()))
+                .add_state_event(factory.power_levels()),
+        )
+        .await;
+    let (core, mut events) = watching(&server, &client).await;
+    let mut rules = Ruleset::server_default(client.user_id().unwrap());
+    rules
+        .set_actions(
+            RuleKind::Override,
+            PredefinedOverrideRuleId::MemberEvent.as_str(),
+            vec![
+                Action::Notify,
+                Action::SetTweak(Tweak::Sound("default".into())),
+            ],
+        )
+        .unwrap();
+
+    let member = |event_id: &str, user: &str, membership: &str| {
+        json!({
+            "type": "m.room.member", "event_id": event_id, "room_id": room_id,
+            "sender": user, "state_key": user,
+            "origin_server_ts": MilliSecondsSinceUnixEpoch::now(),
+            "content": { "membership": membership }
+        })
+    };
+    for (event_id, user, membership) in [
+        ("$join", "@bob:example.org", "join"),
+        ("$knock", "@carol:example.org", "knock"),
+    ] {
+        Mock::given(method("GET"))
+            .and(path_regex(format!(
+                r"/context/.*{}$",
+                event_id.trim_start_matches('$')
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "event": member(event_id, user, membership), "events_before": [],
+                "events_after": [], "state": [], "start": "s", "end": "e"
+            })))
+            .mount(server.server())
+            .await;
+        let event = member(event_id, user, membership);
+        server
+            .mock_sync()
+            .ok_and_run(&client, |builder| {
+                builder.add_global_account_data(factory.push_rules(rules.clone()));
+                builder.add_joined_room(
+                    JoinedRoomBuilder::new(room_id).add_timeline_event(
+                        matrix_sdk::ruma::serde::Raw::new(&event)
+                            .unwrap()
+                            .cast_unchecked::<matrix_sdk::ruma::events::AnySyncTimelineEvent>(),
+                    ),
+                );
+            })
+            .await;
+        let view = next_notification(&mut events).await;
+        assert_eq!(
+            view.event_id.map(|id| id.to_string()).as_deref(),
+            Some(event_id)
+        );
+    }
+    core.session_tasks.lock().clear();
 }

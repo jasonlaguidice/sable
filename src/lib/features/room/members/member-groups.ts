@@ -77,10 +77,16 @@ export interface MemberGroupSegment {
 function groupUser(item: TimelineItemView): MemberGroupUser | null {
   const content = item.content;
   if (content.kind === 'membership') {
-    return { userId: content.user_id, name: content.display_name ?? content.user_id };
+    return {
+      userId: content.user_id,
+      name: content.display_name ?? content.user_id,
+    };
   }
   if (content.kind === 'profile_change') {
-    return { userId: content.user_id, name: item.sender_name ?? content.user_id };
+    return {
+      userId: content.user_id,
+      name: item.sender_name ?? content.user_id,
+    };
   }
   return null;
 }

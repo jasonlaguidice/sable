@@ -38,6 +38,16 @@ const metrics: SearchMetricsView = {
   last_request_ms: 180,
   average_request_ms: 210,
   running_ms: 120_000,
+  backup: {
+    state: 'off',
+    published_bytes: 0,
+    limit_bytes: 0,
+    rooms_published: 0,
+    rooms_imported: 0,
+    progress: null,
+    next_run_ms: null,
+    failures: 0,
+  },
 };
 
 afterEach(() => {

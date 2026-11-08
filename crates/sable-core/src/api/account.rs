@@ -10,12 +10,13 @@ use super::{Handler, Json};
 use crate::media::mxc_uri;
 use crate::profile_overrides::OverrideEdit;
 use crate::profiles::profile_view;
-use crate::protocol::{BookmarkView, RpcError, FieldEdit, InviteTriageView, MediaPreviewConfigView, MediaPreviewsView, MutualRoomView, PresenceView, ProfileOverridesView, ProfileView, SealedAccountDataView, UserDirectoryEntryView};
+use crate::protocol::{BookmarkView, NotificationModeView, RpcError, FieldEdit, InviteTriageView, MediaPreviewConfigView, MediaPreviewsView, MutualRoomView, PresenceView, ProfileOverridesView, ProfileView, SealedAccountDataView, UserDirectoryEntryView};
 use crate::{Core, ResultExt, presence};
 
 domain! {
     user_profile,
     user_relations,
+    well_known,
     data_types,
     data,
     set_data,
@@ -45,6 +46,9 @@ domain! {
     set_room_media_previews,
     dm_spaces,
     set_dm_spaces,
+    space_notifications,
+    set_space_notification,
+    set_space_notification_exempt,
     profile_overrides,
     set_profile_override,
 }
@@ -107,7 +111,9 @@ impl Handler for UserProfileParams {
             .fetch_user_profile_of(&self.user_id)
             .await
             .map_err(|error| core.profile_error(error))?;
-        Ok(profile_view(self.user_id, &response))
+        let mut profile = profile_view(self.user_id, &response);
+        core.nicknames().apply_profile(&mut profile);
+        Ok(profile)
     }
 }
 
@@ -177,6 +183,18 @@ async fn fetch_mutual_rooms(
         if from.is_none() {
             return Ok(rooms);
         }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
+pub struct WellKnownParams {}
+
+impl Handler for WellKnownParams {
+    type Ok = Option<Json>;
+
+    async fn run(self, core: &Arc<Core>) -> Result<Option<Json>, RpcError> {
+        Ok(core.well_known().await?.map(Json))
     }
 }
 
@@ -668,7 +686,11 @@ impl Handler for SearchUserDirectoryParams {
     type Ok = SearchUserDirectoryOk;
 
     async fn run(self, core: &Arc<Core>) -> Result<SearchUserDirectoryOk, RpcError> {
-        let (limited, results) = core.search_user_directory(&self.term, self.limit).await?;
+        let (limited, mut results) = core.search_user_directory(&self.term, self.limit).await?;
+        let nicknames = core.nicknames();
+        for entry in &mut results {
+            nicknames.apply_directory_entry(entry);
+        }
         Ok(SearchUserDirectoryOk { limited, results })
     }
 }
@@ -752,6 +774,100 @@ impl Handler for SetDmSpacesParams {
         Ok(dm_space_links(
             core.set_dm_spaces(self.room_id, self.space_ids).await?,
         ))
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+pub struct SpaceNotificationView {
+    pub space_id: String,
+    pub mode: NotificationModeView,
+}
+
+#[derive(Debug, Serialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+pub struct SpaceNotificationsView {
+    pub spaces: Vec<SpaceNotificationView>,
+    pub exempt_rooms: Vec<String>,
+}
+
+fn space_notifications_view(
+    notifications: crate::account_documents::SpaceNotifications,
+) -> SpaceNotificationsView {
+    SpaceNotificationsView {
+        spaces: notifications
+            .modes
+            .into_iter()
+            .map(|(space_id, mode)| SpaceNotificationView {
+                space_id: space_id.into(),
+                mode,
+            })
+            .collect(),
+        exempt_rooms: notifications.exempt.into_iter().map(String::from).collect(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
+pub struct SpaceNotificationsParams {}
+
+impl Handler for SpaceNotificationsParams {
+    type Ok = SpaceNotificationsView;
+
+    async fn run(self, core: &Arc<Core>) -> Result<SpaceNotificationsView, RpcError> {
+        Ok(space_notifications_view(core.space_notifications().await?))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
+pub struct SetSpaceNotificationParams {
+    #[cfg_attr(feature = "typegen", specta(type = String))]
+    pub space_id: OwnedRoomId,
+    #[serde(default)]
+    pub mode: Option<NotificationModeView>,
+}
+
+impl Handler for SetSpaceNotificationParams {
+    type Ok = SpaceNotificationsView;
+
+    async fn run(self, core: &Arc<Core>) -> Result<SpaceNotificationsView, RpcError> {
+        let notifications = core
+            .update_space_notifications(|notifications| match self.mode {
+                Some(mode) => {
+                    notifications.modes.insert(self.space_id, mode);
+                }
+                None => {
+                    notifications.modes.remove(&self.space_id);
+                }
+            })
+            .await?;
+        Ok(space_notifications_view(notifications))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
+pub struct SetSpaceNotificationExemptParams {
+    #[cfg_attr(feature = "typegen", specta(type = String))]
+    pub room_id: OwnedRoomId,
+    pub exempt: bool,
+}
+
+impl Handler for SetSpaceNotificationExemptParams {
+    type Ok = SpaceNotificationsView;
+
+    async fn run(self, core: &Arc<Core>) -> Result<SpaceNotificationsView, RpcError> {
+        let notifications = core
+            .update_space_notifications(|notifications| {
+                if self.exempt {
+                    notifications.exempt.insert(self.room_id);
+                } else {
+                    notifications.exempt.remove(&self.room_id);
+                }
+            })
+            .await?;
+        Ok(space_notifications_view(notifications))
     }
 }
 

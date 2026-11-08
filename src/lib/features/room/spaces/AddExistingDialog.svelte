@@ -64,7 +64,7 @@
         class="candidates"
         rooms={candidates}
         bind:selected
-        label={(room) => room.name ?? room.canonical_alias ?? room.room_id}
+        label={(room) => room.display_name}
       />
     {/if}
 

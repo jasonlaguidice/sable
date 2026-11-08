@@ -1,3 +1,4 @@
+import { accountDisablesReadReceipts } from '../preferences.svelte.js';
 import ArrowsOutLineVerticalIcon from 'phosphor-svelte/lib/ArrowsOutLineVerticalIcon';
 import ArrowLineDownIcon from 'phosphor-svelte/lib/ArrowLineDownIcon';
 import CalendarBlankIcon from 'phosphor-svelte/lib/CalendarBlankIcon';
@@ -28,6 +29,7 @@ import {
   SEARCH_BATCH_SIZES,
   SEARCH_CRAWL_PAUSES,
   SEARCH_FLUSH_INTERVALS,
+  SEARCH_BACKUP_LIMITS,
   SEARCH_INDEX_LIMITS,
   SEARCH_MAX_EVENTS,
   SEARCH_TRICKLE_PAUSES,
@@ -133,6 +135,27 @@ export const timelineCategory: SettingsCategory = {
       type: 'boolean',
       gatedBy: 'searchCrawler',
       supported: isNativeMobile,
+    },
+    {
+      key: 'searchBackup',
+      section: 'message-search',
+      icon: DatabaseIcon,
+      name: 'settings.searchBackup',
+      description: 'settings.searchBackupHint',
+      type: 'boolean',
+    },
+    {
+      key: 'searchBackupLimit',
+      section: 'message-search',
+      icon: DatabaseIcon,
+      name: 'settings.searchBackupLimit',
+      type: 'select',
+      gatedBy: 'searchBackup',
+      options: SEARCH_BACKUP_LIMITS.map((limit) => ({
+        value: limit,
+        label: `${limit} MiB`,
+        literal: true,
+      })),
     },
     {
       key: 'serverSearch',
@@ -416,6 +439,7 @@ export const timelineCategory: SettingsCategory = {
     },
     {
       key: 'hideReadReceipts',
+      supported: () => !accountDisablesReadReceipts(),
       section: 'receipts-typing',
       icon: ChecksIcon,
       name: 'settings.hideReadReceipts',

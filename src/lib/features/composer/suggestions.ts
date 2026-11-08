@@ -40,25 +40,16 @@ function roomMention(needle: string, translate: Translate): Suggestion[] {
   ];
 }
 
-export type DisplayName = (userId: string, fallback: string) => string;
-
 const atName = (name: string): string => (name.startsWith('@') ? name : `@${name}`);
 
-function memberSuggestions(
-  needle: string,
-  members: readonly MemberView[],
-  displayName: DisplayName
-): Suggestion[] {
+function memberSuggestions(needle: string, members: readonly MemberView[]): Suggestion[] {
   return members
-    .map((member) => {
-      const name = member.display_name ?? member.user_id;
-      return {
-        member,
-        name,
-        shown: displayName(member.user_id, name),
-        localpart: localpartOf(member.user_id),
-      };
-    })
+    .map((member) => ({
+      member,
+      name: member.real_name ?? member.user_id,
+      shown: member.display_name ?? member.user_id,
+      localpart: localpartOf(member.user_id),
+    }))
     .map((entry) => ({
       ...entry,
       keys: [entry.shown, entry.name, entry.localpart].map((key) => key.toLowerCase()),
@@ -163,6 +154,7 @@ function roomSuggestions(needle: string, rooms: readonly RoomListItemView[]): Su
       return {
         room,
         name,
+        label: room.display_name,
         searchName: normalized(name),
         searchAlias: normalized(room.canonical_alias ?? ''),
       };
@@ -185,12 +177,12 @@ function roomSuggestions(needle: string, rooms: readonly RoomListItemView[]): Su
         left.name.localeCompare(right.name)
       );
     })
-    .map(({ room, name }) => ({
+    .map(({ room, name, label }) => ({
       id: room.canonical_alias ?? room.room_id,
       insert: name.startsWith('#') ? name : `#${name}`,
-      label: name.startsWith('#') ? name : `#${name}`,
+      label: label.startsWith('#') ? label : `#${label}`,
       detail: room.canonical_alias,
-      avatarUrl: room.avatar_url,
+      avatarUrl: room.display_avatar_url,
     }))
     .filter(({ id }) => {
       if (seen.has(id)) return false;
@@ -261,8 +253,7 @@ export function suggestionsFor(
   translate: Translate = t,
   admin: AdminScope = null,
   adminCommands: readonly AdminCommand[] | null = null,
-  botCommands: readonly BotCommand[] = [],
-  displayName: DisplayName = (_userId, fallback) => fallback
+  botCommands: readonly BotCommand[] = []
 ): Suggestion[] {
   if (!query) return [];
   if (query.sigil === '!') return adminSuggestions(query.query, admin, adminCommands);
@@ -270,10 +261,10 @@ export function suggestionsFor(
 
   if (query.sigil === '/') return commandSuggestions(needle, translate, botCommands);
   if (query.sigil === '@') {
-    return [
-      ...roomMention(needle, translate),
-      ...memberSuggestions(needle, members, displayName),
-    ].slice(0, limit);
+    return [...roomMention(needle, translate), ...memberSuggestions(needle, members)].slice(
+      0,
+      limit
+    );
   }
   if (query.sigil === '#') return roomSuggestions(needle, rooms);
   return emoteSuggestions(needle, emotes, translate);

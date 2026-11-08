@@ -973,6 +973,8 @@ impl Core {
         self.probed_pinned_rooms.lock().clear();
         self.pinned_caches.lock().clear();
         *self.cosmetics.lock() = cosmetics::CosmeticsCache::default();
+        self.nicknames
+            .send_replace(crate::nicknames::Nicknames::default());
         *self.probed_state() = crate::probed_state::ProbedState::default();
         *self.recent_state.lock() = crate::probed_state::RecentState::default();
         *self.search_index.lock().await = search::MessageIndex::new();
@@ -998,6 +1000,9 @@ impl Core {
             }
             return Err(RpcError::SlidingSyncUnsupported);
         }
+        session::enable_crypto_store_lock(&client)
+            .await
+            .or_failed(self, "enable_crypto_store_lock")?;
         // Pushes can find the login once it is persisted.
         let lease = session::store_lease(store_id).await;
         let generation = self.claim_session_generation().await;
@@ -1075,6 +1080,7 @@ impl Core {
         self.watch_session_changes(session_changes, generation);
         self.watch_encryption(&client, generation);
         self.watch_account_data_key_sharing(&client, generation);
+        self.resume_dehydrated_device(&client);
         self.watch_devices(&client, generation);
         self.watch_oauth_metadata(&client, generation);
         self.watch_notifications(&client, generation).await;
@@ -1086,6 +1092,7 @@ impl Core {
         self.watch_room_state(&client);
         self.watch_cosmetics(&client, generation);
         self.watch_profile_changes(&client, generation);
+        self.watch_nicknames();
         self.watch_redactions(&client);
         let repair_client = client.clone();
         self.track_session_task(
@@ -1108,6 +1115,7 @@ impl Core {
         self.watch_search_index(&client, &store_id);
         self.watch_ignored_users(&client);
         self.watch_ignored_history(&client, &sync_service);
+        #[cfg(target_family = "wasm")]
         self.watch_sync_stall(&client, &sync_service, crate::sync_support::SYNC_STALL);
         self.watch_backup_preference(&client);
         sync_service.start().await;
@@ -1395,10 +1403,7 @@ async fn reset_account_cache(account: &PersistedAccount) -> Result<(), crate::Co
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod regression_tests {
-    use crate::api::{
-        Handler,
-        encryption::{DeleteDeviceParams, DevicesParams},
-    };
+    use crate::api::encryption::DeleteDeviceParams;
     use crate::session::{self, Credentials, PersistedAccount};
     use std::sync::Arc;
 
@@ -1636,7 +1641,7 @@ mod regression_tests {
             .oauth()
             .mock_server_metadata()
             .error_unrecognized()
-            .expect(2)
+            .expect(1)
             .mount()
             .await;
         server.mock_devices().ok().mount().await;
@@ -1670,11 +1675,10 @@ mod regression_tests {
             .oauth()
             .mock_server_metadata()
             .ok_json(serde_json::json!({"issuer": "https://id.example.org"}))
-            .expect(2)
+            .expect(1)
             .mount()
             .await;
 
-        DevicesParams {}.run(&core).await.unwrap_err();
         core.delete_device(DeleteDeviceParams {
             device_id: "OTHER".into(),
             password: None,
@@ -1874,6 +1878,140 @@ mod regression_tests {
     }
 
     #[tokio::test]
+    async fn resuming_without_a_network_waits_for_one_to_start_sync() {
+        use matrix_sdk_ui::sync_service::State;
+
+        let (_store, _server, core, _room) = core_with_room().await;
+        let sync_service = core.sync_service().await.unwrap();
+        core.set_network_available(false).await;
+
+        core.set_app_active(true);
+        core.apply_app_activity(true).await;
+        assert!(matches!(sync_service.state().get(), State::Idle));
+
+        core.set_network_available(true).await;
+        assert!(!matches!(sync_service.state().get(), State::Idle));
+    }
+
+    #[tokio::test]
+    async fn a_network_coming_back_in_the_background_does_not_start_sync() {
+        use matrix_sdk_ui::sync_service::State;
+
+        let (_store, _server, core, _room) = core_with_room().await;
+        let sync_service = core.sync_service().await.unwrap();
+        core.set_app_active(false);
+        core.apply_app_activity(false).await;
+        core.set_network_available(false).await;
+
+        core.set_network_available(true).await;
+        assert!(matches!(sync_service.state().get(), State::Idle));
+    }
+
+    #[tokio::test]
+    async fn foregrounding_without_a_session_clears_the_previous_pause() {
+        let (_store, _server, core, _room) = core_with_room().await;
+        core.set_app_active(false);
+        core.apply_app_activity(false).await;
+        assert!(core.sync_paused());
+        core.take_session().await;
+
+        core.set_app_active(true);
+        core.apply_app_activity(true).await;
+
+        assert!(!core.sync_paused());
+    }
+
+    #[tokio::test]
+    async fn unlocking_an_account_keeps_a_background_sync_paused() {
+        use matrix_sdk_ui::sync_service::State;
+        use std::{sync::atomic::Ordering, time::Duration};
+
+        let (_store, server, core, room) = core_with_room().await;
+        server
+            .mock_who_am_i()
+            .ok_with_user_id(room.client().user_id().unwrap())
+            .mount()
+            .await;
+        server
+            .mock_sliding_sync()
+            .with_delay(Duration::from_secs(1))
+            .ok_json(serde_json::json!({"pos": "p", "lists": {}, "rooms": {}}))
+            .mount()
+            .await;
+        core.lock_account(core.session_generation.load(Ordering::SeqCst));
+        core.set_app_active(false);
+        core.apply_app_activity(false).await;
+
+        tokio::time::timeout(Duration::from_secs(35), async {
+            while core.account_locked.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let _transition = core.lock_session_transition().await;
+        assert!(matches!(
+            core.sync_service().await.unwrap().state().get(),
+            State::Idle
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_ignore_change_restarts_an_idle_foreground_sync() {
+        use matrix_sdk_test::event_factory::EventFactory;
+        use matrix_sdk_ui::sync_service::State;
+        use std::time::Duration;
+
+        let (_store, server, core, room) = core_with_room().await;
+        let client = room.client();
+        let sync = core.sync_service().await.unwrap();
+        server
+            .mock_sliding_sync()
+            .with_delay(Duration::from_secs(1))
+            .ok_json(serde_json::json!({"pos": "p", "lists": {}, "rooms": {}}))
+            .mount()
+            .await;
+        core.watch_ignored_history(&client, &sync);
+
+        server
+            .mock_sync()
+            .ok_and_run(&client, |response| {
+                response.add_global_account_data(EventFactory::new().ignored_user_list([
+                    matrix_sdk::ruma::user_id!("@ignored:example.org").to_owned(),
+                ]));
+            })
+            .await;
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !matches!(sync.state().get(), State::Running) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_sync_recovery_cannot_undo_a_background_pause() {
+        use matrix_sdk_ui::sync_service::State;
+
+        let (_store, _server, core, _room) = core_with_room().await;
+        let sync = core.sync_service().await.unwrap();
+        sync.start().await;
+        let serial = core.activity_lock.lock().await;
+        core.set_app_active(false);
+        let mut pause = std::pin::pin!(core.apply_app_activity(false));
+        assert!(futures_util::poll!(&mut pause).is_pending());
+        let mut recovery = std::pin::pin!(core.resume_sync(&sync));
+        assert!(futures_util::poll!(&mut recovery).is_pending());
+        drop(serial);
+
+        tokio::join!(pause, recovery);
+
+        assert!(matches!(sync.state().get(), State::Idle));
+    }
+
+    #[tokio::test]
     async fn a_stale_pause_cannot_stop_a_new_background_interval() {
         use matrix_sdk_ui::sync_service::State;
 
@@ -1977,6 +2115,42 @@ mod regression_tests {
         assert_eq!(handler_counts[0], handler_counts[1]);
         let session = core.take_session().await.unwrap();
         session.sync_service.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_foreground_session_starts_while_the_activity_lock_is_busy() {
+        use crate::session::{AccountRegistry, PersistedAccount, current_session};
+        use std::time::Duration;
+
+        let (_store, server, core, room) = core_with_room().await;
+        let client = room.client();
+        let mut registry = AccountRegistry::empty();
+        registry.upsert(PersistedAccount {
+            account_id: "first".to_owned(),
+            store_id: core.store_id.clone(),
+            session: current_session(&client, server.server().uri()).unwrap(),
+            needs_reauth: false,
+            device_invalidated: false,
+        });
+        *core.accounts.lock().await = Some(registry);
+        drop(core.take_session().await);
+        core.set_app_active(true);
+
+        let _activity = core.activity_lock.lock().await;
+        let generation = core.claim_session_generation().await;
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            core.start_session(
+                client,
+                server.server().uri(),
+                "first".to_owned(),
+                generation.value(),
+                &crate::session::store_lease(&core.store_id).await,
+            ),
+        )
+        .await
+        .expect("startup blocked on the activity lock")
+        .unwrap();
     }
 
     #[tokio::test]
@@ -2094,6 +2268,62 @@ mod regression_tests {
             "both restored documents should match"
         );
         Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_saved_session_restores_while_the_homeserver_is_down() {
+        use crate::session::{AccountRegistry, Credentials, PersistedAccount, PersistedSession};
+
+        let server = MatrixMockServer::new().await;
+        let base = std::env::temp_dir().join(format!(
+            "sable-offline-{}",
+            matrix_sdk::ruma::TransactionId::new()
+        ));
+        let base_id = base.to_str().unwrap().to_owned();
+        let (core, _events) = Core::new(base_id.clone(), Box::new(MemorySessionStore::default()));
+        let mut registry = AccountRegistry::empty();
+        let (account_id, store_id) = registry.allocate_account(&base_id);
+        registry.active_account_id = Some(account_id.clone());
+        let mut session = PersistedSession {
+            oauth_issuer: None,
+            oauth_redirect_uri: None,
+            resolved_homeserver: None,
+            homeserver: server.server().uri(),
+            credentials: Credentials::Password(
+                serde_json::from_value(serde_json::json!({
+                    "user_id": "@alice:example.org",
+                    "device_id": "DEVICE",
+                    "access_token": "token"
+                }))
+                .unwrap(),
+            ),
+        };
+        let client = session::restore_client(&store_id, &session, true)
+            .await
+            .unwrap();
+        session::restore_credentials(&client, &session)
+            .await
+            .unwrap();
+        drop(client);
+        session.homeserver = "offline.invalid".to_owned();
+        session.resolved_homeserver = Some(url::Url::parse("http://127.0.0.1:9").unwrap());
+        registry.upsert(PersistedAccount {
+            account_id,
+            store_id,
+            session,
+            needs_reauth: false,
+            device_invalidated: false,
+        });
+        core.sessions
+            .save(serde_json::to_vec(&registry).unwrap())
+            .await
+            .unwrap();
+        drop(server);
+
+        let restored = core.restore().await.unwrap().unwrap();
+        assert_eq!(restored.user_id.as_str(), "@alice:example.org");
+        drop(core);
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

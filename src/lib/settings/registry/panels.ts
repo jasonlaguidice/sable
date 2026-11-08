@@ -70,6 +70,11 @@ export const settingsPanels: Record<string, SettingsPanelDefinition[]> = {
   timeline: [
     { id: 'double-tap-reaction', section: 'messages', supported: supportsTouch },
     {
+      id: 'search-backup-status',
+      section: 'message-search',
+      supported: () => preferences.searchBackup,
+    },
+    {
       id: 'developer-search-metrics',
       section: 'developer-search-metrics',
       supported: developerTools,
@@ -152,6 +157,12 @@ export const settingsPanels: Record<string, SettingsPanelDefinition[]> = {
         ],
       ]),
     },
+    {
+      id: 'notification-rooms',
+      targets: targets([
+        ['notification-rooms', 'settings.notificationRooms', 'settings.notificationRoomsHint'],
+      ]),
+    },
     { id: 'pushers', targets: targets([['pushers-heading', 'settings.pushers']]) },
     {
       id: 'push-gateway',
@@ -170,6 +181,13 @@ export const settingsPanels: Record<string, SettingsPanelDefinition[]> = {
     },
   ],
   calls: [
+    {
+      id: 'call-service',
+      section: 'call-service',
+      targets: targets([
+        ['call-service-url', 'settings.callServiceUrl', 'settings.callServiceUrlHint'],
+      ]),
+    },
     {
       id: 'call-devices',
       section: 'call-devices',
@@ -288,6 +306,7 @@ export const settingsPanels: Record<string, SettingsPanelDefinition[]> = {
           }
         ),
         ...targets([
+          ['dehydrated-device', 'settings.dehydratedDevice', 'settings.dehydratedDeviceHint'],
           ['key-backup-heading', 'settings.keyBackupTitle'],
           ['devices-heading', 'settings.signedInDevices'],
           ['room-keys-heading', 'settings.roomKeys'],

@@ -358,7 +358,7 @@ async fn pusher_upkeep_uses_the_client_of_the_core_in_the_process() {
 }
 
 #[tokio::test]
-async fn a_core_does_not_wait_for_a_push_that_opened_the_store_before_it() {
+async fn a_core_opens_a_store_only_once_the_push_that_opened_it_is_done() {
     let data_dir = tempfile::tempdir().unwrap();
     let server = MatrixMockServer::new().await;
     server.mock_versions().ok().mount().await;
@@ -375,7 +375,42 @@ async fn a_core_does_not_wait_for_a_push_that_opened_the_store_before_it() {
         base.to_str().unwrap(),
         Box::new(crate::store::ExclusiveFileSessionStore::new(&base)),
     );
+    let open = async {
+        let accounts = core.accounts().await.unwrap();
+        let lease = crate::session::store_lease(&account.store_id).await;
+        core.saved_account_client(&accounts.accounts[0], &lease)
+            .await
+            .unwrap();
+    };
+    tokio::pin!(open);
 
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), &mut open)
+            .await
+            .is_err(),
+        "two clients on one crypto store overwrite each other's Olm sessions"
+    );
+    drop(cold);
+    tokio::time::timeout(std::time::Duration::from_secs(5), open)
+        .await
+        .expect("the core opens once the push is done");
+}
+
+#[tokio::test]
+async fn a_core_drops_an_idle_cached_push_client_before_opening_its_store() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let server = MatrixMockServer::new().await;
+    server.mock_versions().ok().mount().await;
+    let account = saved_login(&server, data_dir.path()).await;
+    let base = cold_push_store_dir(data_dir.path());
+    let cached = cold_host(&base, "@alice:example.org", "A").await.unwrap();
+    assert!(matches!(*cached, PushHost::Own(_)));
+    drop(cached);
+
+    let (core, _) = crate::Core::new(
+        base.to_str().unwrap(),
+        Box::new(crate::store::ExclusiveFileSessionStore::new(&base)),
+    );
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let accounts = core.accounts().await.unwrap();
         let lease = crate::session::store_lease(&account.store_id).await;
@@ -384,8 +419,7 @@ async fn a_core_does_not_wait_for_a_push_that_opened_the_store_before_it() {
             .unwrap();
     })
     .await
-    .expect("the core opens beside a running push");
-    drop(cold);
+    .expect("the core evicts the idle push client instead of waiting on it");
 }
 
 #[tokio::test]
@@ -575,6 +609,68 @@ async fn a_cold_push_the_push_rules_silence_is_discarded() {
         session(&fixture).await.decrypt(&message).await,
         ColdPush::Discard
     );
+    remove_data_dir(&fixture.data_dir).await;
+}
+
+#[tokio::test]
+async fn a_cold_push_notifies_only_for_reactions_to_our_own_events() {
+    use matrix_sdk::ruma::push::{
+        Action, EventMatchConditionData, NewConditionalPushRule, NewPushRule, PushCondition,
+    };
+
+    let mut rules = Ruleset::server_default(user_id!("@alice:example.org"));
+    rules
+        .insert(
+            NewPushRule::Override(NewConditionalPushRule::new(
+                "moe.sable.reaction_to_me".to_owned(),
+                vec![
+                    PushCondition::EventMatch(EventMatchConditionData::new(
+                        "type".to_owned(),
+                        "m.reaction".to_owned(),
+                    )),
+                    serde_json::from_value(json!({
+                        "kind": "im.nheko.msc3664.related_event_match",
+                        "rel_type": "m.annotation",
+                        "key": "sender",
+                        "pattern": "@alice:example.org"
+                    }))
+                    .unwrap(),
+                ],
+                vec![Action::Notify],
+            )),
+            None,
+            None,
+        )
+        .unwrap();
+    let fixture = ColdFixture::new("reaction-to-me", cold_room_with_members(), Some(rules)).await;
+    let factory =
+        matrix_sdk_test::event_factory::EventFactory::new().room(room_id!("!cold:example.org"));
+    for (id, sender) in [
+        (event_id!("$mine"), user_id!("@alice:example.org")),
+        (event_id!("$theirs"), user_id!("@sender:example.org")),
+    ] {
+        fixture
+            .server
+            .mock_room_event()
+            .expect_access_token("test-token")
+            .match_event_id()
+            .ok(factory
+                .text_msg("hi")
+                .sender(sender)
+                .event_id(id)
+                .into_event())
+            .mount()
+            .await;
+    }
+    let reaction = |target: &str| json!({"m.relates_to": {"rel_type": "m.annotation", "event_id": target, "key": "👍"}});
+    let to_mine = fixture.push("m.reaction", reaction("$mine")).await;
+    let to_theirs = fixture.push("m.reaction", reaction("$theirs")).await;
+
+    assert!(matches!(
+        fixture.decrypt("A", &to_mine).await,
+        ColdPush::Clear(_)
+    ));
+    assert_eq!(fixture.decrypt("A", &to_theirs).await, ColdPush::Discard);
     remove_data_dir(&fixture.data_dir).await;
 }
 
@@ -945,6 +1041,117 @@ async fn an_event_id_only_push_is_fetched_in_the_shape_of_a_rich_payload() {
         PushFetchView::Unavailable
     ));
 
+    remove_data_dir(&fixture.data_dir).await;
+}
+
+#[tokio::test]
+async fn an_ios_push_recovers_a_missing_key_from_backup() {
+    push_backup_recovery(false).await;
+}
+
+#[tokio::test]
+async fn an_android_push_recovers_a_missing_key_from_backup() {
+    push_backup_recovery(true).await;
+}
+
+async fn push_backup_recovery(cached: bool) {
+    use matrix_sdk_base::crypto::store::types::BackupDecryptionKey;
+    use wiremock::matchers::{body_partial_json, method, path_regex};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let tag = if cached {
+        "backup-android"
+    } else {
+        "backup-ios"
+    };
+    let mut fixture = ColdFixture::new(tag, cold_room_with_members(), None).await;
+    let sender = fixture.server.client_builder().build().await;
+    let outbound = shared_room_key(&sender).await;
+    let machine = sender.olm_machine_for_testing().await;
+    let inbound = machine
+        .as_ref()
+        .unwrap()
+        .store()
+        .get_inbound_group_session(room_id!("!cold:example.org"), outbound.session_id())
+        .await
+        .unwrap()
+        .unwrap();
+    let backup_key = BackupDecryptionKey::new();
+    let encrypted_key = backup_key
+        .megolm_v1_public_key()
+        .encrypt(inbound)
+        .await
+        .unwrap();
+    Mock::given(method("GET"))
+        .and(path_regex("/room_keys/version$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "algorithm": "m.megolm_backup.v1.curve25519-aes-sha2",
+            "auth_data": {"public_key": backup_key.megolm_v1_public_key().to_base64()},
+            "version": "1", "count": 1, "etag": "1"
+        })))
+        .mount(fixture.server.server())
+        .await;
+    let backup = Mock::given(method("GET"))
+        .and(path_regex("/room_keys/keys/.+/.+$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(encrypted_key))
+        .expect(1)
+        .mount_as_scoped(fixture.server.server())
+        .await;
+    fixture
+        .client
+        .as_ref()
+        .unwrap()
+        .olm_machine_for_testing()
+        .await
+        .as_ref()
+        .unwrap()
+        .backup_machine()
+        .save_decryption_key(Some(backup_key), Some("1".to_owned()))
+        .await
+        .unwrap();
+    drop(fixture.client.take());
+
+    let message: serde_json::Value = serde_json::from_str(
+        &encrypted_push(
+            &outbound,
+            "m.room.message",
+            json!({"msgtype": "m.text", "body": "recovered while closed"}),
+        )
+        .await,
+    )
+    .unwrap();
+    let _fetch = mount_fetch_with(&fixture, &message, true, true).await;
+    Mock::given(method("POST"))
+        .and(path_regex("/sync$"))
+        .and(body_partial_json(json!({"conn_id": "encryption"})))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"pos": "1"}))
+                .set_delay(std::time::Duration::from_millis(50)),
+        )
+        .mount(fixture.server.server())
+        .await;
+
+    let session = if cached {
+        session(&fixture).await
+    } else {
+        super::PushSession::open(
+            &cold_push_store_dir(&fixture.data_dir),
+            "@alice:example.org",
+            "A",
+            COLD_ROOM,
+        )
+        .await
+        .unwrap()
+    };
+    let fetched = session.fetch("$cold").await;
+    let PushFetchView::Event { event } = fetched else {
+        panic!("unexpected notification: {fetched:?}");
+    };
+    assert_eq!(event.event_type, "m.room.message");
+    assert_eq!(event.content["body"], "recovered while closed");
+    drop(session);
+    drop(backup);
     remove_data_dir(&fixture.data_dir).await;
 }
 

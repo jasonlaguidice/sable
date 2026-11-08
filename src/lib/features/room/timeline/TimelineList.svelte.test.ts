@@ -3,11 +3,13 @@
 import { render, screen, within } from '@testing-library/svelte';
 import { userEvent } from '@testing-library/user-event';
 import { createRawSnippet, tick } from 'svelte';
-import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import type { Window as HappyDOMWindow } from 'happy-dom';
+import { afterEach, beforeEach, expect, onTestFinished, test, vi } from 'vitest';
 import { flushed } from '#lib/ui/flushed.js';
 
 import type { TimelineItemView } from '#src/generated/protocol';
 import type { CoreClient } from '#lib/core/client.svelte.js';
+import { timelineItem as item } from '#lib/features/room/timeline/test-items.js';
 import { RoomTimeline } from '#lib/rooms/timeline.svelte.js';
 
 import { TimelineWindow } from '#lib/timeline/timeline-window.js';
@@ -38,7 +40,7 @@ let animationFrames: FrameRequestCallback[];
 
 beforeEach(() => {
   resetPage();
-  // happy-dom ships no Web Animations API, and the skeleton fades out through it.
+  // happy-dom has no Web Animations API.
   Element.prototype.animate = () =>
     ({
       cancel: () => {},
@@ -92,41 +94,6 @@ async function finishWheelGesture(element?: HTMLElement): Promise<void> {
   element?.dispatchEvent(new Event('scrollend'));
   await new Promise((resolve) => setTimeout(resolve, 160));
   await flushed();
-}
-
-function item(id: string): TimelineItemView {
-  return withRowFields({
-    id,
-    event_id: `$${id}`,
-    transaction_id: null,
-    send_state: null,
-    sender: '@alice:example.org',
-    sender_name: 'Alice',
-    sender_avatar: null,
-    timestamp: 0,
-    content: {
-      kind: 'message',
-      body: id,
-      html: id,
-      msgtype: 'text',
-      edited: false,
-      jumbo: null,
-    },
-    in_reply_to: null,
-    thread_root: null,
-    thread_summary: null,
-    reactions: [],
-    is_own: false,
-    read_by: [],
-    read_timestamps: {},
-    per_message_profile: null,
-    bundled_link_previews: [],
-    link_previews_removed: null,
-    mention: 'none',
-    forwarded: null,
-    forum_title: null,
-    shield: null,
-  });
 }
 
 function readMarker(id: string): TimelineItemView {
@@ -274,7 +241,7 @@ test('announces new arrivals separately from virtualized history', async () => {
   });
   viewport();
   await runAnimationFrames();
-  expect(document.querySelector('[role="log"]')?.getAttribute('aria-live')).toBe('off');
+  expect(document.querySelector('[role="feed"]')?.getAttribute('aria-busy')).toBe('false');
   const announcement = () =>
     document.querySelector('[data-timeline-announcements]')?.textContent.trim();
   expect(announcement()).toBe('');
@@ -283,10 +250,10 @@ test('announces new arrivals separately from virtualized history', async () => {
   expect(announcement()).toBe('');
   roomTimeline.items = [...roomTimeline.items, item('new')];
   await runAnimationFrames();
-  expect(announcement()).toBe('1 new message');
+  expect(announcement()).toBe('Alice: new');
   roomTimeline.items = [...roomTimeline.items, { ...item('own'), is_own: true }];
   await runAnimationFrames();
-  expect(announcement()).toBe('1 new message');
+  expect(announcement()).toBe('Alice: new');
 });
 
 test('a permalink whose context does not fill the viewport paginates on its own', async () => {
@@ -739,8 +706,10 @@ test('a live timeline that fails to load does not read as an empty room', async 
   expect(document.querySelector('.timeline-error')).toBeNull();
 });
 
-test('reveals a short timeline at once and pads it out behind the reader', async () => {
+test.each(['loaded', 'cached'])('shows %s messages before loading more', async (source) => {
+  const cached = source === 'cached';
   const roomTimeline = timeline();
+  roomTimeline.loading = cached;
   roomTimeline.items = [item('latest')];
   let releaseHistory = (): void => {};
   const history = vi.fn(
@@ -751,13 +720,14 @@ test('reveals a short timeline at once and pads it out behind the reader', async
         };
       })
   );
+  const read = vi.fn();
   render(TimelineListHarness, {
     props: {
       list: {
         timeline: roomTimeline,
         onRequestHistory: history,
         onRequestFuture: async () => {},
-        onRead: async () => {},
+        onRead: read,
       },
     },
   });
@@ -766,8 +736,18 @@ test('reveals a short timeline at once and pads it out behind the reader', async
   await flushed();
   await runAnimationFrames();
 
-  // Nothing to land on, so the reader sees the latest message while the fill runs.
   expect(timelineViewport().classList.contains('initial')).toBe(false);
+  if (cached) {
+    expect(read).not.toHaveBeenCalled();
+    expect(history).not.toHaveBeenCalled();
+    roomTimeline.error = 'load_failed';
+    roomTimeline.loading = false;
+    await runAnimationFrames();
+    expect(read).not.toHaveBeenCalled();
+    expect(history).not.toHaveBeenCalled();
+    roomTimeline.error = null;
+    await runAnimationFrames();
+  }
   expect(history).toHaveBeenCalledTimes(1);
 
   releaseHistory();
@@ -1115,7 +1095,7 @@ test('does not eagerly paginate a scrollable initial timeline', async () => {
   });
 
   const element = viewport();
-  expect(element.getAttribute('tabindex')).toBe('0');
+  expect(element.getAttribute('tabindex')).toBe('-1');
   Object.defineProperties(element, {
     scrollHeight: { configurable: true, value: 1_000 },
     scrollTop: { configurable: true, writable: true, value: 0 },
@@ -3012,8 +2992,8 @@ test.each(['scrolling', 'settled'])(
   }
 );
 
-async function readsWhileSettings(open: boolean): Promise<ReturnType<typeof vi.fn>> {
-  if (open) page.state.settings = { section: 'account' };
+async function readsUnder(state: App.PageState): Promise<ReturnType<typeof vi.fn>> {
+  Object.assign(page.state, state);
   const roomTimeline = timeline();
   roomTimeline.items = [item('latest')];
   const read = vi.fn((_eventId: string, _fullyRead: boolean) => Promise.resolve());
@@ -3035,11 +3015,26 @@ async function readsWhileSettings(open: boolean): Promise<ReturnType<typeof vi.f
 }
 
 test('a room with no settings over it is read', async () => {
-  expect(await readsWhileSettings(false)).toHaveBeenCalled();
+  expect(await readsUnder({})).toHaveBeenCalled();
 });
 
 test('a room covered by the settings dialog is not read', async () => {
-  expect(await readsWhileSettings(true)).not.toHaveBeenCalled();
+  expect(await readsUnder({ settings: { section: 'account' } })).not.toHaveBeenCalled();
+});
+
+test.each([
+  [390, 'open', false],
+  [390, 'closed', true],
+  [1280, 'open', true],
+] as const)('a %ipx wide room with the drawer %s is read: %s', async (width, drawer, read) => {
+  const happyDOM = (window as unknown as HappyDOMWindow).happyDOM;
+  const size = { width: window.innerWidth, height: window.innerHeight };
+  happyDOM.setViewport({ width, height: 844 });
+  onTestFinished(() => {
+    happyDOM.setViewport(size);
+  });
+
+  expect((await readsUnder({ mobileDrawer: drawer })).mock.calls.length > 0).toBe(read);
 });
 
 async function openSource(message: Element | null | undefined): Promise<void> {
@@ -3155,4 +3150,93 @@ test('a timeline that falls back from an unread context to live opens at the lat
   await vi.waitFor(() => {
     expect(jumps).toHaveBeenCalledWith(null, 'start');
   });
+});
+
+test('the feed is one tab stop and arrows, Home and End move between messages', async () => {
+  const roomTimeline = timeline();
+  roomTimeline.items = Array.from({ length: 5 }, (_, index) => item(String(index)));
+  render(TimelineListHarness, {
+    props: {
+      list: {
+        timeline: roomTimeline,
+        onRequestHistory: () => Promise.resolve(true),
+        onRequestFuture: async () => {},
+        onRead: async () => {},
+      },
+    },
+  });
+  const element = viewport();
+  await runAnimationFrames();
+
+  const feed = document.querySelector('[role="feed"]');
+  expect(feed).toBe(element);
+  const articles = [...element.querySelectorAll<HTMLElement>('article.message')];
+  expect(articles.length).toBe(5);
+  expect(articles.filter((article) => article.tabIndex === 0)).toHaveLength(1);
+  const rowIndex = Number(articles[0].closest<HTMLElement>('[data-index]')?.dataset.index);
+  expect(articles[0].getAttribute('aria-posinset')).toBe(String(rowIndex + 1));
+  expect(articles[0].getAttribute('aria-setsize')).toBe('-1');
+  expect(articles[0].getAttribute('aria-labelledby')).not.toBeNull();
+
+  articles[1].focus();
+  await userEvent.keyboard('{ArrowDown}');
+  expect(document.activeElement).toBe(articles[2]);
+  await userEvent.keyboard('{Home}');
+  expect(document.activeElement).toBe(articles[0]);
+  await userEvent.keyboard('{End}');
+  expect(document.activeElement).toBe(articles[4]);
+});
+
+test('Enter moves into a message and Escape returns to it', async () => {
+  const roomTimeline = timeline();
+  roomTimeline.items = [item('a'), item('b')];
+  render(TimelineListHarness, {
+    props: {
+      list: {
+        timeline: roomTimeline,
+        onRequestHistory: () => Promise.resolve(true),
+        onRequestFuture: async () => {},
+        onRead: async () => {},
+        onReply: () => {},
+      },
+    },
+  });
+  const element = viewport();
+  await runAnimationFrames();
+  const article = element.querySelector<HTMLElement>('article.message');
+  if (!article) throw new Error('message not rendered');
+  article.focus();
+  const link = document.createElement('a');
+  link.href = 'https://example.org';
+  article.querySelector('.message-main')?.append(link);
+  await Promise.resolve();
+  await userEvent.keyboard('{Enter}');
+  expect(article.contains(document.activeElement) && document.activeElement !== article).toBe(true);
+  await userEvent.keyboard('{Escape}');
+  expect(document.activeElement).toBe(article);
+});
+
+test('Shift+F10 and the ContextMenu key raise the message context menu', async () => {
+  const roomTimeline = timeline();
+  roomTimeline.items = [item('a')];
+  render(TimelineListHarness, {
+    props: {
+      list: {
+        timeline: roomTimeline,
+        onRequestHistory: () => Promise.resolve(true),
+        onRequestFuture: async () => {},
+        onRead: async () => {},
+      },
+    },
+  });
+  const element = viewport();
+  await runAnimationFrames();
+  const article = element.querySelector<HTMLElement>('article.message');
+  if (!article) throw new Error('message not rendered');
+  const raised = vi.fn();
+  article.addEventListener('contextmenu', raised);
+  article.focus();
+  await userEvent.keyboard('{Shift>}{F10}{/Shift}');
+  await userEvent.keyboard('{ContextMenu}');
+  expect(raised).toHaveBeenCalledTimes(2);
 });

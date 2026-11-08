@@ -14,6 +14,8 @@ function member(userId: string, displayName: string | null): MemberView {
     member_ts: null,
     kicked: false,
     service: false,
+    real_name: null,
+    real_avatar_url: null,
   };
 }
 

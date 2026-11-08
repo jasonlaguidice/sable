@@ -98,9 +98,7 @@
   let mentionCount = $derived(
     accountMentionCount(roomList.rooms, roomList.notificationsFor, mergedRooms.merges)
   );
-  let pageTitle = $derived(
-    mentionCount > 0 ? `(${mentionCount}) ${mergeName} - Sable` : `${mergeName} - Sable`
-  );
+  let pageTitle = $derived(mentionCount > 0 ? `(${mentionCount}) ${mergeName}` : mergeName);
 
   let sourceBadges = $derived(buildMergeSourceBadges(merge, roomList.rooms));
 

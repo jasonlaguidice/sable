@@ -5,11 +5,10 @@
   import type { NotificationModeView, RoomListItemView } from '#src/generated/protocol';
   import { useCoreClient } from '#lib/core/context.js';
   import { i18n } from '#lib/i18n.js';
+  import { roomSectionPath } from '#lib/rooms/permalink.js';
   import { voiceChat } from '#lib/features/room/voice-chat.svelte.js';
   import {
     findRoomByPathId,
-    roomAvatarUrl,
-    roomLabel,
     roomPathParam,
     roomPathParamFromId,
     useRoomList,
@@ -25,7 +24,6 @@
   import HashIcon from 'phosphor-svelte/lib/HashIcon';
   import HouseIcon from 'phosphor-svelte/lib/HouseIcon';
   import SquaresFourIcon from 'phosphor-svelte/lib/SquaresFourIcon';
-  import { profileOverrides } from '#lib/profile/profile-overrides.svelte.js';
   import { cursorAnchor, type CursorAnchor } from '#lib/ui/cursor-anchor.js';
   import { longPress, mouseContextMenu } from '#lib/ui/long-press.svelte.js';
   import { isDeclining } from '#lib/rooms/invites.svelte.js';
@@ -44,6 +42,7 @@
   import Tooltip from '#lib/ui/primitives/Tooltip.svelte';
   import TypingDots from '#lib/ui/primitives/TypingDots.svelte';
   import UnreadBadge from '#lib/ui/primitives/UnreadBadge.svelte';
+  import { rovingFocus } from '#lib/ui/roving-focus.js';
   import LeaveRoomDialog from '#lib/features/room/LeaveRoomDialog.svelte';
   import {
     preferences,
@@ -72,16 +71,8 @@
   import GearIcon from 'phosphor-svelte/lib/GearIcon';
   import SignOutIcon from 'phosphor-svelte/lib/SignOutIcon';
   import { claimedRoomIds, markRoomsRead } from './nav-rooms.js';
-  import { buildMergeRows, mergedChildRoomIds } from './merge-rows.js';
-  import {
-    isFavourite,
-    mergeRow,
-    roomComparator,
-    roomRow,
-    treeRows,
-    withoutFavourites,
-    type RoomNavRow,
-  } from './nav-rows.js';
+  import { buildMergeRows, mergedChildRoomIds, placeMergeRows } from './merge-rows.js';
+  import { mergeRow, roomRow, type RoomNavRow } from './nav-rows.js';
   import { markMergeRead } from '#lib/features/merge/merge-actions.js';
   import { mergedRooms, type MergedRoom } from '#lib/rooms/merged-rooms.svelte.js';
   import { PeerProfiles } from './peer-profiles.svelte.js';
@@ -89,8 +80,7 @@
   import { navSectionKind, navSectionLabels, type NavSectionKind } from './nav-section.js';
   import {
     flattenSpaceTree,
-    spaceTree as buildSpaceTree,
-    type SpaceTreeNode,
+    spaceTreeNodes,
     type SpaceTreeRoom,
     type SpaceTreeSpace,
     type Thread,
@@ -159,6 +149,7 @@
   interface Props {
     pathname?: string;
     spaceId?: string;
+    roomId?: string;
     onNavigate?: (href: string) => void;
     width?: number;
     collapsed?: boolean;
@@ -170,6 +161,7 @@
   let {
     pathname = page.url.pathname,
     spaceId = page.params.spaceId,
+    roomId = page.params.roomId,
     onNavigate,
     width,
     collapsed = false,
@@ -223,6 +215,9 @@
   );
 
   let activeSpaceId = $derived(activeSpace?.room_id ?? null);
+  let activeRoom = $derived(
+    activeSpace ? (findRoomByPathId(roomList.rooms, roomId) ?? null) : null
+  );
   let iconMode = $derived(roomIconOverride(activeSpaceId) ?? preferences.showRoomIcon);
 
   function navigateTo(href: string): void {
@@ -270,123 +265,70 @@
     return space?.name ?? i18n.t(labels.title);
   });
   let TitleIcon = $derived(SECTION_ICONS[section]);
-  let spaceTree = $derived.by<SpaceTreeNode[]>(() => {
-    if (!pathname.startsWith('/space')) return [];
-
-    const space = findRoomByPathId(roomList.rooms, spaceId);
-    if (space?.room_kind !== 'space') return [];
-
-    const roomsById = new Map(
-      roomList.rooms
-        .filter(
-          (room) => room.state === 'joined' && !(room.room_kind === 'space' && room.is_tombstoned)
-        )
-        .map((room) => [room.room_id, room])
-    );
-    return buildSpaceTree(space, roomsById, Number(preferences.subspaceHierarchyLimit));
-  });
   let spacedRoomIds = $derived(claimedRoomIds(roomList.rooms));
   let sortKey = $derived<'directSort' | 'roomSort'>(directSection ? 'directSort' : 'roomSort');
-  let compareRooms = $derived(roomComparator(preferences[sortKey]));
   let favouriteView = $derived(activeSpaceId ?? section);
   let groupFavourites = $derived(groupsFavourites(favouriteView));
-  let spaceRootItems = $derived(groupFavourites ? withoutFavourites(spaceTree) : spaceTree);
-  let listedRooms = $derived.by<RoomNavRow[]>(() => {
-    if (directSection) {
-      // A merge's children are hidden only from this flat DM list; they stay
-      // visible in the space/folder views, so the filtering is scoped here.
-      const hiddenByMerge = mergedChildRoomIds(mergedRooms.list);
-      const realRows = roomList.rooms
-        .filter(
-          (room) =>
-            room.state === 'joined' &&
-            room.is_direct &&
-            !room.is_tombstoned &&
-            !hiddenByMerge.has(room.room_id)
-        )
-        .map(roomRow);
-      const synthesizedRows = buildMergeRows(
-        mergedRooms.list,
-        (roomId) => roomList.byId(roomId),
-        roomList.unreadForMerge
-      ).map(mergeRow);
+  let navSection = $derived(roomList.section(favouriteView));
+  // A merge's children are hidden only from the flat DM list; they stay
+  // visible in the space and folder views.
+  let hiddenByMerge = $derived<ReadonlySet<string>>(
+    directSection ? mergedChildRoomIds(mergedRooms.list) : new Set()
+  );
+  let directMergeRows = $derived(
+    directSection
+      ? buildMergeRows(mergedRooms.list, (roomId) => roomList.byId(roomId), roomList.unreadForMerge)
+      : []
+  );
 
-      return [...realRows, ...synthesizedRows].sort(compareRooms);
-    }
+  function listedRooms(roomIds: readonly string[] | undefined): RoomListItemView[] {
+    return (roomIds ?? []).flatMap((roomId) => roomList.byId(roomId) ?? []);
+  }
 
-    if (pathname.startsWith('/space')) {
-      return spaceTree.filter((item): item is SpaceTreeRoom => item.kind === 'room');
-    }
+  function sectionRows(roomIds: readonly string[] | undefined, keyed: boolean): RoomNavRow[] {
+    const listed = listedRooms(roomIds).filter((room) => !hiddenByMerge.has(room.room_id));
+    if (activeSpaceId === null) return listed.map(roomRow);
+    const spaceId = activeSpaceId;
+    return listed.map((room): SpaceTreeRoom => ({
+      kind: 'room',
+      room,
+      roomId: room.room_id,
+      parentSpaceId: spaceId,
+      depth: 0,
+      key: keyed ? `${spaceId}/${room.room_id}` : room.room_id,
+      threads: [],
+    }));
+  }
 
-    const claimedByJoinedSpace = unspacedSection
-      ? claimedRoomIds(roomList.rooms)
-      : new Set<string>();
-
-    return roomList.rooms
-      .filter(
-        (room) =>
-          room.state === 'joined' &&
-          !room.is_tombstoned &&
-          room.room_kind !== 'space' &&
-          !(unspacedSection && room.is_direct) &&
-          !claimedByJoinedSpace.has(room.room_id)
-      )
-      .map(roomRow)
-      .sort(compareRooms);
-  });
-  let favourites = $derived.by<RoomNavRow[]>(() => {
-    if (!groupFavourites) return [];
-    const rows = pathname.startsWith('/space') ? treeRows(spaceTree) : listedRooms;
-    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local to this derivation
-    const seen = new Set<string>();
-    return rows
-      .filter((row) => {
-        if (!isFavourite(row) || seen.has(row.roomId)) return false;
-        seen.add(row.roomId);
-        return true;
-      })
-      .map((row) => ({ ...row, depth: 0, key: row.roomId }))
-      .sort(compareRooms);
-  });
+  let favourites = $derived(sectionRows(navSection?.favourites, false));
   let rooms = $derived(
-    groupFavourites ? listedRooms.filter((row) => !isFavourite(row)) : listedRooms
+    placeMergeRows(
+      sectionRows(navSection?.rooms, true),
+      directMergeRows.map((row) => ({ row, item: mergeRow(row) })),
+      preferences.directSort,
+      (item) => ({
+        name: item.room?.display_name ?? '',
+        timestamp: item.room?.latest_event?.timestamp ?? 0,
+      })
+    )
   );
   let sectionRooms = $derived([...favourites, ...rooms]);
-  let invites = $derived.by<RoomListItemView[]>(() => {
-    const pending = roomList.rooms.filter(
-      (room) =>
-        room.state === 'invited' &&
-        !isDeclining(room.room_id) &&
-        !dismissedInvites.has(room.room_id)
-    );
-
-    if (directSection) {
-      return pending.filter((room) => room.is_direct);
-    }
-
-    if (pathname.startsWith('/space')) {
-      const children = new Set(activeSpace?.space_children.map((child) => child.room_id) ?? []);
-      return pending.filter((room) => children.has(room.room_id));
-    }
-
-    const claimedByJoinedSpace = unspacedSection
-      ? claimedRoomIds(roomList.rooms)
-      : new Set<string>();
-
-    return pending.filter(
-      (room) => !(unspacedSection && room.is_direct) && !claimedByJoinedSpace.has(room.room_id)
-    );
-  });
+  let invites = $derived(
+    listedRooms(navSection?.invites).filter(
+      (room) => !isDeclining(room.room_id) && !dismissedInvites.has(room.room_id)
+    )
+  );
   $effect(() => {
     publishVisibleRoomOrder(sectionRooms.map((row) => row.roomId));
   });
-  let calendarRooms = $derived(
-    spaceTree
-      .filter((item): item is SpaceTreeRoom => item.kind === 'room')
-      .map((item) => item.room)
-      .filter((room) => room.room_kind === 'calendar')
+  let calendarRooms = $derived(listedRooms(navSection?.calendars));
+  let subspaces = $derived(
+    activeSpaceId === null
+      ? []
+      : spaceTreeNodes(navSection?.subspaces ?? [], activeSpaceId, (roomId) =>
+          roomList.byId(roomId)
+        )
   );
-  let subspaces = $derived(spaceRootItems.filter((item) => item.kind !== 'room'));
   let visibleSubspaces = $derived<RoomNavItem[]>(
     flattenSpaceTree(subspaces, {
       closed: (key) => closedCategories.has(key),
@@ -420,6 +362,9 @@
     if (unspacedSection) {
       return resolve('/(app)/rooms/[roomId]', { roomId: routeId });
     }
+
+    // The disabled Home layout redirects to /rooms and drops the selected room.
+    if (!preferences.showHome) return roomSectionPath(roomList.rooms, row.roomId);
 
     return resolve('/(app)/home/[roomId]', { roomId: routeId });
   }
@@ -484,6 +429,7 @@
 >
   <RoomNavHeader
     {activeSpace}
+    {activeRoom}
     {title}
     titleIcon={TitleIcon}
     {collapsed}
@@ -557,6 +503,8 @@
     <button
       type="button"
       class="room-options-trigger selection-open"
+      tabindex="-1"
+      aria-hidden="true"
       aria-label={i18n.t('room.menuLabel')}
       aria-haspopup="menu"
       aria-expanded={open}
@@ -572,14 +520,22 @@
   {#snippet navRoom(item: RoomNavRow, sectionClosed: boolean)}
     {@const room = item.room}
     {@const merge = item.merge}
-    {@const name = merge ? merge.name : room ? roomLabel(room) : item.roomId}
-    {@const avatarUrl = room ? roomAvatarUrl(room) : null}
+    {@const name = merge ? merge.name : room ? room.display_name : item.roomId}
+    {@const avatarUrl = room ? room.display_avatar_url : null}
     {@const href = roomHref(item)}
     {@const active = pathname === href}
     {@const counts = rowUnread(item)}
     {@const mentions = counts.highlight}
     {@const unread = counts.unread}
     {@const marked = counts.marked ?? false}
+    {@const unreadLabel =
+      mentions > 0
+        ? i18n.t('nav.unreadMentions', { count: mentions })
+        : unread > 0
+          ? i18n.t('nav.unreadMessages', { count: unread })
+          : marked
+            ? i18n.t('nav.markedUnread')
+            : null}
     {@const live = room?.call_participants.length ?? 0}
     {@const notifyMode = merge
       ? merge.notifications === 'all'
@@ -608,6 +564,8 @@
         <!-- eslint-disable svelte/no-navigation-without-resolve -- roomHref() resolves the route itself -->
         <a
           {...props}
+          role="treeitem"
+          aria-level={collapsed ? 1 : 2}
           draggable="false"
           oncontextmenu={mouseContextMenu((event) => {
             if (merge) {
@@ -633,7 +591,7 @@
           {href}
           style:--room-depth={collapsed ? 0 : item.depth}
           onclick={() => onNavigate?.(href)}
-          aria-label={collapsed ? name : undefined}
+          aria-label={collapsed ? (unreadLabel ? `${name}, ${unreadLabel}` : name) : undefined}
           aria-current={active ? 'page' : undefined}
           {@attach peerId !== null && !collapsed
             ? whenVisible(() => {
@@ -718,14 +676,15 @@
               {#if dmRoom?.is_direct && dmRoom.topic && preferences.showDmTopics}
                 <span class="room-topic">{dmRoom.topic}</span>
               {:else if peerStatus}
-                {@const peerStatusLabel = [peerStatus.emoji, peerStatus.text]
+                {@const peerStatusLabel = [peerStatus?.emoji, peerStatus?.text]
                   .filter(Boolean)
                   .join(' ')}
                 <Tooltip label={peerStatusLabel}>
                   {#snippet trigger({ props })}
                     <span {...props} class="room-topic">
-                      {#if peerStatus.emoji}<span class="room-status-emoji">{peerStatus.emoji}</span
-                        >{/if}{peerStatus.text}
+                      {#if peerStatus?.emoji}<span class="room-status-emoji"
+                          >{peerStatus.emoji}</span
+                        >{/if}{peerStatus?.text}
                     </span>
                   {/snippet}
                 </Tooltip>
@@ -749,8 +708,8 @@
                     {@const profile = peerProfiles.get(userId)}
                     <Avatar
                       class="voice-face"
-                      src={profileOverrides.avatar(userId, profile?.avatar_url ?? null)}
-                      name={profileOverrides.name(userId, profile?.display_name ?? userId)}
+                      src={profile?.avatar_url ?? null}
+                      name={profile?.display_name ?? userId}
                       id={userId}
                     />
                   {/each}
@@ -806,6 +765,8 @@
               <button
                 class="room-options-trigger"
                 type="button"
+                tabindex="-1"
+                aria-hidden="true"
                 aria-label={i18n.t(active && voiceChat.open ? 'call.hideChat' : 'call.showChat')}
                 aria-pressed={active && voiceChat.open}
                 onclick={() => {
@@ -851,7 +812,7 @@
 
   {#snippet navLink(item: SpaceTreeSpace)}
     {@const room = item.room}
-    {@const name = roomLabel(room)}
+    {@const name = room.display_name}
     {@const href = resolve('/(app)/space/[spaceId]/lobby', {
       spaceId: roomPathParam(room, roomList.rooms),
     })}
@@ -861,6 +822,8 @@
       {#snippet linkTrigger({ props }: { props: Record<string, unknown> })}
         <a
           {...props}
+          role="treeitem"
+          aria-level={collapsed ? 1 : 2}
           draggable="false"
           oncontextmenu={mouseContextMenu((event) => {
             openContextMenu(event, room, null);
@@ -879,9 +842,9 @@
         >
           <span class="room-avatar">
             <Avatar
-              class={['room-avatar-icon', { glyph: !roomAvatarUrl(room) }]}
-              id={roomAvatarUrl(room) ? room.room_id : null}
-              src={roomAvatarUrl(room)}
+              class={['room-avatar-icon', { glyph: !room.display_avatar_url }]}
+              id={room.display_avatar_url ? room.room_id : null}
+              src={room.display_avatar_url}
               size="small"
               uniform
             >
@@ -922,110 +885,125 @@
 
     <RoomInvites {collapsed} {invites} />
 
-    {#if favourites.length > 0}
+    <div
+      role="tree"
+      data-focus-region="rooms"
+      aria-label={listLabel}
+      {@attach rovingFocus({ tree: true })}
+    >
+      {#if favourites.length > 0}
+        {#if !collapsed}
+          <!-- svelte-ignore a11y_role_has_required_aria_props -->
+          <button
+            type="button"
+            role="treeitem"
+            aria-level="1"
+            class="rooms-heading selection-layer"
+            aria-expanded={!favouritesClosed}
+            data-state={favouritesClosed ? 'closed' : 'open'}
+            aria-controls={favouritesListId}
+            onclick={() => {
+              favouritesClosed = !favouritesClosed;
+            }}
+          >
+            <span class="rooms-heading-label">{i18n.t('nav.favourites')}</span>
+            <span class={['category-caret', { closed: favouritesClosed }]} aria-hidden="true"
+              ><CaretDownIcon /></span
+            >
+          </button>
+        {/if}
+        <div id={favouritesListId} class={['room-list favourites', { collapsed }]}>
+          {#each favourites as item (item.key)}
+            {@render navRoom(item, favouritesClosed)}
+          {/each}
+        </div>
+      {/if}
+
       {#if !collapsed}
+        <!-- svelte-ignore a11y_role_has_required_aria_props -->
         <button
           type="button"
+          role="treeitem"
+          aria-level="1"
           class="rooms-heading selection-layer"
-          aria-expanded={!favouritesClosed}
-          data-state={favouritesClosed ? 'closed' : 'open'}
-          aria-controls={favouritesListId}
+          aria-expanded={!roomsClosed}
+          data-state={roomsClosed ? 'closed' : 'open'}
+          aria-controls={roomListId}
           onclick={() => {
-            favouritesClosed = !favouritesClosed;
+            roomsClosed = !roomsClosed;
           }}
         >
-          <span class="rooms-heading-label">{i18n.t('nav.favourites')}</span>
-          <span class={['category-caret', { closed: favouritesClosed }]} aria-hidden="true"
+          <span class="rooms-heading-label">{listLabel}</span>
+          <span class={['category-caret', { closed: roomsClosed }]} aria-hidden="true"
             ><CaretDownIcon /></span
           >
         </button>
       {/if}
-      <div id={favouritesListId} class={['room-list favourites', { collapsed }]}>
-        {#each favourites as item (item.key)}
-          {@render navRoom(item, favouritesClosed)}
-        {/each}
-      </div>
-    {/if}
 
-    {#if !collapsed}
-      <button
-        type="button"
-        class="rooms-heading selection-layer"
-        aria-expanded={!roomsClosed}
-        data-state={roomsClosed ? 'closed' : 'open'}
-        aria-controls={roomListId}
-        onclick={() => {
-          roomsClosed = !roomsClosed;
-        }}
-      >
-        <span class="rooms-heading-label">{listLabel}</span>
-        <span class={['category-caret', { closed: roomsClosed }]} aria-hidden="true"
-          ><CaretDownIcon /></span
-        >
-      </button>
-    {/if}
-
-    <div id={roomListId}>
-      {#if sectionRooms.length === 0 && subspaces.length === 0}
-        {#if !collapsed && !roomsClosed}
-          <div class="empty-rooms">
-            <p>{listEmpty}</p>
+      <div id={roomListId}>
+        {#if sectionRooms.length === 0 && subspaces.length === 0}
+          {#if !collapsed && !roomsClosed}
+            <div class="empty-rooms">
+              <p>{listEmpty}</p>
+            </div>
+          {/if}
+        {:else}
+          <div class={['room-list', { collapsed }]}>
+            {#each rooms as item (item.key)}
+              {@render navRoom(item, roomsClosed)}
+            {/each}
+            {#each visibleSubspaces as item (item.key)}
+              {#if item.kind === 'category'}
+                {@const name = item.room.display_name}
+                {@const isClosed = closedCategories.has(item.key)}
+                <div class="room-row-wrap">
+                  {@render threadLines(item.threads)}
+                  {#snippet categoryTrigger({ props }: { props: Record<string, unknown> })}
+                    <button
+                      {...props}
+                      type="button"
+                      role="treeitem"
+                      aria-level="1"
+                      class={['room-category selection-layer', { collapsed }]}
+                      oncontextmenu={mouseContextMenu((event) => {
+                        openContextMenu(event, item.room, null);
+                      })}
+                      {@attach longPress({
+                        onPress: (event) => {
+                          openContextMenu(event, item.room, null);
+                        },
+                      })}
+                      style:--room-depth={collapsed ? 0 : item.depth}
+                      aria-label={collapsed ? `${name} (${i18n.t('nav.space')})` : undefined}
+                      aria-expanded={!isClosed}
+                      onclick={() => {
+                        toggleCategory(item.key);
+                      }}
+                    >
+                      {#if !collapsed}<span class="category-name">{name}</span>{/if}
+                      <span class={['category-caret', { closed: isClosed }]} aria-hidden="true"
+                        ><CaretDownIcon /></span
+                      >
+                    </button>
+                  {/snippet}
+                  {#if collapsed}
+                    <Tooltip label={name} side="right" trigger={categoryTrigger} />
+                  {:else}
+                    {@render categoryTrigger({ props: {} })}
+                    <span class="room-options-slot">
+                      {@render optionsButton(item.room, null)}
+                    </span>
+                  {/if}
+                </div>
+              {:else if item.kind === 'link'}
+                {@render navLink(item)}
+              {:else if isRoom(item)}
+                {@render navRoom(item, false)}
+              {/if}
+            {/each}
           </div>
         {/if}
-      {:else}
-        <div class={['room-list', { collapsed }]}>
-          {#each rooms as item (item.key)}
-            {@render navRoom(item, roomsClosed)}
-          {/each}
-          {#each visibleSubspaces as item (item.key)}
-            {#if item.kind === 'category'}
-              {@const name = roomLabel(item.room)}
-              {@const isClosed = closedCategories.has(item.key)}
-              <div class="room-row-wrap">
-                {@render threadLines(item.threads)}
-                {#snippet categoryTrigger({ props }: { props: Record<string, unknown> })}
-                  <button
-                    {...props}
-                    type="button"
-                    class={['room-category selection-layer', { collapsed }]}
-                    oncontextmenu={mouseContextMenu((event) => {
-                      openContextMenu(event, item.room, null);
-                    })}
-                    {@attach longPress({
-                      onPress: (event) => {
-                        openContextMenu(event, item.room, null);
-                      },
-                    })}
-                    style:--room-depth={collapsed ? 0 : item.depth}
-                    aria-label={collapsed ? `${name} (${i18n.t('nav.space')})` : undefined}
-                    aria-expanded={!isClosed}
-                    onclick={() => {
-                      toggleCategory(item.key);
-                    }}
-                  >
-                    {#if !collapsed}<span class="category-name">{name}</span>{/if}
-                    <span class={['category-caret', { closed: isClosed }]} aria-hidden="true"
-                      ><CaretDownIcon /></span
-                    >
-                  </button>
-                {/snippet}
-                {#if collapsed}
-                  <Tooltip label={name} side="right" trigger={categoryTrigger} />
-                {:else}
-                  {@render categoryTrigger({ props: {} })}
-                  <span class="room-options-slot">
-                    {@render optionsButton(item.room, null)}
-                  </span>
-                {/if}
-              </div>
-            {:else if item.kind === 'link'}
-              {@render navLink(item)}
-            {:else if isRoom(item)}
-              {@render navRoom(item, false)}
-            {/if}
-          {/each}
-        </div>
-      {/if}
+      </div>
     </div>
     {#if unspacedSection}<ReplacedRooms {collapsed} />{/if}
   </div>
@@ -1128,6 +1106,10 @@
   @media (prefers-reduced-motion: no-preference) {
     .category-caret {
       transition: transform var(--duration-fast) var(--ease-smooth-out);
+    }
+
+    .room-row-wrap {
+      transition: background-color var(--motion-fast) var(--motion-easing-standard);
     }
   }
 

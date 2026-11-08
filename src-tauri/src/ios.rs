@@ -86,15 +86,14 @@ pub(crate) async fn close_in_app_auth_window(
         .map_err(|error| error.to_string())
 }
 
-pub(crate) fn watch_network(core: &std::sync::Arc<sable_core::Core>) -> Result<(), String> {
+pub(crate) fn watch_network() -> Result<(), String> {
     let class = AnyClass::get(c"SableNetwork").ok_or("network monitor bridge is unavailable")?;
-    let core = std::sync::Arc::downgrade(core);
-    let handler = RcBlock::new(move |unmetered: objc2::runtime::Bool| {
-        if let Some(core) = core.upgrade() {
-            core.set_search_network_unmetered(unmetered.as_bool());
-        }
-    });
-    // SAFETY: SableNetwork declares startWithHandler: taking a (BOOL) block and returning void, and the callee copies the block
+    let handler = RcBlock::new(
+        |available: objc2::runtime::Bool, unmetered: objc2::runtime::Bool| {
+            crate::network::set_state(available.as_bool(), unmetered.as_bool());
+        },
+    );
+    // SAFETY: SableNetwork declares startWithHandler: taking a (BOOL, BOOL) block and returning void, and the callee copies the block
     let _: () = unsafe { msg_send![class, startWithHandler: &*handler] };
     Ok(())
 }
@@ -294,6 +293,41 @@ pub(crate) async fn save_media_to_photos(request: tauri::ipc::Request<'_>) -> Re
     tauri::async_runtime::spawn_blocking(move || write_to_photos(&bytes, &filename, resource_type))
         .await
         .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "tauri extracts command arguments by value"
+)]
+pub(crate) fn donate_sent_message(
+    app: tauri::AppHandle,
+    request: tauri::ipc::Request<'_>,
+) -> Result<(), String> {
+    let tauri::ipc::InvokeBody::Raw(avatar) = request.body() else {
+        return Err("the avatar bytes must ride the request body".into());
+    };
+    let user = crate::decode_header(&request, "user-id").ok_or("missing user-id")?;
+    let room = crate::decode_header(&request, "room-id").ok_or("missing room-id")?;
+    let name = crate::decode_header(&request, "name").ok_or("missing name")?;
+    let avatar = avatar.clone();
+    app.run_on_main_thread(move || {
+        let Some(class) = AnyClass::get(c"SableConversations") else {
+            log::warn!("conversation donation bridge is unavailable");
+            return;
+        };
+        let avatar = (!avatar.is_empty()).then(|| objc2_foundation::NSData::with_bytes(&avatar));
+        let (user, room, name) = (
+            NSString::from_str(&user),
+            NSString::from_str(&room),
+            NSString::from_str(&name),
+        );
+        // SAFETY: SableConversations declares donateSentByUser:room:name:avatar: taking three NSStrings and a nullable NSData and returning void
+        unsafe {
+            let _: () = msg_send![class, donateSentByUser: &*user, room: &*room, name: &*name, avatar: avatar.as_deref()];
+        }
+    })
+    .map_err(|error| error.to_string())
 }
 
 // WKWebView cannot hide the form accessory bar, so swap WKContentView's class for a subclass whose inputAccessoryView is nil.

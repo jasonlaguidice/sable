@@ -1,5 +1,88 @@
 # Sable Changelog
 
+## 2.3.5 (2026-11-05)
+
+### Features
+
+* Allow flagging per-message-profiles to be hidden from the profile picker
+
+### Fixes
+
+* Fix Android push notifications showing HTML for messages sent with Element's rich text editor.
+* Announce play/pause state correctly and format seek timestamps for screen readers in the audio player.
+* Bluesky embeds cached locally for faster load-times
+* Show confirmation toasts when copying messages, links, and room IDs.
+* Fix opening joined rooms from the Explore spaces sidebar when Home is disabled.
+* Add accessible label to poll maximum selections input.
+* Show unread count in inbox quick tool tooltips.
+* Show the open room's banner above the room list when one is set, falling back to the space's banner otherwise (#1063).
+* Add a close button to the keyboard shortcuts help dialog.
+* Fix crash when a user status clears while displayed.
+
+## 2.3.4 (2026-11-04)
+
+### Fixes
+
+* Load join requests for all rooms with one request instead of two per room.
+* Profile a sample of sessions in Chromium-based browsers and the desktop app to find slow interface code.
+* Read call state only for rooms that changed, instead of for every room on each sync update.
+* Reload a room's member list once per burst of membership changes, and only for profile changes of its members.
+* Read a room list picture only when it changes, instead of on every update.
+* Open a room with one request for its permissions and power levels instead of two.
+* Remove donation links and prompts from the iOS app.
+* Allow native iPhone animations to use ProMotion refresh rates.
+* Avoid reloading a room's cached history when search has already indexed its events.
+* Decrypt messages whose keys arrived in the background when the app reopens.
+* Fix RPM upgrades removing the Sable command from PATH.
+* Speed up indexing and searching messages with pending edits.
+* Fix search refresh, loading retries, keyboard navigation, and filter editing.
+* Fix stale search results after message edits, deletions, restarts, and backup restores.
+* Custom emoji and sticker packs load once per session and update live, instead of reloading every few minutes.
+* Keep the FOSS Android APK reproducible.
+* Report crashes in the core with the Rust function names where they happened.
+
+## 2.3.3 (2026-11-04)
+
+### Features
+
+* Add push-to-talk and global microphone shortcuts on desktop.
+
+### Fixes
+
+* Improved performance when switching rooms.
+* Improved performance when displaying custom reactions.
+* Improved member list performance when switching rooms.
+* Fix Sable's URL scheme lookup when sharing on iOS.
+* Fix desktop updates hanging at 0% on Windows.
+
+## 2.3.2 (2026-11-03)
+
+### Features
+
+* Share photos, videos, files, links and text to Sable from the iOS share sheet.
+* Navigate rooms and messages with arrow keys, use F6 to switch focus, and hear new messages through screen readers.
+* Keep filenames when pasting web images, hide spoiler uploads and fit more GIFs in wider pickers.
+* Set notifications per space, manage room overrides, undo changes and create custom push rules in developer settings.
+* Open room notifications from the header bell, see why they arrived and jump to the message.
+* Recover offline messages with a dehydrated device and sync search indexes between verified devices.
+* Choose whether the selected profile is remembered globally, per space, per room or only in the picker.
+* Control hardware video encoding and decoding separately, with Auto preferring hardware encoding and falling back to H.264.
+
+### Fixes
+
+* Fix screen reader labels and page announcements, room focus, tab navigation and keyboard scrolling in shortcut help.
+* Fix messages becoming unreadable on Android when opening the app or replying from a notification.
+* Stop call buttons flickering, hide withdrawn invitations and avoid notifying everyone when someone joins an empty voice room.
+* Restore desktop history shortcuts and show available updates on Flatpak and other package-managed installs.
+* Announce verification steps, allow retrying unanswered requests, handle emoji comparison failures and continue setup once verified.
+* Decrypt iOS notification previews while the app is closed and keep the timeline in place when foreground notifications arrive.
+* Offer file storage when the previous keyring is unavailable, with sign-in required for accounts saved there.
+* Fix nickname display, forwarded sender labels, emote alignment, member filter text and closing images in the media viewer.
+* Correct session names and web push registration, disable web push on desktop and limit reaction notifications to your own messages.
+* Fix release settings notices, keep FOSS Android APKs reproducible and translate the Sable server sign-in page.
+* Fix stale rooms after account switches, remember mobile tabs' rooms, and keep room sorting and sidebar dragging stable.
+* Let slow first syncs finish and resume mobile sync as soon as the network returns.
+
 ## 2.3.1 (2026-11-02)
 
 ### Fixes

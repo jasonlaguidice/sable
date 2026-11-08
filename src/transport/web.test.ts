@@ -3,13 +3,25 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 vi.mock('../worker/core.worker.ts?sharedworker&url', () => ({ default: 'core.worker.js' }));
 vi.mock('#src/generated/wasm/sable_wasm_version.js', () => ({ default: 'test-wasm-version' }));
 
-const { captureException } = vi.hoisted(() => ({
+const { captureException, startSpan, startInactiveSpan, endCoreSpan } = vi.hoisted(() => ({
   captureException: vi.fn<(error: unknown, context?: unknown) => void>(),
+  endCoreSpan: vi.fn(),
+  startSpan: vi.fn<typeof import('@sentry/sveltekit').startSpan>(),
+  startInactiveSpan: vi.fn<typeof import('@sentry/sveltekit').startInactiveSpan>(),
 }));
-vi.mock('@sentry/sveltekit', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@sentry/sveltekit')>()),
-  captureException,
-}));
+vi.mock('@sentry/sveltekit', async (importOriginal) => {
+  const sentry = await importOriginal<typeof import('@sentry/sveltekit')>();
+  return {
+    ...sentry,
+    captureException,
+    startSpan: startSpan.mockImplementation(sentry.startSpan),
+    startInactiveSpan: startInactiveSpan.mockImplementation((options) => {
+      const span = sentry.startInactiveSpan(options);
+      vi.spyOn(span, 'end').mockImplementation(endCoreSpan);
+      return span;
+    }),
+  };
+});
 
 class FakePort {
   onmessage: ((message: MessageEvent) => void) | null = null;
@@ -75,6 +87,7 @@ class FakeSharedWorker extends EventTarget {
 }
 
 beforeEach(() => {
+  vi.clearAllMocks();
   vi.useFakeTimers();
   FakeSharedWorker.last = null;
   FakeSharedWorker.created = 0;
@@ -112,6 +125,74 @@ async function load() {
   const { createWebTransport } = await import('./web');
   return createWebTransport();
 }
+
+test('creates one RPC span per call with only the method name', async () => {
+  const transport = await load();
+  const first = transport.call('members.list', { room_id: '!private:example.org' });
+  const second = transport.call('account.user_profile', { user_id: '@private:example.org' });
+
+  expect(startSpan.mock.calls.map(([options]) => options)).toEqual([
+    { name: 'members.list', op: 'rpc.core' },
+    { name: 'account.user_profile', op: 'rpc.core' },
+  ]);
+  FakeSharedWorker.last?.port.receive({ id: 2, ok: { display_name: 'Name' } });
+  FakeSharedWorker.last?.port.receive({ id: 1, ok: [] });
+  await expect(first).resolves.toEqual([]);
+  await expect(second).resolves.toEqual({ display_name: 'Name' });
+  transport.close();
+});
+
+test('keeps an RPC rejection inside its span', async () => {
+  const transport = await load();
+  const pending = transport.call('timeline.unsubscribe', { subscription: 1 });
+  const result = expect(pending).rejects.toThrow();
+  FakeSharedWorker.last?.port.receive({ id: 1, err: { code: 'unknown_subscription' } });
+
+  await result;
+  expect(startSpan).toHaveBeenCalledExactlyOnceWith(
+    { name: 'timeline.unsubscribe', op: 'rpc.core' },
+    expect.any(Function)
+  );
+  transport.close();
+});
+
+test('does not create RPC spans for health pings or internal messages', async () => {
+  const transport = await load();
+  const pending = transport.call('members.list', {});
+  await vi.advanceTimersByTimeAsync(20_001);
+  expect(FakeSharedWorker.last?.port.posted).toContainEqual({ id: 2, ping: true });
+  FakeSharedWorker.last?.port.receive({ id: 2, pong: true });
+  transport.setDebugLogs(true);
+  const media = transport.fetchMedia('mxc://example.org/file', 0, 0);
+  FakeSharedWorker.last?.port.receive({ id: 3, bytes: new Uint8Array([1]) });
+  await media;
+  FakeSharedWorker.last?.port.receive({ id: 1, ok: [] });
+  await pending;
+  transport.close();
+
+  expect(startSpan).toHaveBeenCalledTimes(1);
+  expect(startInactiveSpan).not.toHaveBeenCalled();
+});
+
+test('records forwarded core spans using worker epoch timestamps in seconds', async () => {
+  const transport = await load();
+  const pending = transport.call('members.list', {});
+  const startMs = 1_794_000_000_125;
+  vi.setSystemTime(startMs + 5_000);
+  FakeSharedWorker.last?.port.receive({
+    span: { name: 'view.enrich_rooms', startMs, durationMs: 12.5 },
+  });
+
+  expect(startInactiveSpan).toHaveBeenCalledExactlyOnceWith({
+    name: 'view.enrich_rooms',
+    op: 'core.task',
+    startTime: startMs / 1_000,
+  });
+  expect(endCoreSpan).toHaveBeenCalledExactlyOnceWith((startMs + 12.5) / 1_000);
+  FakeSharedWorker.last?.port.receive({ id: 1, ok: [] });
+  await pending;
+  transport.close();
+});
 
 test('uses a WASM-specific worker URL', async () => {
   const transport = await load();
@@ -386,11 +467,88 @@ test('a worker crash reports the stack the worker sent, grouped on its message',
     },
   });
 
+  const { Scope } = await import('@sentry/sveltekit');
   const [error, context] = captureException.mock.lastCall ?? [];
   expect((error as Error).message).toBe('worker error: Uncaught RangeError');
   expect((error as Error).stack).toBe('RangeError\n    at loop (w.js:1:2)');
-  expect(context).toMatchObject({
+  const scope = (context as (scope: InstanceType<typeof Scope>) => InstanceType<typeof Scope>)(
+    new Scope()
+  );
+  expect(scope.getScopeData()).toMatchObject({
     fingerprint: ['wasm-core-crash', 'worker error: Uncaught RangeError'],
+    eventProcessors: [],
+  });
+});
+
+test('a Rust panic associates wasm addresses with its worker image in Sentry', async () => {
+  const { Scope } = await import('@sentry/sveltekit');
+  const transport = await load();
+  void transport.call('members.list', { room_id: '!r:example.org' }).catch(() => {});
+  const wasm = {
+    type: 'wasm' as const,
+    code_file: 'https://sable.test/sable.wasm',
+    code_id: '00112233445566778899aabbccddeeff',
+    debug_id: '00112233445566778899aabbccddeeff0',
+  };
+  const stack = 'Error: panic\n    at https://sable.test/sable.wasm:wasm-function[12]:0x1234';
+  FakeSharedWorker.last?.port.receive({ panic: { message: 'panic', stack, wasm } });
+
+  const [error, context] = captureException.mock.lastCall ?? [];
+  expect((error as Error).stack).toBe(stack);
+  expect(context).toBeTypeOf('function');
+  const scope = (context as (scope: InstanceType<typeof Scope>) => InstanceType<typeof Scope>)(
+    new Scope()
+  );
+  expect(scope.getScopeData()).toMatchObject({
+    fingerprint: ['wasm-core-crash', 'panic'],
+    tags: { source: 'wasm-core' },
+  });
+  const event = {
+    exception: {
+      values: [
+        {
+          stacktrace: {
+            frames: [
+              { filename: 'https://sable.test/core.worker.js', lineno: 1 },
+              { filename: 'https://sable.test/sable.wasm:wasm-function[12]:0x1234' },
+              { filename: 'wasm://wasm/01234567:wasm-function[13]:0x5678' },
+              { filename: 'https://sable.test/other.wasm:wasm-function[1]:0x10' },
+            ],
+          },
+        },
+      ],
+    },
+    debug_meta: {
+      images: [{ type: 'sourcemap' as const, code_file: 'worker.js', debug_id: 'js-id' }],
+    },
+  };
+  const processor = scope.getScopeData().eventProcessors.at(-1);
+  expect(await processor?.(event, {})).toMatchObject({
+    exception: {
+      values: [
+        {
+          stacktrace: {
+            frames: [
+              { filename: 'https://sable.test/core.worker.js', lineno: 1 },
+              {
+                filename: wasm.code_file,
+                platform: 'native',
+                instruction_addr: '0x1234',
+                addr_mode: 'rel:1',
+              },
+              {
+                filename: wasm.code_file,
+                platform: 'native',
+                instruction_addr: '0x5678',
+                addr_mode: 'rel:1',
+              },
+              { filename: 'https://sable.test/other.wasm:wasm-function[1]:0x10' },
+            ],
+          },
+        },
+      ],
+    },
+    debug_meta: { images: [...event.debug_meta.images.slice(0, 1), wasm] },
   });
 });
 
@@ -470,6 +628,23 @@ test('reports new core errors after twenty distinct failures', async () => {
   expect(captureException).toHaveBeenCalledTimes(26);
   FakeSharedWorker.last?.port.receive({ logs });
   expect(captureException).toHaveBeenCalledTimes(26);
+  transport.close();
+  await restored;
+});
+
+test('reports an undecryptable message once per megolm session, grouped together', async () => {
+  const transport = await load();
+  const restored = transport.call('session.restore', {}).catch(() => undefined);
+  captureException.mockClear();
+  const utd = (session: string) =>
+    `WARN sable_core::utd: unable to decrypt a message reported=true cause=Unknown megolm_session="${session}"`;
+  FakeSharedWorker.last?.port.receive({ logs: [utd('0a1b2c3d4e5f'), utd('0a1b2c3d4e5f')] });
+  FakeSharedWorker.last?.port.receive({ logs: [utd('ffeeddccbbaa')] });
+  expect(captureException).toHaveBeenCalledTimes(2);
+  const [first, second] = captureException.mock.calls.map(
+    ([, context]) => (context as { fingerprint: string[] }).fingerprint
+  );
+  expect(first).toEqual(second);
   transport.close();
   await restored;
 });

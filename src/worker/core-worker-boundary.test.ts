@@ -33,6 +33,24 @@ function fakeCore(call: WorkerCore['call'] = () => Promise.resolve('null')): Wor
   };
 }
 
+test('forwards core span names and epoch timing to connected pages', () => {
+  const boundary = createCoreWorkerBoundary(Promise.resolve(fakeCore()));
+  const first = new FakePort();
+  const second = new FakePort();
+  boundary.connect(first);
+  boundary.connect(second);
+
+  boundary.handleSpan('search.index_room_search', 1_794_000_000_125, 25.5);
+
+  const expected = [
+    {
+      span: { name: 'search.index_room_search', startMs: 1_794_000_000_125, durationMs: 25.5 },
+    },
+  ];
+  expect(first.messages).toEqual(expected);
+  expect(second.messages).toEqual(expected);
+});
+
 test('a core rejecting with a bare payload keeps the protocol error', async () => {
   const boundary = createCoreWorkerBoundary(
     // oxlint-disable-next-line typescript/prefer-promise-reject-errors -- the wasm core rejects with the bare payload
@@ -468,6 +486,26 @@ test('a worker failure carries its own stack to the page', () => {
       },
     },
   ]);
+});
+
+test('a panic forwards the wasm stack and debug image to every page', () => {
+  const boundary = createCoreWorkerBoundary(Promise.resolve(fakeCore(() => Promise.resolve('{}'))));
+  const first = new FakePort();
+  const second = new FakePort();
+  boundary.connect(first);
+  boundary.connect(second);
+  const stack = 'Error: panic\n    at sable.wasm:wasm-function[12]:0x1234';
+  const wasm = {
+    type: 'wasm' as const,
+    code_file: 'https://sable.test/sable.wasm',
+    code_id: '00112233445566778899aabbccddeeff',
+    debug_id: '00112233445566778899aabbccddeeff0',
+  };
+
+  boundary.handlePanic('panic', stack, wasm);
+
+  expect(first.messages).toEqual([{ panic: { message: 'panic', stack, wasm } }]);
+  expect(second.messages).toEqual(first.messages);
 });
 
 test('WASM logs are batched to every connected port', () => {

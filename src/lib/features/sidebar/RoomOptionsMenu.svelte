@@ -60,7 +60,7 @@
   import AddToSpaceDialog from './AddToSpaceDialog.svelte';
   import { dmSpaces } from '#lib/rooms/dm-spaces.svelte.js';
   import { wouldCreateCycle } from './add-to-space.js';
-  import { markRoomUnread, markRoomsRead, spaceDescendantRooms } from './nav-rooms.js';
+  import { markRoomUnread, markRoomsRead } from './nav-rooms.js';
 
   interface Props {
     // Exactly one of room/merge is passed: a real room's row passes room,
@@ -128,7 +128,10 @@
   // tree, or just itself.
   let readable = $derived.by((): RoomListItemView[] => {
     if (!room) return [];
-    return room.room_kind === 'space' ? spaceDescendantRooms(roomList.rooms, room.room_id) : [room];
+    if (room.room_kind !== 'space') return [room];
+    return (roomList.section(room.room_id)?.descendants ?? []).flatMap(
+      (roomId) => roomList.byId(roomId) ?? []
+    );
   });
   let unread = $derived(
     merge
@@ -353,12 +356,14 @@
   async function copyLink(): Promise<void> {
     if (!room) return;
     if (!(await copyRoomLink(core, room))) toasts.error(i18n.t('errors.copyFailed'));
+    else toasts.info(i18n.t('timeline.linkCopied'));
   }
 
   async function copyId(): Promise<void> {
     if (!room) return;
     try {
       await copyText(room.room_id);
+      toasts.info(i18n.t('common.copied'));
     } catch (error) {
       console.debug('[sable room] copy id failed', error);
       toasts.error(i18n.t('errors.copyFailed'));

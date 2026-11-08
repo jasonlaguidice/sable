@@ -15,6 +15,7 @@ mod calls;
 mod cosmetics;
 #[cfg(not(target_family = "wasm"))]
 mod credentials;
+mod dehydrated_device;
 mod delayed_events;
 mod encryption_details;
 mod errors;
@@ -31,6 +32,7 @@ mod media;
 mod media_health;
 mod member_look;
 mod messages;
+pub mod nicknames;
 pub mod notifications;
 mod oauth_metadata;
 mod outgoing;
@@ -55,6 +57,7 @@ mod registration;
 mod room_keys;
 mod room_list_batch;
 mod room_list_rows;
+mod room_sections;
 mod room_settings;
 mod room_widgets;
 mod rooms;
@@ -71,6 +74,8 @@ pub mod store;
 mod store_disposal;
 #[cfg(not(target_family = "wasm"))]
 mod store_encryption;
+#[cfg(test)]
+mod store_reads;
 mod subscriptions;
 mod sync_support;
 #[cfg(test)]
@@ -151,6 +156,10 @@ pub struct Core {
         >,
     >,
     cosmetics: parking_lot::Mutex<cosmetics::CosmeticsCache>,
+    nicknames: watch::Sender<nicknames::Nicknames>,
+    nicknames_stale: tokio::sync::Notify,
+    room_list_options: watch::Sender<protocol::RoomListOptionsView>,
+    dm_spaces_changed: watch::Sender<()>,
     cosmetics_fetches: parking_lot::Mutex<HashMap<matrix_sdk::ruma::OwnedRoomId, Arc<Mutex<()>>>>,
     probed_state: parking_lot::Mutex<probed_state::ProbedState>,
     recent_state: parking_lot::Mutex<probed_state::RecentState>,
@@ -187,12 +196,14 @@ pub struct Core {
     widget_feed: AtomicBool,
     notifications_enabled: AtomicBool,
     search_crawler_enabled: AtomicBool,
+    search_backup: search::SearchBackup,
     search_network: search::CrawlNetwork,
     search_foreground: AtomicBool,
     app_active: AtomicBool,
     app_activity_revision: AtomicU64,
     app_wake: tokio::sync::Notify,
     sync_suspended: AtomicBool,
+    network_available: AtomicBool,
     shut_down: AtomicBool,
     activity_lock: Mutex<()>,
     stores_open: watch::Sender<bool>,
@@ -300,12 +311,14 @@ impl Core {
             widget_feed: AtomicBool::new(false),
             notifications_enabled: AtomicBool::new(true),
             search_crawler_enabled: AtomicBool::new(true),
+            search_backup: search::SearchBackup::default(),
             search_network: search::CrawlNetwork::default(),
             search_foreground: AtomicBool::new(true),
             app_active: AtomicBool::new(true),
             app_activity_revision: AtomicU64::new(0),
             app_wake: tokio::sync::Notify::new(),
             sync_suspended: AtomicBool::new(false),
+            network_available: AtomicBool::new(true),
             shut_down: AtomicBool::new(false),
             activity_lock: Mutex::new(()),
             stores_open: watch::Sender::new(true),
@@ -328,6 +341,10 @@ impl Core {
             probed_pinned_rooms: parking_lot::Mutex::new(HashMap::new()),
             pinned_caches: parking_lot::Mutex::new(HashMap::new()),
             cosmetics: parking_lot::Mutex::new(cosmetics::CosmeticsCache::default()),
+            nicknames: watch::Sender::new(nicknames::Nicknames::default()),
+            nicknames_stale: tokio::sync::Notify::new(),
+            room_list_options: watch::Sender::new(protocol::RoomListOptionsView::default()),
+            dm_spaces_changed: watch::Sender::new(()),
             cosmetics_fetches: parking_lot::Mutex::new(HashMap::new()),
             probed_state: parking_lot::Mutex::new(probed_state::ProbedState::default()),
             recent_state: parking_lot::Mutex::new(probed_state::RecentState::default()),
@@ -425,6 +442,14 @@ impl Core {
 
     /// No carrier means no UI, and syncing continues, so a drop is not an error.
     pub fn emit(&self, event: CoreEvent) {
+        if let CoreEvent::AccountDataChanged { event_type } = &event {
+            if nicknames::reads_from(event_type) {
+                self.nicknames_stale.notify_one();
+            }
+            if event_type == account_documents::DM_SPACES_EVENT {
+                self.dm_spaces_changed.send_replace(());
+            }
+        }
         let _ = self.events.send(event);
     }
 
@@ -471,6 +496,9 @@ impl Core {
     }
 
     async fn apply_activity(self: &Arc<Self>, active: bool, revision: Option<u64>) {
+        if self.app_active.load(Ordering::Relaxed) != active {
+            return;
+        }
         let _serial = self.activity_lock.lock().await;
         if revision
             .is_some_and(|revision| self.app_activity_revision.load(Ordering::SeqCst) != revision)
@@ -480,29 +508,40 @@ impl Core {
         if self.app_active.load(Ordering::Relaxed) != active {
             return;
         }
+        let should_sync = active || !self.call_sessions.lock().await.is_empty();
+        #[cfg(target_os = "ios")]
+        if should_sync && self.sync_suspended.load(Ordering::SeqCst) {
+            self.reopen_stores().await;
+        }
+        self.sync_suspended.store(!should_sync, Ordering::SeqCst);
         let Ok(sync_service) = self.sync_service().await else {
             return;
         };
-        if active {
-            #[cfg(target_os = "ios")]
-            if self.sync_suspended.load(Ordering::SeqCst) {
-                self.reopen_stores().await;
-            }
+        if should_sync {
             // Starting a running service is a no-op, but from `Offline` it retries at once.
-            self.sync_suspended.store(false, Ordering::SeqCst);
             self.set_sync_presence(presence::state(self.desired_presence()))
                 .await;
-            if !self.account_locked.load(Ordering::SeqCst) {
+            if !self.account_locked.load(Ordering::SeqCst)
+                && self.network_available.load(Ordering::SeqCst)
+            {
                 sync_service.start().await;
             }
-        } else if self.call_sessions.lock().await.is_empty() {
-            self.sync_suspended.store(true, Ordering::SeqCst);
+            self.retry_cached_decryption().await;
+        } else {
             // Background push fetches must not report the user online.
             self.set_sync_presence(matrix_sdk::ruma::presence::PresenceState::Offline)
                 .await;
             sync_service.stop().await;
             #[cfg(target_os = "ios")]
             self.close_stores().await;
+        }
+    }
+
+    pub async fn set_network_available(self: &Arc<Self>, available: bool) {
+        let was_available = self.network_available.swap(available, Ordering::SeqCst);
+        if available && !was_available && !self.sync_paused() {
+            self.apply_activity(self.app_active.load(Ordering::Relaxed), None)
+                .await;
         }
     }
 
@@ -898,7 +937,7 @@ mod tests {
     async fn commands_before_login_are_rejected() {
         let (core, _rx) = Core::new("test", Box::new(store::MemorySessionStore::default()));
         assert!(matches!(
-            core.run(crate::api::timeline::SubscribeRoomListParams {})
+            core.run(crate::api::timeline::SubscribeRoomListParams::default())
                 .await,
             Err(RpcError::NotLoggedIn)
         ));

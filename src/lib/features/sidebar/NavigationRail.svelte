@@ -9,6 +9,7 @@
   import { afterNavigate, goto } from '$app/navigation';
   import { page } from '$app/state';
   import { i18n } from '#lib/i18n.js';
+  import { isRoomSwitch } from '#lib/features/room/room-navigation.js';
   import { findRoomByPathId, roomPathParam, useRoomList } from '#lib/rooms/room-list.svelte.js';
   import { addUnread } from '#lib/rooms/spaces.js';
   import type { UnreadCount } from '#lib/rooms/unread.js';
@@ -28,6 +29,7 @@
     ROOMS_PATHS_KEY,
     saveSpacePath,
     savedSpacePaths,
+    isJoinedRoomPath,
     spaceNavigationHref,
   } from './space-paths.js';
   import { preferences, setPreference } from '#lib/settings/preferences.svelte.js';
@@ -42,6 +44,7 @@
   import Tooltip from '#lib/ui/primitives/Tooltip.svelte';
   import UnreadBadge from '#lib/ui/primitives/UnreadBadge.svelte';
   import { resolveUnreadBadge } from '#lib/ui/primitives/unread-badge.js';
+  import { rovingFocus } from '#lib/ui/roving-focus.js';
   import '#lib/ui/primitives/nav-tab.css';
   import CaretUpIcon from 'phosphor-svelte/lib/CaretUpIcon';
   import ChecksIcon from 'phosphor-svelte/lib/ChecksIcon';
@@ -73,7 +76,11 @@
     section?: RailSection;
     badge?: boolean;
     inCall?: boolean;
+    /** Read live by room id, so a space's avatar does not re-run on every unread change. */
+    space?: boolean;
   };
+
+  type SpaceRailItem = RailItem & { roomId: string };
 
   interface Props {
     pathname?: string;
@@ -275,8 +282,14 @@
     return idOf(previous) === idOf(current);
   }
 
+  function tabHref(root: string, savedPath: string | undefined, fallback: string): string {
+    if (!mobile) return spaceNavigationHref(root, savedPath, fallback);
+    const joined = (pathId: string) => findRoomByPathId(roomList.rooms, pathId)?.state === 'joined';
+    return savedPath !== undefined && isJoinedRoomPath(root, savedPath, joined) ? savedPath : root;
+  }
+
   function sectionHref(key: string, root: string): string {
-    return spaceNavigationHref(root, spacePaths[key], mobile, root);
+    return tabHref(root, spacePaths[key], root);
   }
 
   function spaceName(name: string | null, roomId: string): string {
@@ -390,7 +403,7 @@
     contextOpen = true;
   }
 
-  function spaceItem(roomId: string): RailItem | null {
+  function spaceItem(roomId: string): SpaceRailItem | null {
     const space = spacesById.get(roomId);
     if (space === undefined) return null;
 
@@ -407,13 +420,15 @@
       href,
       activePrefix: href,
       roomId: space.room_id,
-      navigateHref: spaceNavigationHref(href, savedPath, mobile, lobby),
+      navigateHref: tabHref(href, savedPath, lobby),
       initial: toInitials(name),
-      avatar: space.avatar_url,
       label: name,
-      unread: spaceUnread.get(space.room_id),
-      inCall: callSpaces.has(space.room_id),
+      space: true,
     };
+  }
+
+  function spaceItems(roomIds: readonly string[]): SpaceRailItem[] {
+    return roomIds.flatMap((roomId) => spaceItem(roomId) ?? []);
   }
 
   function folderLabel(folder: SidebarFolder): string {
@@ -452,8 +467,19 @@
     return pathname.startsWith(item.activePrefix);
   }
 
-  function navigate(item: RailItem): void {
-    onNavigate?.(item.navigateHref ?? item.href);
+  function navigate(item: RailItem, event: MouseEvent): void {
+    const href = item.navigateHref ?? item.href;
+    if (onNavigate) {
+      onNavigate(href);
+      return;
+    }
+    const plain =
+      event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
+    if (href === item.href || !plain) return;
+    event.preventDefault();
+    if (new URL(href, page.url.href).pathname === page.url.pathname) return;
+    // eslint-disable-next-line svelte/no-navigation-without-resolve -- every rail href is built with resolve()
+    void goto(href, { replace: isRoomSwitch(href), state: { mobileDrawer: 'open' } });
   }
 
   function dropping(ref: LayoutRef, instruction: DropInstruction): boolean {
@@ -468,6 +494,16 @@
 
   const noAttachment = (): undefined => undefined;
   const dragList = createDragList<LayoutRef>(refsEqual);
+
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- never read reactively
+  const layoutRefs = new Map<string, LayoutRef>();
+  function stableRef(ref: LayoutRef): LayoutRef {
+    const key = JSON.stringify(ref);
+    const known = layoutRefs.get(key);
+    if (known) return known;
+    layoutRefs.set(key, ref);
+    return ref;
+  }
 
   function dragSource(ref: LayoutRef) {
     return mobile
@@ -495,8 +531,6 @@
   let previousPath = '';
 
   afterNavigate(() => {
-    if (mobile) return;
-
     const kept = [...new URLSearchParams(page.url.search)].filter(([key]) => key !== 'event');
     const search = new URLSearchParams(kept).toString();
     const path = `${page.url.pathname}${search ? `?${search}` : ''}${page.url.hash}`;
@@ -519,6 +553,7 @@
       spacePaths = { ...spacePaths, [bounced[0]]: bounced[1] };
       saveSpacePath(bounced[0], bounced[1]);
     }
+    if (mobile && page.params.roomId === undefined) return;
     if (key === undefined || spacePaths[key] === path) return;
 
     spacePaths = { ...spacePaths, [key]: path };
@@ -541,35 +576,43 @@
   {#if item.icon}
     <span class="icon" aria-hidden="true"><item.icon weight={active ? 'fill' : 'regular'} /></span>
   {:else}
+    {@const avatar =
+      item.space && item.roomId ? spacesById.get(item.roomId)?.avatar_url : item.avatar}
     <Avatar
       class="space-initial"
       id={item.roomId ?? null}
-      src={item.avatar}
+      src={avatar}
       initials={item.initial}
       uniform
     />
   {/if}
   {#if item.badge !== false}
-    {@render unreadMark(item.unread, item.dm ?? false, unreadId(item.roomId ?? item.href))}
+    {@render unreadMark(
+      item.space && item.roomId ? spaceUnread.get(item.roomId) : item.unread,
+      item.dm ?? false,
+      unreadId(item.roomId ?? item.href)
+    )}
   {/if}
-  {#if item.inCall}
+  {#if item.space && item.roomId ? callSpaces.has(item.roomId) : item.inCall}
     <span class="call-mark" aria-hidden="true"><SpeakerHighIcon weight="fill" /></span>
   {/if}
 {/snippet}
 
-{#snippet itemLink(item: RailItem, props: Record<string, unknown>, held: boolean)}
+{#snippet itemLink(item: RailItem, props: Record<string, unknown>, level: number)}
   {@const active = isActive(item)}
   <a
     {...props}
+    role="treeitem"
+    aria-level={level}
     class={[
       'rail-item nav-tab nav-tab-side selection-layer',
       { 'nav-tab-outlined': outlined(item), 'space-item': Boolean(item.initial) },
     ]}
     href={item.navigateHref ?? item.href}
-    draggable={held ? 'false' : undefined}
+    draggable="false"
     onclick={mobile
-      ? () => {
-          navigate(item);
+      ? (event) => {
+          navigate(item, event);
         }
       : undefined}
     aria-label={i18n.t(item.label)}
@@ -581,13 +624,13 @@
   </a>
 {/snippet}
 
-{#snippet railItem(item: RailItem, held: boolean)}
+{#snippet railItem(item: RailItem, level = 1)}
   {#if mobile}
-    {@render itemLink(item, {}, held)}
+    {@render itemLink(item, {}, level)}
   {:else}
     {@const label = i18n.t(item.label)}
     {#snippet trigger({ props }: { props: Record<string, unknown> })}
-      {@render itemLink(item, props, held)}
+      {@render itemLink(item, props, level)}
     {/snippet}
     <Tooltip {label} side="right" {trigger} />
   {/if}
@@ -597,10 +640,11 @@
   <button
     {...props}
     type="button"
+    role="treeitem"
+    aria-level="1"
     class="rail-item nav-tab nav-tab-side nav-tab-outlined selection-layer"
     aria-label={i18n.t('nav.add')}
     aria-haspopup="menu"
-    aria-expanded={createOpen}
     onclick={openCreateMenu}
   >
     <span class="nav-tab-hit-area" aria-hidden="true"></span>
@@ -623,7 +667,7 @@
       },
     })}
   >
-    {@render railItem(item, false)}
+    {@render railItem(item)}
   </div>
 {/snippet}
 
@@ -642,49 +686,46 @@
     {@attach dragSource(ref)}
     {@attach dropTarget(ref, folderId === undefined)}
   >
-    {@render railItem(item, !mobile)}
+    {@render railItem(item, folderId === undefined ? 1 : 2)}
   </div>
 {/snippet}
 
-{#snippet spaceSlot(roomId: string, folderId?: string)}
-  {@const item = spaceItem(roomId)}
-  {#if item !== null}
-    {@const ref = {
-      kind: 'space',
-      room_id: roomId,
-      folder_id: folderId ?? null,
-    } satisfies LayoutRef}
-    {#if folderId === undefined}
-      <div
-        class="rail-menu-anchor"
-        oncontextmenu={mouseContextMenu((event) => {
-          openSpaceContextMenu(event, roomId);
-        })}
-        role="presentation"
-        {@attach longPress({
-          onPress: (event) => {
-            openSpaceContextMenu(event, roomId);
-          },
-        })}
-      >
-        {@render spaceSlotBody(item, ref)}
-      </div>
-    {:else}
-      <div
-        class="rail-menu-anchor"
-        role="presentation"
-        oncontextmenu={mouseContextMenu((event) => {
-          openRemoveMenu(event, roomId, folderId);
-        })}
-        {@attach longPress({
-          onPress: (event) => {
-            openRemoveMenu(event, roomId, folderId);
-          },
-        })}
-      >
-        {@render spaceSlotBody(item, ref, folderId)}
-      </div>
-    {/if}
+{#snippet spaceSlot(item: SpaceRailItem, folderId?: string)}
+  {@const ref = stableRef({
+    kind: 'space',
+    room_id: item.roomId,
+    folder_id: folderId ?? null,
+  })}
+  {#if folderId === undefined}
+    <div
+      class="rail-menu-anchor"
+      oncontextmenu={mouseContextMenu((event) => {
+        openSpaceContextMenu(event, item.roomId);
+      })}
+      role="presentation"
+      {@attach longPress({
+        onPress: (event) => {
+          openSpaceContextMenu(event, item.roomId);
+        },
+      })}
+    >
+      {@render spaceSlotBody(item, ref)}
+    </div>
+  {:else}
+    <div
+      class="rail-menu-anchor"
+      role="presentation"
+      oncontextmenu={mouseContextMenu((event) => {
+        openRemoveMenu(event, item.roomId, folderId);
+      })}
+      {@attach longPress({
+        onPress: (event) => {
+          openRemoveMenu(event, item.roomId, folderId);
+        },
+      })}
+    >
+      {@render spaceSlotBody(item, ref, folderId)}
+    </div>
   {/if}
 {/snippet}
 
@@ -708,6 +749,8 @@
   <button
     {...props}
     type="button"
+    role="treeitem"
+    aria-level="1"
     class="rail-item folder-preview nav-tab nav-tab-side selection-layer"
     data-current={folderActive(folder) ? 'true' : undefined}
     aria-expanded="false"
@@ -724,7 +767,7 @@
 {/snippet}
 
 {#snippet closedFolder(folder: SidebarFolder)}
-  {@const ref = { kind: 'folder', folder_id: folder.id } satisfies LayoutRef}
+  {@const ref = stableRef({ kind: 'folder', folder_id: folder.id })}
   <div
     class={[
       'rail-slot',
@@ -760,7 +803,7 @@
 {/snippet}
 
 {#snippet openFolder(folder: SidebarFolder)}
-  {@const ref = { kind: 'folder', folder_id: folder.id } satisfies LayoutRef}
+  {@const ref = stableRef({ kind: 'folder', folder_id: folder.id })}
   <div
     class={[
       'folder-open',
@@ -769,8 +812,12 @@
     {@attach dropTarget(ref, false)}
   >
     <div class="folder-card">
+      <!-- svelte-ignore a11y_role_has_required_aria_props -->
       <button
         type="button"
+        role="treeitem"
+        aria-level="1"
+        aria-owns={`folder-children-${folder.id}`}
         class="folder-collapse"
         aria-expanded="true"
         aria-label={i18n.t('nav.folderCollapse', { name: folderLabel(folder) })}
@@ -788,33 +835,49 @@
       >
         <CaretUpIcon weight="fill" />
       </button>
-      {#each folder.content as roomId (roomId)}
-        {@render spaceSlot(roomId, folder.id)}
-      {/each}
+      <div class="folder-children" id={`folder-children-${folder.id}`} role="group">
+        {#each spaceItems(folder.content) as item (item.roomId)}
+          {@render spaceSlot(item, folder.id)}
+        {/each}
+      </div>
     </div>
   </div>
 {/snippet}
 
-<div class="rail" role="presentation" oncontextmenu={mouseContextMenu(openDisplayMenu)}>
-  <div class="rail-scroll" {@attach mobile ? noAttachment : monitor}>
-    <ul class="rail-stack">
+<nav
+  class="rail"
+  aria-label={i18n.t('nav.navigation')}
+  oncontextmenu={mouseContextMenu(openDisplayMenu)}
+>
+  <div
+    class="rail-scroll"
+    role="tree"
+    data-focus-region="spaces"
+    aria-orientation="vertical"
+    aria-label={i18n.t('nav.navigation')}
+    {@attach mobile ? noAttachment : monitor}
+    {@attach rovingFocus({ tree: true })}
+  >
+    <ul class="rail-stack" role="presentation">
       {#each [...items, ...directItems] as item (item.roomId ?? item.href)}
-        <li>
+        <li role="presentation">
           {#if item.section !== undefined}
             {@render sectionItem(item, item.section)}
           {:else}
-            {@render railItem(item, false)}
+            {@render railItem(item)}
           {/if}
         </li>
       {/each}
     </ul>
     {#if entries.length > 0}
-      <div class="rail-separator" role="separator"></div>
-      <ul class="rail-stack">
+      <div class="rail-separator" role="presentation"></div>
+      <ul class="rail-stack" role="presentation">
         {#each entries as entry (entry.kind === 'space' ? entry.room_id : entry.id)}
-          <li>
+          <li role="presentation">
             {#if entry.kind === 'space'}
-              {@render spaceSlot(entry.room_id)}
+              {#each spaceItems([entry.room_id]) as item (item.roomId)}
+                {@render spaceSlot(item)}
+              {/each}
             {:else if knownContent(entry).length === 0}
               {@render nothing()}
             {:else if folderOpen(entry)}
@@ -826,8 +889,8 @@
         {/each}
       </ul>
     {/if}
-    <ul class="rail-stack">
-      <li>
+    <ul class="rail-stack" role="presentation">
+      <li role="presentation">
         {#if mobile}
           {@render createButton({})}
         {:else}
@@ -842,7 +905,7 @@
   {#if !mobile && compact}
     <UserQuickTools compact />
   {/if}
-</div>
+</nav>
 
 {#if !mobile}
   <ActionMenu
@@ -1021,6 +1084,10 @@
 {/if}
 
 <style>
+  .rail-slot :global(.avatar-root) {
+    pointer-events: none;
+  }
+
   .call-mark {
     align-items: center;
     background: var(--success-main);
@@ -1179,6 +1246,13 @@
     flex-direction: column;
     gap: var(--space-100);
     padding: var(--space-100) 0;
+  }
+
+  .folder-children {
+    align-items: center;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-100);
   }
 
   .folder-card .rail-slot.nested :global(.rail-item) {

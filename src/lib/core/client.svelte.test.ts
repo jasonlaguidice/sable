@@ -1,17 +1,35 @@
 import { afterEach, expect, test, vi } from 'vitest';
 
+import { deviceDisplayName } from '#lib/deployment/policy.js';
+import { EMPTY_RUNTIME_CONFIG } from '#lib/config/runtime-config.js';
+import {
+  activateAccountConfiguration,
+  removeAccountConfiguration,
+  prepareLoginConfiguration,
+} from '#lib/deployment/deployment.js';
 import { reportSessionFailure } from '#lib/observability/session-telemetry.js';
 
 import type { AttachmentInfoView, CoreEvent, SessionInfo } from '#src/generated/protocol';
 import { CoreError, type GalleryAttachment, type Transport } from '#src/transport';
 
 import { recentSearches, rememberSearch } from '#lib/search/recent-searches.svelte.js';
+import { activeRoomTimeline } from '#lib/rooms/timeline.svelte.js';
 
 import { joinRoom } from './api/rooms.js';
 import { createCoreClient } from './client.svelte.js';
 import * as attachmentInfo from './attachment-info.js';
 
 vi.mock('#lib/observability/session-telemetry.js', () => ({ reportSessionFailure: vi.fn() }));
+vi.mock('#lib/deployment/deployment.js', async () => {
+  const { EMPTY_RUNTIME_CONFIG } = await import('#lib/config/runtime-config.js');
+  return {
+    deployment: () => EMPTY_RUNTIME_CONFIG,
+    loginConfiguration: () => EMPTY_RUNTIME_CONFIG,
+    activateAccountConfiguration: vi.fn(),
+    removeAccountConfiguration: vi.fn(),
+    prepareLoginConfiguration: vi.fn(() => Promise.resolve(EMPTY_RUNTIME_CONFIG)),
+  };
+});
 
 const localNetwork = vi.hoisted(() => ({ gated: false, denied: false }));
 
@@ -23,7 +41,7 @@ vi.mock('#lib/platform/local-network.js', async (importOriginal) => ({
 
 const session: SessionInfo = {
   account_id: 'account-a',
-  user_id: '@erwan:example.org',
+  user_id: '@kris:example.org',
   device_id: 'LAPTOP',
   homeserver: 'https://example.org',
   needs_reauth: false,
@@ -50,9 +68,14 @@ test('a locked account keeps its session and clears the lock after switching acc
   fake.emit({ type: 'account_lock_changed', account_id: session.account_id, locked: false });
   expect(core.accountLocked).toBe(false);
   fake.emit({ type: 'account_lock_changed', account_id: session.account_id, locked: true });
+  const previousTimeline = activeRoomTimeline(core);
+  core.memberPreviews.set('room', { key: '', threshold: 1, count: 0, groups: [] });
   await core.switchAccount(otherSession.account_id);
+  expect(activeRoomTimeline(core)).not.toBe(previousTimeline);
+  expect(core.memberPreviews.get('room', '', null)).toBeNull();
   expect(core.accountLocked).toBe(false);
   expect(core.session).toEqual(otherSession);
+  expect(activateAccountConfiguration).toHaveBeenLastCalledWith(otherSession);
   expect(fake.deleteAccountStore).not.toHaveBeenCalled();
 });
 
@@ -250,7 +273,7 @@ test('a restore that returns a session leaves the client ready', async () => {
   await core.start();
 
   expect(core.status).toBe('ready');
-  expect(core.session?.user_id).toBe('@erwan:example.org');
+  expect(core.session?.user_id).toBe('@kris:example.org');
   expect(core.accounts).toHaveLength(1);
 });
 
@@ -513,6 +536,27 @@ test.each(['password', 'oidc', 'sso', 'qr'])(
     core.stop();
   }
 );
+
+test('sign-in requests carry the deployment device name', async () => {
+  vi.stubGlobal('BroadcastChannel', undefined);
+  const fake = fakeTransport({
+    'session.restore': session,
+    'session.list_accounts': [session],
+    'auth.login': session.user_id,
+    'auth.complete_sso_login': session.user_id,
+  });
+  const core = createCoreClient(() => fake.transport);
+
+  await core.login(session.homeserver, { kind: 'user', user: session.user_id }, 'password');
+  await core.completeSsoLogin('sable://sso/callback?loginToken=new');
+
+  for (const method of ['auth.login', 'auth.complete_sso_login']) {
+    expect(fake.called.find((call) => call.method === method)?.params).toMatchObject({
+      device_display_name: deviceDisplayName(),
+    });
+  }
+  core.stop();
+});
 
 test('concurrent starts share one restore', async () => {
   const fake = fakeTransport({ 'session.restore': null });
@@ -832,7 +876,11 @@ test('stopping clears the session and closes the transport', async () => {
   const core = createCoreClient(() => fake.transport);
 
   await core.start();
+  const previousTimeline = activeRoomTimeline(core);
+  core.memberPreviews.set('room', { key: '', threshold: 1, count: 0, groups: [] });
   core.stop();
+  expect(activeRoomTimeline(core)).not.toBe(previousTimeline);
+  expect(core.memberPreviews.get('room', '', null)).toBeNull();
 
   expect(core.status).toBe('idle');
   expect(core.session).toBeNull();
@@ -1680,4 +1728,40 @@ test('writing a profile field invalidates the cached profile', async () => {
     core.stop();
     vi.useRealTimers();
   }
+});
+
+test('login discovers configuration using the entered server and uses its device name', async () => {
+  const fake = fakeTransport({
+    'session.restore': session,
+    'session.list_accounts': [session],
+    'auth.login': session.user_id,
+  });
+  const core = createCoreClient(() => fake.transport);
+  await core.start();
+  vi.mocked(prepareLoginConfiguration).mockResolvedValueOnce({
+    ...EMPTY_RUNTIME_CONFIG,
+    auth: { ...EMPTY_RUNTIME_CONFIG.auth, deviceDisplayName: 'Acme Chat' },
+  });
+  await core.login('example.org', { kind: 'user', user: 'kris' }, 'password');
+  expect(prepareLoginConfiguration).toHaveBeenCalledWith('example.org');
+  const calls = fake.call.mock.calls.filter(([method]) => method === 'auth.login');
+  expect(calls.at(-1)?.[1]).toMatchObject({
+    device_display_name: deviceDisplayName({
+      ...EMPTY_RUNTIME_CONFIG,
+      auth: { ...EMPTY_RUNTIME_CONFIG.auth, deviceDisplayName: 'Acme Chat' },
+    }),
+  });
+  core.stop();
+});
+
+test('removing an account removes its cached homeserver configuration', async () => {
+  const fake = fakeTransport({
+    'session.restore': session,
+    'session.list_accounts': [session, otherSession],
+  });
+  const core = createCoreClient(() => fake.transport);
+  await core.start();
+  await core.removeAccount(otherSession.account_id);
+  expect(removeAccountConfiguration).toHaveBeenCalledWith(otherSession.account_id);
+  core.stop();
 });

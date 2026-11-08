@@ -13,17 +13,18 @@ use crate::protocol::{
 
 mod alignment;
 mod categories;
+mod direct;
 mod keywords;
+mod related;
 mod store;
 
-pub use alignment::plan_alignment;
-use alignment::{STICKER, STICKER_DIRECT};
-use categories::{event_actions, event_notifies};
+pub use alignment::plan_cleanup;
 pub use categories::{
     event_notifications, master_muted, mention_notifications, plan_event, plan_master,
     plan_membership, plan_mention, pushes_every_encrypted_event,
 };
 pub use keywords::{keywords, plan_add_keyword, plan_keyword_mode, plan_remove_keyword};
+pub use related::related_actions;
 pub use store::{PushRules, RuleWrite};
 
 #[must_use]
@@ -133,9 +134,14 @@ pub fn dm_notifies(rules: &Ruleset, room_id: &RoomId) -> bool {
     match room_mode(rules, room_id) {
         Some(NotificationModeView::Mute | NotificationModeView::Mentions) => false,
         Some(NotificationModeView::All) => true,
-        None => rules
-            .get(RuleKind::Underride, message_rule(true).as_str())
-            .is_none_or(rule_notifies),
+        None => direct::inherited_mode(rules, room_id).map_or_else(
+            || {
+                rules
+                    .get(RuleKind::Underride, message_rule(true).as_str())
+                    .is_none_or(rule_notifies)
+            },
+            |mode| mode == NotificationModeView::All,
+        ),
     }
 }
 
@@ -147,20 +153,11 @@ const fn message_rule(direct: bool) -> PredefinedUnderrideRuleId {
     }
 }
 
-const fn encrypted_rule(direct: bool) -> PredefinedUnderrideRuleId {
-    if direct {
-        PredefinedUnderrideRuleId::EncryptedRoomOneToOne
-    } else {
-        PredefinedUnderrideRuleId::Encrypted
-    }
-}
-
-const fn default_family(direct: bool) -> [&'static str; 7] {
+const fn default_family(direct: bool) -> [&'static str; 6] {
     if direct {
         [
             ".m.rule.room_one_to_one",
             ".m.rule.encrypted_room_one_to_one",
-            STICKER_DIRECT,
             ".m.rule.poll_start_one_to_one",
             ".m.rule.poll_end_one_to_one",
             ".org.matrix.msc3930.rule.poll_start_one_to_one",
@@ -170,7 +167,6 @@ const fn default_family(direct: bool) -> [&'static str; 7] {
         [
             ".m.rule.message",
             ".m.rule.encrypted",
-            STICKER,
             ".m.rule.poll_start",
             ".m.rule.poll_end",
             ".org.matrix.msc3930.rule.poll_start",
@@ -214,13 +210,34 @@ pub fn default_modes(rules: &Ruleset) -> DefaultNotificationModesView {
 pub fn room_settings(rules: &Ruleset, room_id: &RoomId, direct: bool) -> NotificationSettingsView {
     NotificationSettingsView {
         room: room_mode(rules, room_id),
-        default: default_mode(rules, direct),
+        default: direct::inherited_mode(rules, room_id)
+            .unwrap_or_else(|| default_mode(rules, direct)),
     }
+}
+
+/// # Errors
+///
+/// When `rule` does not fit `kind`, or `kind` is one the server does not accept new rules for.
+pub fn new_rule(
+    kind: &RuleKind,
+    rule: serde_json::Value,
+) -> Result<NewPushRule, serde_json::Error> {
+    Ok(match kind {
+        RuleKind::Override => NewPushRule::Override(serde_json::from_value(rule)?),
+        RuleKind::Content => NewPushRule::Content(serde_json::from_value(rule)?),
+        RuleKind::Room => NewPushRule::Room(serde_json::from_value(rule)?),
+        RuleKind::Sender => NewPushRule::Sender(serde_json::from_value(rule)?),
+        RuleKind::Underride => NewPushRule::Underride(serde_json::from_value(rule)?),
+        _ => {
+            return Err(serde::de::Error::custom(format!(
+                "no new {kind} push rules"
+            )));
+        }
+    })
 }
 
 #[must_use]
 pub fn plan_room_mode(
-    rules: &Ruleset,
     room_id: &RoomId,
     direct: bool,
     mode: Option<NotificationModeView>,
@@ -266,31 +283,12 @@ pub fn plan_room_mode(
         });
     }
 
-    let mut stale: Vec<(RuleKind, String)> = vec![
-        (RuleKind::Override, room_id.to_string()),
-        (RuleKind::Room, room_id.to_string()),
-    ];
-    stale.extend(
-        rules
-            .override_
-            .iter()
-            .filter(|rule| !rule.default && targets_room(&rule.conditions, room_id))
-            .map(|rule| (RuleKind::Override, rule.rule_id.clone())),
-    );
-    stale.extend(
-        rules
-            .underride
-            .iter()
-            .filter(|rule| !rule.default && targets_room(&rule.conditions, room_id))
-            .map(|rule| (RuleKind::Underride, rule.rule_id.clone())),
-    );
-    let mut seen = std::collections::HashSet::new();
-    for (kind, rule_id) in stale {
-        if kept.as_ref() == Some(&kind) && rule_id == room_id.as_str() {
-            continue;
-        }
-        if seen.insert((kind.to_string(), rule_id.clone())) {
-            writes.push(RuleWrite::Delete { kind, rule_id });
+    for kind in [RuleKind::Override, RuleKind::Room] {
+        if kept.as_ref() != Some(&kind) {
+            writes.push(RuleWrite::Delete {
+                kind,
+                rule_id: room_id.to_string(),
+            });
         }
     }
     writes

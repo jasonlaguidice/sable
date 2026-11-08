@@ -1,5 +1,6 @@
+import { ACCOUNT_PREFERENCES } from '#lib/config/account-config.js';
 import { untrack } from 'svelte';
-import { SvelteSet } from 'svelte/reactivity';
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import type {
   MediaPreviewsView,
   PresenceView,
@@ -11,6 +12,7 @@ import type { RoomSort } from '#lib/rooms/room-sort.js';
 import { SYSTEM_TIME_ZONE, timeZoneValues } from '#lib/ui/time-zones.js';
 import { languageValues, SYSTEM_LANGUAGE } from '#lib/locales.js';
 import { readJson, writeJson } from '#lib/platform/local-json.js';
+import { isNightlyBuild } from '#lib/platform/build-channel.js';
 import { customTitleBarDefault } from '#lib/platform/window-decorations.js';
 import type { BadgeNotificationMode } from '#lib/rooms/unread.js';
 import { migrateSettings, SETTINGS_SCHEMA } from './migrations.js';
@@ -40,6 +42,7 @@ export const SEARCH_INDEX_LIMITS: readonly SearchIndexLimit[] = [
 ];
 export const CORE_LOG_LEVELS = ['default', 'debug'] as const;
 export const SEARCH_CRAWL_PAUSES = ['1', '2', '3', '5', '10', '30'] as const;
+export const SEARCH_BACKUP_LIMITS = ['50', '100', '250', '500'] as const;
 export const SEARCH_TRICKLE_PAUSES = ['5', '10', '30', '60'] as const;
 export const SEARCH_FLUSH_INTERVALS = ['20', '60', '120', '300'] as const;
 export const SEARCH_BATCH_SIZES = ['25', '50', '100'] as const;
@@ -62,12 +65,14 @@ export type NameColorCorrection = 'strong' | 'weak' | 'off';
 export type PronounPillLimit = '1' | '2' | '3' | 'all';
 export type PronounPillLength = '12' | '16' | '24' | 'all';
 export type ReadReceiptPlacement = 'message' | 'room';
-export type LatchScope = 'off' | 'room' | 'account';
+export type PersonaSelectionScope = 'account' | 'space' | 'room' | 'picker';
 export type ReplyPreviewStyle = 'connected' | 'compact' | 'expanded';
 export type CaptionPosition = 'above' | 'below' | 'inline' | 'hidden';
 export type UsernameClick = 'mention' | 'profile';
 export const CALL_MODES = ['auto', 'legacy', 'compatibility', 'matrix_2'] as const;
 export type CallModePreference = (typeof CALL_MODES)[number];
+export const CALL_INPUT_MODES = ['voice-activity', 'push-to-talk'] as const;
+export type CallInputMode = (typeof CALL_INPUT_MODES)[number];
 export const CALL_VIDEO_RESOLUTIONS = [
   'auto',
   '360',
@@ -233,6 +238,8 @@ export interface Preferences {
   searchMaxEvents: (typeof SEARCH_MAX_EVENTS)[number];
   searchCrawler: boolean;
   searchUnmeteredOnly: boolean;
+  searchBackup: boolean;
+  searchBackupLimit: (typeof SEARCH_BACKUP_LIMITS)[number];
   serverSearch: boolean;
   showHome: boolean;
   restoreLastRoom: boolean;
@@ -304,7 +311,8 @@ export interface Preferences {
   personaPickerSortOrder: PersonaPickerSortOrder;
   personaPickerLeftSide: boolean;
   personaProxying: boolean;
-  personaLatching: LatchScope;
+  personaSelectionScope: PersonaSelectionScope;
+  personaKeepAfterShorthand: boolean;
   personaFallback: boolean;
   personaGrid: boolean;
   personaAlternateAvatar: boolean;
@@ -354,9 +362,12 @@ export interface Preferences {
   alwaysShowCallButton: boolean;
   callScreenPreview: boolean;
   callMode: CallModePreference;
+  callServiceUrl: string;
   incomingCallSound: boolean;
   outgoingRingback: boolean;
   callMicrophoneMuted: boolean;
+  callInputMode: CallInputMode;
+  callGlobalShortcuts: boolean;
   noiseSuppression: boolean;
   voiceIsolation: boolean;
   incomingVoiceIsolation: boolean;
@@ -408,7 +419,8 @@ export interface Preferences {
   showSystemTrayIcon: boolean;
   useCustomTitleBar: boolean;
   hardwareAcceleration: boolean;
-  hardwareVideoAcceleration: boolean;
+  hardwareVideoEncode: boolean;
+  hardwareVideoDecode: boolean;
   smoothScrolling: boolean;
   webRtcIpPolicy: WebRtcIpPolicy;
   launchAtLogin: boolean;
@@ -476,6 +488,7 @@ const ENUMS = {
   searchIndexLimit: SEARCH_INDEX_LIMITS,
   coreLogLevel: CORE_LOG_LEVELS,
   searchCrawlPause: SEARCH_CRAWL_PAUSES,
+  searchBackupLimit: SEARCH_BACKUP_LIMITS,
   searchTricklePause: SEARCH_TRICKLE_PAUSES,
   searchFlushInterval: SEARCH_FLUSH_INTERVALS,
   searchBatchSize: SEARCH_BATCH_SIZES,
@@ -490,6 +503,7 @@ const ENUMS = {
   captionPosition: ['above', 'below', 'inline', 'hidden'],
   usernameClick: ['mention', 'profile'],
   callMode: CALL_MODES,
+  callInputMode: CALL_INPUT_MODES,
   callCameraResolution: CALL_VIDEO_RESOLUTIONS,
   callCameraBitrate: CALL_VIDEO_BITRATES,
   callCameraCodec: CALL_VIDEO_CODECS,
@@ -507,7 +521,7 @@ const ENUMS = {
   memberSort: ['name-asc', 'name-desc', 'newest', 'oldest'],
   roomSort: ['recent', 'name-asc', 'name-desc'],
   directSort: ['recent', 'name-asc', 'name-desc'],
-  personaLatching: ['off', 'room', 'account'],
+  personaSelectionScope: ['account', 'space', 'room', 'picker'],
   personaPickerSortOrder: ['manual', 'alphabetical-asc', 'alphabetical-desc', 'recent'],
   presence: ['online', 'unavailable', 'offline'],
   profileChangePropagation: ['all', 'unchanged', 'none'],
@@ -520,6 +534,7 @@ const FREE_TEXT = [
   'fontFamily',
   'fontFamilyMono',
   'audioInputDevice',
+  'callServiceUrl',
   'audioOutputDevice',
   'videoInputDevice',
   'presenceStatusMessage',
@@ -593,6 +608,8 @@ const DEFAULTS: Preferences = {
   searchMaxEvents: '50000',
   searchCrawler: true,
   searchUnmeteredOnly: true,
+  searchBackup: false,
+  searchBackupLimit: '100',
   serverSearch: true,
   showHome: false,
   restoreLastRoom: true,
@@ -664,7 +681,8 @@ const DEFAULTS: Preferences = {
   personaPickerSortOrder: 'recent',
   personaPickerLeftSide: false,
   personaProxying: false,
-  personaLatching: 'off',
+  personaSelectionScope: 'picker',
+  personaKeepAfterShorthand: false,
   personaFallback: true,
   personaGrid: true,
   personaAlternateAvatar: false,
@@ -714,9 +732,12 @@ const DEFAULTS: Preferences = {
   alwaysShowCallButton: false,
   callScreenPreview: true,
   callMode: 'auto',
+  callServiceUrl: '',
   incomingCallSound: true,
   outgoingRingback: true,
   callMicrophoneMuted: false,
+  callInputMode: 'voice-activity',
+  callGlobalShortcuts: true,
   noiseSuppression: true,
   voiceIsolation: false,
   incomingVoiceIsolation: false,
@@ -758,14 +779,15 @@ const DEFAULTS: Preferences = {
   telemetryAsked: false,
 
   autoUpdateCheck: true,
-  updateChannel: import.meta.env.VITE_APP_VERSION?.includes('-nightly.') ? 'nightly' : 'stable',
+  updateChannel: isNightlyBuild() ? 'nightly' : 'stable',
   closeToTray: false,
   askDownloadLocation: true,
   minimizeToTray: false,
   showSystemTrayIcon: true,
   useCustomTitleBar: customTitleBarDefault(),
   hardwareAcceleration: true,
-  hardwareVideoAcceleration: true,
+  hardwareVideoEncode: true,
+  hardwareVideoDecode: true,
   smoothScrolling: true,
   webRtcIpPolicy: 'default',
   launchAtLogin: false,
@@ -839,6 +861,12 @@ export function sanitize(stored: Record<string, unknown>, base: Preferences): Pr
 }
 
 const explicit = new SvelteSet<keyof Preferences>();
+const locked = new SvelteSet<keyof Preferences>();
+const userValues = new SvelteMap<keyof Preferences, unknown>();
+let deploymentDefaults: Partial<Preferences> = {};
+let deploymentLocks: Partial<Preferences> = {};
+let accountDefaults: Partial<Preferences> = {};
+let accountLocks = $state.raw<Partial<Preferences>>({});
 
 function load(): Preferences {
   if (typeof localStorage === 'undefined') return { ...DEFAULTS };
@@ -855,45 +883,109 @@ function load(): Preferences {
 }
 
 export const preferences = $state<Preferences>(load());
+for (const key of explicit) userValues.set(key, preferences[key]);
 
 export function readReceiptIsPrivate(): boolean {
   return !preferences.sendReadReceipts;
 }
 
 export function isExplicitPreference(key: keyof Preferences): boolean {
-  return explicit.has(key);
+  return explicit.has(key) && !locked.has(key);
+}
+
+export function isLockedPreference(key: keyof Preferences): boolean {
+  return locked.has(key);
 }
 
 export function setPreference<K extends keyof Preferences>(key: K, value: Preferences[K]): void {
+  if (locked.has(key)) return;
   preferences[key] = value;
+  userValues.set(key, value);
   explicit.add(key);
   persist();
+}
+
+function assign<K extends keyof Preferences>(key: K, value: Preferences[K]): void {
+  preferences[key] = value;
 }
 
 export function applyPreferences(
   next: Preferences,
   keys: readonly (keyof Preferences)[] = PREFERENCE_KEYS
 ): void {
-  for (const key of PREFERENCE_KEYS) {
-    (preferences as unknown as Record<string, unknown>)[key] = next[key];
+  for (const key of keys) {
+    if (locked.has(key)) continue;
+    userValues.set(key, next[key]);
+    explicit.add(key);
   }
-  for (const key of keys) explicit.add(key);
+  resolvePolicy();
   persist();
 }
 
+const UNSET = Object.fromEntries(
+  PREFERENCE_KEYS.map((key) => [key, undefined])
+) as unknown as Preferences;
+
+function validPolicy(raw: Record<string, unknown>): Partial<Preferences> {
+  return Object.fromEntries(
+    Object.entries(sanitize(raw, UNSET)).filter(([key, value]) => key in raw && value !== undefined)
+  );
+}
+
 export function applyDeploymentDefaults(raw: Record<string, unknown>): void {
-  const defaults = sanitize(raw, preferences);
+  deploymentDefaults = validPolicy(raw);
+  resolvePolicy();
+}
+
+export function applyDeploymentLocks(raw: Record<string, unknown>): void {
+  deploymentLocks = validPolicy(raw);
+  resolvePolicy();
+}
+
+// Keep remote settings out of stored user preferences.
+export function applyAccountPreferences(
+  defaults: Record<string, unknown>,
+  locks: Record<string, unknown>
+): void {
+  const supported = (raw: Record<string, unknown>) =>
+    validPolicy(
+      Object.fromEntries(
+        ACCOUNT_PREFERENCES.filter((key) => key in raw).map((key) => [key, raw[key]])
+      )
+    );
+  accountDefaults = supported(defaults);
+  const nextLocks = supported(locks);
+  if (nextLocks.sendReadReceipts === false) nextLocks.hideReadReceipts = true;
+  accountLocks = nextLocks;
+  resolvePolicy();
+}
+
+export function accountDisablesReadReceipts(): boolean {
+  return accountLocks.sendReadReceipts === false && !preferences.sendReadReceipts;
+}
+
+function resolvePolicy(): void {
   for (const key of PREFERENCE_KEYS) {
-    if (key in raw && !explicit.has(key)) {
-      (preferences as unknown as Record<string, unknown>)[key] = defaults[key];
-    }
+    const value = deploymentLocks[key] ?? accountLocks[key];
+    if (value !== undefined) locked.add(key);
+    else locked.delete(key);
+    assign(
+      key,
+      (value ??
+        userValues.get(key) ??
+        accountDefaults[key] ??
+        deploymentDefaults[key] ??
+        DEFAULTS[key]) as Preferences[typeof key]
+    );
   }
 }
 
 function persist(): void {
   untrack(() => {
     const stored: Record<string, unknown> = { schema: SETTINGS_SCHEMA };
-    for (const key of explicit) stored[key] = preferences[key];
+    for (const key of explicit) {
+      stored[key] = userValues.get(key);
+    }
     writeJson(STORAGE_KEY, stored, '[sable settings] preferences not persisted');
   });
 }

@@ -1,3 +1,4 @@
+import { readText, writeText, removeLocalValue } from '#lib/platform/local-json.js';
 import {
   type CoreEvent,
   type DeviceView,
@@ -26,8 +27,22 @@ import type { Transport } from '../../transport';
 import { CoreError } from '../../transport';
 import QuickLRU from 'quick-lru';
 import { on } from 'svelte/events';
+import { deviceDisplayName } from '#lib/deployment/policy.js';
+import {
+  activateAccountConfiguration,
+  removeAccountConfiguration,
+  prepareLoginConfiguration,
+  loginConfiguration,
+} from '#lib/deployment/deployment.js';
+import {
+  defaultE2eePolicy,
+  parseE2eePolicy,
+  type E2eePolicy,
+} from '#lib/deployment/e2ee-policy.js';
 import { onDebugLogCapture, recordDebugLog } from '#lib/observability/debug-log.svelte.js';
 import { clearRoomListSnapshot } from '#lib/rooms/room-list-snapshot.js';
+import { clearRoomTimelines } from '#lib/rooms/timeline.svelte.js';
+import { MemberPreviews } from '#lib/rooms/member-previews.svelte.js';
 import { clearRecentSearches } from '#lib/search/recent-searches.svelte.js';
 import { reportSessionFailure } from '#lib/observability/session-telemetry.js';
 import {
@@ -151,6 +166,7 @@ function describeEvent(event: CoreEvent): string {
 }
 
 export class CoreClient {
+  readonly memberPreviews = new MemberPreviews();
   status = $state<CoreStatus>('idle');
   session = $state<CoreSession | null>(null);
   private lockedAccountId = $state<string | null>(null);
@@ -220,6 +236,7 @@ export class CoreClient {
     { accountId: string | null; relations: UserRelations }
   >({ maxSize: MAX_RELATIONS_CACHE_ENTRIES, maxAge: relationsCacheFreshMs });
   private readonly resolvedHomeservers = new Map<string, string>();
+  private readonly e2eePolicies = new Map<string, Promise<E2eePolicy>>();
   /* eslint-enable svelte/prefer-svelte-reactivity */
 
   private stopAccountChannel: (() => void) | null = null;
@@ -296,6 +313,7 @@ export class CoreClient {
           homeserver: resolvedHomeserver,
           identifier,
           password,
+          device_display_name: deviceDisplayName(await prepareLoginConfiguration(homeserver)),
         })
         .catch((error: unknown) => blameLocalNetwork(error, resolvedHomeserver));
 
@@ -313,13 +331,17 @@ export class CoreClient {
 
   async loginFlows(homeserver: string): Promise<LoginFlowsView> {
     const transport = this.ensureTransport();
-    const resolvedHomeserver = await resolveHomeserverInPage(homeserver, this.resolvedHomeservers);
+    const [resolvedHomeserver] = await Promise.all([
+      resolveHomeserverInPage(homeserver, this.resolvedHomeservers),
+      prepareLoginConfiguration(homeserver),
+    ]);
     return this.#rpcOn(transport)
       .auth.loginFlows({ homeserver: resolvedHomeserver })
       .catch((error: unknown) => blameLocalNetwork(error, resolvedHomeserver));
   }
 
   async registrationFlows(homeserver: string): Promise<RegistrationFlowsView> {
+    await prepareLoginConfiguration(homeserver);
     const resolvedHomeserver = await resolveHomeserverInPage(homeserver, this.resolvedHomeservers);
     return this.rpc.auth.registrationFlows({ homeserver: resolvedHomeserver });
   }
@@ -385,6 +407,7 @@ export class CoreClient {
         password,
         registration_email: registrationEmail,
         registration_token: registrationToken,
+        device_display_name: deviceDisplayName(await prepareLoginConfiguration(homeserver)),
       });
       if (result.state === 'complete') {
         await this.finishAuthentication(result.user_id);
@@ -421,6 +444,7 @@ export class CoreClient {
       homeserver: resolvedHomeserver,
       redirect_uri: redirectUri,
       intent,
+      device_display_name: deviceDisplayName(await prepareLoginConfiguration(homeserver)),
     });
   }
 
@@ -500,6 +524,8 @@ export class CoreClient {
   ): Promise<string> {
     const transport = this.ensureTransport();
     const resolvedHomeserver = await resolveHomeserverInPage(homeserver, this.resolvedHomeservers);
+    await prepareLoginConfiguration(homeserver);
+    writeText('sable.sso-config-server', homeserver);
     return this.#rpcOn(transport).auth.startSsoLogin({
       reauth_account_id: reauthAccountId ?? null,
       homeserver: resolvedHomeserver,
@@ -523,13 +549,17 @@ export class CoreClient {
     this.status = 'authenticating';
 
     try {
+      const server = readText('sable.sso-config-server');
+      const config = server ? await prepareLoginConfiguration(server) : loginConfiguration();
       const userId = await this.#rpcOn(transport).auth.completeSsoLogin({
         callback_url: callbackUrl,
+        device_display_name: deviceDisplayName(config),
       });
 
       if (generation !== this.generation || transport !== this.transport) return;
 
       await this.finishAuthentication(userId, generation);
+      removeLocalValue('sable.sso-config-server');
     } catch (error) {
       if (generation === this.generation && transport === this.transport) {
         this.replaceSession(previousSession);
@@ -728,6 +758,20 @@ export class CoreClient {
     return relations;
   }
 
+  e2eePolicy(): Promise<E2eePolicy> {
+    const accountId = this.session?.account_id;
+    if (accountId === undefined) return Promise.resolve(defaultE2eePolicy);
+    let policy = this.e2eePolicies.get(accountId);
+    if (policy === undefined) {
+      policy = this.rpc.account.wellKnown().then(parseE2eePolicy, () => {
+        this.e2eePolicies.delete(accountId);
+        return defaultE2eePolicy;
+      });
+      this.e2eePolicies.set(accountId, policy);
+    }
+    return policy;
+  }
+
   async setUserIgnored(userId: string, ignored: boolean): Promise<void> {
     await (ignored ? this.rpc.account.ignoreUser : this.rpc.account.unignoreUser)({
       user_id: userId,
@@ -758,9 +802,20 @@ export class CoreClient {
   async switchAccount(accountId: string): Promise<void> {
     const generation = this.generation;
     const transport = this.ensureTransport();
-    const session = await this.#rpcOn(transport).session.switchAccount({
-      account_id: accountId,
-    });
+    const slow = setTimeout(() => {
+      reportSessionFailure('switch_slow');
+    }, SLOW_START_MS);
+    let session: CoreSession;
+    try {
+      session = await this.#rpcOn(transport).session.switchAccount({
+        account_id: accountId,
+      });
+    } catch (error) {
+      reportSessionFailure('switch', error);
+      throw error;
+    } finally {
+      clearTimeout(slow);
+    }
     if (generation !== this.generation || transport !== this.transport) return;
     await this.refreshAccounts();
     if (generation !== this.generation || transport !== this.transport) return;
@@ -787,6 +842,7 @@ export class CoreClient {
     await this.#rpcOn(transport).session.removeAccount({ account_id: accountId });
     await this.refreshAccounts();
     discardAccountStore(transport, accountId);
+    removeAccountConfiguration(accountId);
     clearRoomListSnapshot(accountId);
     if (userId !== undefined) clearRecentSearches(userId);
   }
@@ -802,6 +858,7 @@ export class CoreClient {
     this.status = 'authenticating';
     if (accountId !== null) {
       discardAccountStore(transport, accountId);
+      removeAccountConfiguration(accountId);
       clearRoomListSnapshot(accountId);
     }
     if (userId !== null) clearRecentSearches(userId);
@@ -909,6 +966,8 @@ export class CoreClient {
   }
 
   private resetCachedState(): void {
+    clearRoomTimelines(this);
+    this.memberPreviews.clear();
     this.profileCache.clear();
     this.profileRequests.clear();
     this.profileFailures.clear();
@@ -953,6 +1012,7 @@ export class CoreClient {
       this.resetCachedState();
     }
     this.session = session;
+    if (changed) activateAccountConfiguration(session);
     if (session) this.reauthenticationAccountId = null;
     if (changed && session) {
       void this.primeEncryptionStatus();
@@ -1177,6 +1237,9 @@ export class CoreClient {
         return;
       case 'profile_changed':
         this.invalidateProfile(event.user_id);
+        return;
+      case 'nicknames_changed':
+        for (const userId of event.user_ids) this.invalidateProfile(userId);
         return;
       case 'search_coverage':
         this.searchCoverage = event.coverage;

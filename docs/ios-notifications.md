@@ -26,8 +26,9 @@ read" is on.
 
 1. Register both bundle IDs with one team; enable app Push Notifications and a
    shared App Group. iOS builds use `moe.sable.app` (`src-tauri/tauri.ios.conf.json`),
-   so the IDs are `moe.sable.app` and `moe.sable.app.notifications`, and the group is
-   `group.moe.sable.app`. Android and desktop keep `moe.sable.next`.
+   so the IDs are `moe.sable.app`, `moe.sable.app.notifications` and
+   `moe.sable.app.share`, and the group is `group.moe.sable.app`. Android and
+   desktop keep `moe.sable.next`.
 2. Configure gateway APNs credentials and `pushNotificationDetails.iosPushAppID`.
    Match the signing environment: TestFlight uses production, development uses sandbox.
    Pushkeys are hex, so a Sygnal app needs `convert_device_token_to_hex: false`;
@@ -63,6 +64,9 @@ shown, unless the server pushes every encrypted event (MSC4028).
 Logs use the `os_log` subsystem `moe.sable.app.notifications`. With error reporting
 on, the app writes `sentry.json` to the shared folder and the extension reports
 generic fallbacks to Sentry.
+Timeouts log the failed stage and set Sentry's `push.stage` tag. Read-status checks,
+activity checks and media downloads stop after three seconds or when one second
+remains to deliver the text.
 
 Messages group and clear by recipient/room. Duplicate checks also match event ID;
 replacements are silent. Cross-process deduplication is not atomic.
@@ -75,3 +79,11 @@ replacements are silent. Cross-process deduplication is not atomic.
   hidden previews, logout, account switching, token rotation and duplicate alerts.
 
 Swift compilation, signing, memory use and APNs delivery remain unverified on Linux.
+
+## Share extension
+
+`SableShareExtension` copies what another app shares into
+`group.<bundle identifier>/Sable/share_inbox`, in the manifest format
+`MainActivity.kt` writes on Android, then opens Sable with `<scheme>://share`.
+The share sheet suggests the conversations the app donates after each send and
+`SableNotificationService` donates for each message received.

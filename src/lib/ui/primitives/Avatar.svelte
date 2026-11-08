@@ -3,13 +3,13 @@
 </script>
 
 <script lang="ts">
-  import { Avatar } from 'bits-ui';
   import type { Snippet } from 'svelte';
   import { on } from 'svelte/events';
   import type { ClassValue } from 'svelte/elements';
 
   import MediaImage from '#lib/ui/MediaImage.svelte';
   import { isAnimatedImage } from '#lib/ui/media-url.js';
+  import { animationsPaused, holdStillFrame } from '#lib/ui/still-frame.js';
 
   import { identityColor } from './identity-color.js';
   import { toInitials } from './initials.js';
@@ -59,12 +59,9 @@
   let fallback = $derived(initials ?? toInitials(name));
   let accessibleLabel = $derived(alt ?? name ?? fallback);
   let isMxc = $derived((src?.startsWith('mxc://') || src?.startsWith('{')) ?? false);
-  let imageStatus = $state<Avatar.RootProps['loadingStatus']>('loading');
   let paintedSrc = $state<string | null>(null);
   let failedSrc = $state<string | null>(null);
-  let loadingStatus = $derived<Avatar.RootProps['loadingStatus']>(
-    !src ? 'error' : isMxc ? (failedSrc === src ? 'error' : 'loaded') : imageStatus
-  );
+  let pictureShown = $derived(!!src && failedSrc !== src && (isMxc || paintedSrc === src));
   let plate = $derived(color ?? (id === null ? undefined : identityColor(id)));
   let tint = $derived(paintedSrc === src ? undefined : plate);
   let hovered = $state(false);
@@ -97,9 +94,8 @@
 </script>
 
 {#snippet avatar()}
-  <Avatar.Root
-    {@attach isMxc && !original ? playOnHover : undefined}
-    bind:loadingStatus={() => loadingStatus, (value) => (imageStatus = value)}
+  <div
+    {@attach playOnHover}
     class={['avatar-root', `avatar-${size}`, className]}
     aria-hidden={decorative ? 'true' : undefined}
     role={decorative ? undefined : 'img'}
@@ -116,6 +112,8 @@
         {uniform}
         tint={recolor}
         {original}
+        freeze={!original || !hovered}
+        autoplay
         {refreshOnResume}
         pixelate={false}
         onloaded={() => {
@@ -133,22 +131,34 @@
           width={96}
           height={96}
           original
+          autoplay
           pixelate={false}
           onloaded={(url) => void checkAnimated(src, url)}
         />
       {/if}
     {:else if src}
-      <Avatar.Image {src} alt="" class="avatar-image" />
+      <img
+        {src}
+        alt=""
+        class="avatar-image"
+        style:display={paintedSrc === src ? undefined : 'none'}
+        onload={() => (paintedSrc = src)}
+        onerror={() => (failedSrc = src)}
+        {@attach (image) => {
+          if (paintedSrc === src) holdStillFrame(image, !hovered || animationsPaused());
+        }}
+      />
     {/if}
 
-    <Avatar.Fallback
+    <span
       class="avatar-fallback"
       data-decorative-initials={initialsAsDecoration && !children ? fallback : undefined}
       style={plate ? `background: ${plate}; color: var(--avatar-identity-on-plate)` : undefined}
+      style:display={pictureShown ? 'none' : undefined}
     >
       {#if children}{@render children()}{:else if !initialsAsDecoration}{fallback}{/if}
-    </Avatar.Fallback>
-  </Avatar.Root>
+    </span>
+  </div>
 {/snippet}
 
 {#if openable && src && name}

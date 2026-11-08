@@ -14,7 +14,7 @@ use matrix_sdk::ruma::events::{
     AnyMessageLikeEventContent, AnySyncMessageLikeEvent, AnySyncTimelineEvent, SyncMessageLikeEvent,
 };
 use matrix_sdk::ruma::push::Ruleset;
-use matrix_sdk::ruma::{EventId, OwnedRoomId, OwnedUserId, RoomId};
+use matrix_sdk::ruma::{EventId, OwnedMxcUri, OwnedRoomId, OwnedUserId, RoomId};
 use matrix_sdk_ui::{eyeball_im, room_list_service::RoomListItem};
 
 use crate::api::rooms::RoomKind;
@@ -40,6 +40,8 @@ pub struct RoomInfo {
     pub supports_knock_restricted: bool,
     pub canonical_alias: Option<String>,
     pub avatar_url: Option<String>,
+    /// `None` for direct rooms, whose avatar can change through a member.
+    pub avatar_source: Option<AvatarSource>,
     pub children: Vec<SpaceChildEdge>,
     /// The last read of `children` failed, so they are the previous ones.
     pub children_stale: bool,
@@ -52,6 +54,7 @@ pub fn room_list_item<S: BuildHasher>(
     item: &RoomListItem,
     room_cache: &HashMap<OwnedRoomId, RoomInfo, S>,
     rules: &Ruleset,
+    nicknames: &crate::nicknames::Nicknames,
 ) -> RoomListItemView {
     let info = room_cache.get(item.room_id());
     let latest_event = latest_event(item);
@@ -67,7 +70,7 @@ pub fn room_list_item<S: BuildHasher>(
         item.room_id(),
         crate::notifications::uses_direct_push_rules(item),
     );
-    RoomListItemView {
+    let mut view = RoomListItemView {
         room_id: item.room_id().to_owned(),
         canonical_alias: info.and_then(|info| info.canonical_alias.clone()),
         name: item
@@ -109,7 +112,11 @@ pub fn room_list_item<S: BuildHasher>(
         notification,
         counts: room_counts(notification, unread, notifying, highlight, marked_unread),
         latest_event,
-    }
+        display_name: String::new(),
+        display_avatar_url: None,
+    };
+    nicknames.apply_room(&mut view);
+    view
 }
 
 /// What a room's counts show under its mode: only `mute` clears them, and a
@@ -321,6 +328,7 @@ pub async fn enrich_room_batch<S: BuildHasher>(
     enrich_rooms(latest_items(diffs), room_cache).await;
 }
 
+#[tracing::instrument(skip_all, target = "sable_core::tasks", name = "view.enrich_rooms")]
 pub(crate) async fn enrich_rooms<'a, S: BuildHasher>(
     rooms: impl IntoIterator<Item = &'a RoomListItem>,
     room_cache: &mut HashMap<OwnedRoomId, RoomInfo, S>,
@@ -343,13 +351,17 @@ pub(super) fn latest_items(diffs: &[eyeball_im::VectorDiff<RoomListItem>]) -> Ve
     latest.into_values().collect()
 }
 
-pub async fn listless_room_list_item(room: Room, rules: &Ruleset) -> RoomListItemView {
+pub async fn listless_room_list_item(
+    room: Room,
+    rules: &Ruleset,
+    nicknames: &crate::nicknames::Nicknames,
+) -> RoomListItemView {
     if room.cached_display_name().is_none() {
         let _ = room.display_name().await;
     }
     let item = RoomListItem::from(room);
     let cache = HashMap::from([(item.room_id().to_owned(), room_info(&item, None).await)]);
-    room_list_item(&item, &cache, rules)
+    room_list_item(&item, &cache, rules, nicknames)
 }
 
 #[must_use]
@@ -383,6 +395,13 @@ async fn room_info(room: &Room, previous: Option<&RoomInfo>) -> RoomInfo {
         futures_util::future::join(children, is_direct(room)).await;
     let (supports_knock, supports_restricted, supports_knock_restricted) =
         crate::rooms::join_rule_support(room);
+    let avatar_source = AvatarSource::of(room);
+    let avatar_url = match (previous, &avatar_source) {
+        (Some(previous), Some(source)) if previous.avatar_source.as_ref() == Some(source) => {
+            previous.avatar_url.clone()
+        }
+        _ => room_avatar_url(room).await,
+    };
 
     RoomInfo {
         room_kind,
@@ -392,7 +411,8 @@ async fn room_info(room: &Room, previous: Option<&RoomInfo>) -> RoomInfo {
         supports_restricted,
         supports_knock_restricted,
         canonical_alias: room.canonical_alias().map(|alias| alias.to_string()),
-        avatar_url: room_avatar_url(room).await,
+        avatar_url,
+        avatar_source,
         children,
         children_stale,
         tags: room_tags(room),
@@ -401,6 +421,22 @@ async fn room_info(room: &Room, previous: Option<&RoomInfo>) -> RoomInfo {
         } else {
             Vec::new()
         },
+    }
+}
+
+/// The in-memory inputs of `room_avatar_url`, which reads the store.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AvatarSource {
+    avatar_url: Option<OwnedMxcUri>,
+    state: matrix_sdk::RoomState,
+}
+
+impl AvatarSource {
+    fn of(room: &Room) -> Option<Self> {
+        room.direct_targets().is_empty().then(|| Self {
+            avatar_url: room.avatar_url(),
+            state: room.state(),
+        })
     }
 }
 

@@ -9,6 +9,7 @@ import {
 import AppIconSettings from '#lib/features/settings/AppIconSettings.svelte';
 import CallCompatibilityDebug from '#lib/features/settings/CallCompatibilityDebug.svelte';
 import CallDeviceSettings from '#lib/features/call/CallDeviceSettings.svelte';
+import CallServiceSettings from '#lib/features/call/CallServiceSettings.svelte';
 import ComposerButtons from '#lib/features/settings/ComposerButtons.svelte';
 import ComposerEnterSetting from '#lib/features/settings/ComposerEnterSetting.svelte';
 import CustomThemes from '#lib/features/settings/CustomThemes.svelte';
@@ -22,6 +23,7 @@ import NotificationTroubleshooter from '#lib/features/notifications/Notification
 import NotificationDefaults from '#lib/features/notifications/NotificationDefaults.svelte';
 import NotificationPermission from '#lib/features/notifications/NotificationPermission.svelte';
 import NotificationKeywords from '#lib/features/settings/NotificationKeywords.svelte';
+import NotificationRoomModes from '#lib/features/notifications/NotificationRoomModes.svelte';
 import PersonaSettings from '#lib/features/settings/PersonaSettings.svelte';
 import PushGateway from '#lib/features/notifications/PushGateway.svelte';
 import PushersSettings from '#lib/features/notifications/PushersSettings.svelte';
@@ -36,6 +38,7 @@ import DeveloperDebugLogs from '#lib/features/settings/DeveloperDebugLogs.svelte
 import DeveloperNotifications from '#lib/features/settings/DeveloperNotifications.svelte';
 import DeveloperPushHistory from '#lib/features/settings/DeveloperPushHistory.svelte';
 import DeveloperSearchMetrics from '#lib/features/settings/DeveloperSearchMetrics.svelte';
+import SearchBackupStatus from '#lib/features/settings/SearchBackupStatus.svelte';
 import DeveloperSentry from '#lib/features/settings/DeveloperSentry.svelte';
 import DeveloperServerFeatures from '#lib/features/settings/DeveloperServerFeatures.svelte';
 import DeveloperSyncDiagnostics from '#lib/features/settings/DeveloperSyncDiagnostics.svelte';
@@ -54,14 +57,17 @@ export const panelComponents: Partial<Record<string, Component>> = {
   'composer-buttons': ComposerButtons,
   'double-tap-reaction': DoubleTapReaction,
   'developer-search-metrics': DeveloperSearchMetrics,
+  'search-backup-status': SearchBackupStatus,
   'notification-permission': NotificationPermission,
   'notification-defaults': NotificationDefaults,
   'mention-notifications': MentionNotifications,
   'notification-keywords': NotificationKeywords,
+  'notification-rooms': NotificationRoomModes,
   pushers: PushersSettings,
   'push-gateway': PushGateway,
   'notification-troubleshoot': NotificationTroubleshooter,
   'call-devices': CallDeviceSettings,
+  'call-service': CallServiceSettings,
   'call-compat': CallCompatibilityDebug,
   'sound-volumes': SoundVolumeSettings,
   'media-preview-privacy': MediaPreviewPrivacy,

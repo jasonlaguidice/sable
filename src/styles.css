@@ -858,6 +858,32 @@ label[for],
   }
 }
 
+/* Phone tabs are peers, so the page fades through rather than sliding; the bar stays still. */
+::view-transition-group(root) {
+  animation: none;
+}
+
+::view-transition-old(tab-page) {
+  animation: tab-fade-out var(--motion-fast) ease-in both;
+}
+
+::view-transition-new(tab-page) {
+  animation: tab-fade-in var(--duration-fast) var(--ease-smooth-out) var(--motion-fast) both;
+}
+
+@keyframes tab-fade-out {
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes tab-fade-in {
+  from {
+    opacity: 0;
+    scale: 0.98;
+  }
+}
+
 a:not([class]) {
   color: var(--tc-link, var(--primary-main));
   text-underline-offset: 0.15em;

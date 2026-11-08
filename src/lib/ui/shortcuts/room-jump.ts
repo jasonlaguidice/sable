@@ -1,6 +1,12 @@
 import type { RoomListItemView } from '#src/generated/protocol';
 
-import { NO_UNREAD, type RoomUnread, roomUnread, type UnreadCount } from '#lib/rooms/unread.js';
+import {
+  hasUnread,
+  NO_UNREAD,
+  type RoomUnread,
+  roomUnread,
+  type UnreadCount,
+} from '#lib/rooms/unread.js';
 import type { MergedRoom } from '#lib/rooms/merged-rooms.svelte.js';
 
 import { fuzzyFilter } from './fuzzy.js';
@@ -15,10 +21,6 @@ const PREFIXES = new Map<string, JumpKind>([
   ['@', 'direct'],
 ]);
 
-export function roomDisplayName(room: RoomListItemView): string {
-  return room.name ?? room.canonical_alias ?? room.room_id;
-}
-
 export function jumpKind(room: RoomListItemView): JumpKind {
   if (room.room_kind === 'space') return 'space';
   if (room.is_direct) return 'direct';
@@ -30,12 +32,6 @@ export function parseJumpQuery(query: string): { kind: JumpKind | null; text: st
   const kind = PREFIXES.get(trimmed.slice(0, 1)) ?? null;
 
   return { kind, text: (kind === null ? trimmed : trimmed.slice(1)).trim() };
-}
-
-function byActivity(rooms: readonly RoomListItemView[]): RoomListItemView[] {
-  return rooms
-    .slice()
-    .sort((a, b) => (b.latest_event?.timestamp ?? 0) - (a.latest_event?.timestamp ?? 0));
 }
 
 export function filterRoomsByQuery(
@@ -50,10 +46,10 @@ export function filterRoomsByQuery(
   if (text === '') {
     const recents =
       kind === null ? candidates.filter((room) => room.room_kind !== 'space') : candidates;
-    return byActivity(recents).slice(0, limit);
+    return recents.slice(0, limit);
   }
 
-  return fuzzyFilter(candidates, text, roomDisplayName, limit);
+  return fuzzyFilter(candidates, text, (room) => room.display_name, limit);
 }
 
 export function parentSpaceNames(rooms: readonly RoomListItemView[]): Map<string, string> {
@@ -63,7 +59,7 @@ export function parentSpaceNames(rooms: readonly RoomListItemView[]): Map<string
     if (space.room_kind !== 'space') continue;
 
     for (const child of space.space_children) {
-      if (!parents.has(child.room_id)) parents.set(child.room_id, roomDisplayName(space));
+      if (!parents.has(child.room_id)) parents.set(child.room_id, space.display_name);
     }
   }
 
@@ -93,4 +89,57 @@ export function unreadConversationsByPriority(
     .filter(({ id, counts }) => counts.unread > 0 && id !== excludeId)
     .sort((a, b) => b.counts.highlight - a.counts.highlight || b.counts.unread - a.counts.unread)
     .map(({ id }) => id);
+}
+
+export function unreadRoomAtOffset(
+  rooms: readonly RoomListItemView[],
+  currentRoomId: string | null,
+  direction: 1 | -1,
+  unreadFor: RoomUnread = roomUnread
+): RoomListItemView | null {
+  const current = rooms.findIndex((room) => room.room_id === currentRoomId);
+  const start = current === -1 && direction === -1 ? rooms.length : current;
+  for (let step = 1; step <= rooms.length; step += 1) {
+    const room = rooms[(start + direction * step + rooms.length) % rooms.length];
+    if (
+      room.room_id !== currentRoomId &&
+      room.state === 'joined' &&
+      room.room_kind !== 'space' &&
+      hasUnread(unreadFor(room))
+    ) {
+      return room;
+    }
+  }
+  return null;
+}
+
+// The next conversation after `currentId` in `order` (conversation ids in list
+// order, wrapping) that has unread messages. A merge is one stop addressed by
+// its merge id; a real room must be joined and not a space.
+export function unreadConversationAtOffset(
+  order: readonly string[],
+  currentId: string | null,
+  direction: 1 | -1,
+  rooms: readonly RoomListItemView[],
+  merges: readonly MergedRoom[] = [],
+  unreadFor: RoomUnread = roomUnread,
+  unreadForMerge: MergeUnreadFor = () => NO_UNREAD
+): string | null {
+  const roomsById = new Map(rooms.map((room) => [room.room_id, room]));
+  const mergesById = new Map(merges.map((merge) => [merge.id, merge]));
+  const hasUnreadConversation = (id: string): boolean => {
+    const merge = mergesById.get(id);
+    if (merge) return hasUnread(unreadForMerge(merge));
+
+    const room = roomsById.get(id);
+    return room?.state === 'joined' && room.room_kind !== 'space' && hasUnread(unreadFor(room));
+  };
+
+  const current = currentId === null ? -1 : order.indexOf(currentId);
+  const start = current === -1 && direction === -1 ? order.length : current;
+  for (let step = 1; step <= order.length; step += 1) {
+    const id = order[(start + direction * step + order.length) % order.length];
+    if (id !== currentId && hasUnreadConversation(id)) return id;
+  }
+  return null;
 }

@@ -40,6 +40,7 @@
   import { useRoomCosmetics } from '#lib/rooms/room-cosmetics.svelte.js';
   import { hasDirectRoom, roomPathParamFromId, useRoomList } from '#lib/rooms/room-list.svelte.js';
   import { sendMessage } from '#lib/core/api/messages.svelte.js';
+  import { openDirectMessage as openDm } from '#lib/core/api/rooms.js';
   import { useCoreClient } from '#lib/core/context.js';
   import { i18n } from '#lib/i18n.js';
   import { preferences } from '#lib/settings/preferences.svelte.js';
@@ -164,14 +165,11 @@
     }
   });
 
-  let ownIdentity = $derived({
-    name: roomMember ? roomMember.display_name : (currentProfile?.display_name ?? null),
-    avatar: roomMember ? roomMember.avatar_url : (currentProfile?.avatar_url ?? null),
-  });
-  let realName = $derived(ownIdentity.name ?? userId);
-  let realAvatar = $derived(ownIdentity.avatar);
-  let displayName = $derived(profileOverrides.name(userId, realName));
-  let avatarUrl = $derived(profileOverrides.avatar(userId, realAvatar));
+  let shown = $derived(roomMember ?? currentProfile);
+  let realName = $derived(shown?.real_name ?? userId);
+  let realAvatar = $derived(shown?.real_avatar_url ?? null);
+  let displayName = $derived(shown?.display_name ?? userId);
+  let avatarUrl = $derived(shown?.avatar_url ?? null);
   let overrideColors = $derived(profileOverrides.colors(userId));
   let overrideOpen = $state(false);
   let reportOpen = $state(false);
@@ -405,7 +403,7 @@
     sending = true;
     sendFailed = null;
     try {
-      const dmId = await core.rpc.rooms.createDm({ user_id: userId, encrypted: null });
+      const dmId = await openDm(core, userId);
       if (body) {
         step = 'send';
         await sendMessage(core.rpc, dmId, body);

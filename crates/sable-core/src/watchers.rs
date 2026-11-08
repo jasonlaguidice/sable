@@ -1,6 +1,7 @@
 use sable_model::text::visible_name;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures_util::{StreamExt, pin_mut};
 use matrix_sdk::deserialized_responses::TimelineEvent;
@@ -16,6 +17,8 @@ use matrix_sdk::ruma::push::Action;
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{EventId, MilliSecondsSinceUnixEpoch, OwnedEventId};
 use matrix_sdk_ui::sync_service::State as SyncState;
+use tracing::Instrument as _;
+use web_time::Instant;
 
 use crate::protocol::{CoreEvent, RpcError, SyncStatus};
 use matrix_sdk_base::deserialized_responses::RawAnySyncOrStrippedTimelineEvent;
@@ -83,6 +86,9 @@ impl Core {
         self.track_session_task(
             spawn(async move {
                 let mut failures = 0u32;
+                let mut running_since = None::<Instant>;
+                let rules_cleaned = Arc::new(AtomicBool::new(false));
+                let mut after_running = None;
                 loop {
                     let next = if matches!(states.get(), SyncState::Offline) {
                         matrix_sdk::timeout::timeout(states.next(), OFFLINE_RECHECK).await
@@ -90,8 +96,8 @@ impl Core {
                         Ok(states.next().await)
                     };
                     let Ok(next) = next else {
-                        if server_reachable(&support_client).await && !core.sync_paused() {
-                            restarted.start().await;
+                        if server_reachable(&support_client).await {
+                            core.resume_sync(&restarted).await;
                         }
                         continue;
                     };
@@ -101,20 +107,47 @@ impl Core {
                     if core.sync_paused() {
                         continue;
                     }
-                    let stalled = matches!(
-                        state,
-                        SyncState::Error(_) | SyncState::Terminated | SyncState::Idle
-                    );
+                    let idle = matches!(state, SyncState::Idle);
+                    let failed = matches!(state, SyncState::Error(_) | SyncState::Terminated);
                     let running = matches!(state, SyncState::Running);
+                    let steady = if running {
+                        running_since.get_or_insert_with(Instant::now);
+                        false
+                    } else {
+                        running_since
+                            .take()
+                            .is_some_and(|since| since.elapsed() >= SYNC_BACKOFF_RESET)
+                    };
                     core.emit_if_current(generation, CoreEvent::SyncStatus(sync_status(state)));
                     if running {
-                        core.resubscribe_timeline_rooms().await;
-                        core.reconcile_memberships().await;
-                        core.fill_own_members().await;
-                        core.align_notification_rules().await;
+                        let core = core.clone();
+                        let rules_cleaned = rules_cleaned.clone();
+                        after_running = Some(
+                            spawn(
+                                async move {
+                                    core.resubscribe_timeline_rooms().await;
+                                    core.reconcile_memberships().await;
+                                    core.fill_own_members().await;
+                                    if !rules_cleaned.load(Ordering::SeqCst) {
+                                        core.retry_rule_cleanup(generation, &rules_cleaned).await;
+                                    }
+                                }
+                                .instrument(tracing::info_span!(
+                                    target: "sable_core::tasks",
+                                    "sync.running"
+                                )),
+                            )
+                            .abort_on_drop(),
+                        );
                     }
 
-                    if stalled {
+                    if !core.network_available.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    if idle {
+                        core.resume_sync(&restarted).await;
+                    } else if failed {
+                        after_running.take();
                         if core.detect_account_lock(&support_client, generation).await {
                             continue;
                         }
@@ -132,13 +165,12 @@ impl Core {
                             );
                             return;
                         }
-                        failures = failures.saturating_add(1);
-                        crate::watchers::retry_backoff(failures).await;
-                        if !core.sync_paused() {
-                            restarted.start().await;
+                        if steady {
+                            failures = 0;
                         }
-                    } else {
-                        failures = 0;
+                        crate::watchers::retry_backoff(failures).await;
+                        failures = failures.saturating_add(1);
+                        core.resume_sync(&restarted).await;
                     }
                 }
             })
@@ -153,7 +185,7 @@ impl Core {
     ) {
         let handle = client.add_event_handler({
             let core = self.clone();
-            move |event: AnyGlobalAccountDataEvent| {
+            move |event: AnyGlobalAccountDataEvent, client: matrix_sdk::Client| {
                 let core = core.clone();
                 async move {
                     if core
@@ -162,6 +194,7 @@ impl Core {
                         == generation
                     {
                         let event_type = event.event_type().to_string();
+                        crate::dehydrated_device::on_account_data(&client, &event).await;
                         core.remember_account_data_type(event_type.clone()).await;
                         if crate::personas::is_persona_event(&event_type) {
                             core.emit(CoreEvent::PersonasChanged);
@@ -305,6 +338,8 @@ impl Core {
                                 .flatten()
                                 .unwrap_or_default(),
                         };
+                        let actions =
+                            crate::push_rules::related_actions(&room, event.raw(), actions).await;
                         core.refresh_undecryptable_inbox_entry(&room, &event, &actions, generation)
                             .await;
                         if let Some(notification) = redecrypted_notification(
@@ -330,10 +365,27 @@ impl Core {
                     return;
                 };
                 let mut changes = rules.subscribe();
-                while let Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) =
-                    changes.recv().await
-                {
+                loop {
+                    while changes.try_recv().is_ok() {}
                     core.emit_if_current(generation, CoreEvent::NotificationSettingsChanged);
+                    let retry = match rules.reconcile_direct_default().await {
+                        Ok(()) => false,
+                        Err(error) => {
+                            tracing::warn!(%error, "could not reconcile DM notification defaults");
+                            true
+                        }
+                    };
+                    if retry {
+                        matrix_sdk::sleep::sleep(std::time::Duration::from_secs(30)).await;
+                        continue;
+                    }
+                    let received = changes.recv().await;
+                    if matches!(
+                        received,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed)
+                    ) {
+                        return;
+                    }
                 }
             })
             .abort_on_drop(),
@@ -653,6 +705,8 @@ pub(crate) fn sync_status(state: SyncState) -> SyncStatus {
     }
 }
 
+const SYNC_BACKOFF_RESET: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub(crate) const OFFLINE_RECHECK: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub(crate) async fn server_reachable(client: &matrix_sdk::Client) -> bool {
@@ -726,6 +780,12 @@ impl ForegroundNotifier {
 
     async fn handle(&mut self, notification: Notification, room: &matrix_sdk::Room) {
         let Notification { event, actions } = notification;
+        let actions = match &event {
+            RawAnySyncOrStrippedTimelineEvent::Sync(raw) => {
+                crate::push_rules::related_actions(room, raw, actions).await
+            }
+            RawAnySyncOrStrippedTimelineEvent::Stripped(_) => actions,
+        };
         let every_encrypted = self.core.every_encrypted_event_pushed().await;
         if let RawAnySyncOrStrippedTimelineEvent::Sync(raw) = &event
             && !(every_encrypted && notifications::raw_is_encrypted(raw))
@@ -771,10 +831,11 @@ impl ForegroundNotifier {
             Some(sent) => notifications::is_read(room, sent).await,
             None => false,
         };
-        if let Some(notification) = notification
+        if let Some(mut notification) = notification
             && !self.core.is_read_room(room.room_id())
             && !read
         {
+            self.core.nicknames().apply_notification(&mut notification);
             self.core
                 .emit_if_current(self.generation, CoreEvent::Notification { notification });
         }

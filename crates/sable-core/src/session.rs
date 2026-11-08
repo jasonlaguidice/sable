@@ -397,7 +397,8 @@ pub(crate) async fn restore_credentials(
         persisted,
         matrix_sdk::store::RoomLoadSettings::default(),
     )
-    .await
+    .await?;
+    enable_crypto_store_lock(client).await
 }
 
 async fn restore_credentials_with(
@@ -416,8 +417,23 @@ async fn restore_credentials_with(
             .await
             .map_err(CoreError::backend)?,
     }
-
     Ok(())
+}
+
+pub(crate) async fn enable_crypto_store_lock(client: &Client) -> Result<(), CoreError> {
+    let matrix_sdk_common::cross_process_lock::CrossProcessLockConfig::MultiProcess { holder_name } =
+        client.cross_process_lock_config()
+    else {
+        return Ok(());
+    };
+    match client
+        .encryption()
+        .enable_cross_process_store_lock(holder_name.clone())
+        .await
+    {
+        Ok(()) | Err(matrix_sdk::Error::BadCryptoStoreState) => Ok(()),
+        Err(error) => Err(CoreError::backend(error)),
+    }
 }
 
 pub(crate) async fn validate_saved_crypto_store(
@@ -493,8 +509,6 @@ pub(crate) async fn repair_room_key_sharing(client: &Client) -> Result<(), CoreE
 #[derive(Clone, Copy)]
 enum ClientRole {
     Account,
-    /// Opened beside the account's own client, possibly in another process, so
-    /// it leaves keys, backups and cross-signing to that one.
     #[cfg(not(target_family = "wasm"))]
     Notification,
 }
@@ -533,15 +547,51 @@ impl ClientRole {
     const fn encryption_settings(self) -> EncryptionSettings {
         let account = self.is_account();
         EncryptionSettings {
-            backup_download_strategy: if account {
-                BackupDownloadStrategy::AfterDecryptionFailure
-            } else {
-                BackupDownloadStrategy::Manual
-            },
+            backup_download_strategy: BackupDownloadStrategy::AfterDecryptionFailure,
             auto_enable_cross_signing: account,
             auto_enable_backups: account,
         }
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn native_store_config(
+    store_id: &str,
+    role: ClientRole,
+    lock: matrix_sdk_common::cross_process_lock::CrossProcessLockConfig,
+) -> Result<matrix_sdk_base::store::StoreConfig, BuildError> {
+    let key = role.store_key(store_id).await?;
+    let store = role
+        .store_config(std::path::Path::new(store_id).join("store"))
+        .key(key.as_ref().map(|key| key.as_slice()));
+    let cache = store
+        .clone()
+        .path(std::path::Path::new(store_id).join("cache"));
+    // The iOS extension taking the event cache lock makes the app reset its open timelines.
+    let caches = async {
+        if role.is_account() {
+            futures_util::try_join!(
+                matrix_sdk::SqliteEventCacheStore::open_with_config(&cache),
+                matrix_sdk::SqliteMediaStore::open_with_config(&cache),
+            )
+            .map(Some)
+        } else {
+            Ok(None)
+        }
+    };
+    let (state, crypto, caches) = futures_util::try_join!(
+        matrix_sdk::SqliteStateStore::open_with_config(&store),
+        matrix_sdk::SqliteCryptoStore::open_with_config(&store),
+        caches,
+    )
+    .map_err(matrix_sdk::ClientBuildError::from)?;
+    let config = matrix_sdk_base::store::StoreConfig::new(lock)
+        .state_store(state)
+        .crypto_store(crypto);
+    Ok(match caches {
+        Some((event_cache, media)) => config.event_cache_store(event_cache).media_store(media),
+        None => config,
+    })
 }
 
 /// Also names the client in the OAuth refresh lock, so no two clients share a holder.
@@ -560,6 +610,22 @@ fn lock_holder() -> String {
     )
 }
 
+/// Android runs in one process with one client per store, so it needs neither SDK lock.
+/// The iOS notification extension shares the stores from another process.
+#[cfg(not(target_family = "wasm"))]
+fn store_lock(holder: &str) -> matrix_sdk_common::cross_process_lock::CrossProcessLockConfig {
+    if cfg!(target_os = "ios") {
+        matrix_sdk_common::cross_process_lock::CrossProcessLockConfig::multi_process(
+            holder.to_owned(),
+        )
+    } else {
+        matrix_sdk_common::cross_process_lock::CrossProcessLockConfig::SingleProcess
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+const OAUTH_REFRESH_LOCK: bool = !cfg!(target_os = "android");
+
 async fn build_account_client(
     builder: ClientBuilder,
     store_id: &str,
@@ -573,41 +639,21 @@ async fn build_account_client(
     };
     let builder = builder
         .request_config(
-            RequestConfig::new().timeout(session_timeout(crate::tls::proxy_configured())),
+            RequestConfig::new()
+                .timeout(session_timeout(crate::tls::proxy_configured()))
+                .retry_limit(3),
         )
         .with_threading_support(THREADING_SUPPORT)
-        .with_encryption_settings(role.encryption_settings());
+        .with_encryption_settings(role.encryption_settings())
+        .with_event_cache(role.is_account());
 
     #[cfg(not(target_family = "wasm"))]
     {
         let _ = persistent_event_cache;
         let holder = lock_holder();
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        let lock = matrix_sdk_common::cross_process_lock::CrossProcessLockConfig::multi_process(
-            holder.clone(),
-        );
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        let lock = matrix_sdk_common::cross_process_lock::CrossProcessLockConfig::SingleProcess;
+        let lock = store_lock(&holder);
 
-        let key = role.store_key(store_id).await?;
-        let store = role
-            .store_config(std::path::Path::new(store_id).join("store"))
-            .key(key.as_ref().map(|key| key.as_slice()));
-        let cache = store
-            .clone()
-            .path(std::path::Path::new(store_id).join("cache"));
-        let (state, event_cache, media, crypto) = futures_util::try_join!(
-            matrix_sdk::SqliteStateStore::open_with_config(&store),
-            matrix_sdk::SqliteEventCacheStore::open_with_config(&cache),
-            matrix_sdk::SqliteMediaStore::open_with_config(&cache),
-            matrix_sdk::SqliteCryptoStore::open_with_config(&store),
-        )
-        .map_err(matrix_sdk::ClientBuildError::from)?;
-        let config = matrix_sdk_base::store::StoreConfig::new(lock.clone())
-            .state_store(state)
-            .event_cache_store(event_cache)
-            .media_store(media)
-            .crypto_store(crypto);
+        let config = native_store_config(store_id, role, lock.clone()).await?;
         let base = std::sync::Arc::new(matrix_sdk_base::BaseClient::new(
             config,
             THREADING_SUPPORT,
@@ -619,10 +665,11 @@ async fn build_account_client(
             .build()
             .await?;
         // Before any restore or login, which is when the SDK sets the lock up.
-        if let Err(error) = client
-            .oauth()
-            .enable_cross_process_refresh_lock(holder)
-            .await
+        if OAUTH_REFRESH_LOCK
+            && let Err(error) = client
+                .oauth()
+                .enable_cross_process_refresh_lock(holder)
+                .await
         {
             tracing::error!("could not enable the OAuth refresh lock: {error}");
         }
@@ -770,6 +817,12 @@ pub(crate) async fn store_lease(store_id: &str) -> StoreLease {
     lease.lock_owned().await
 }
 
+const DEFAULT_DEVICE_DISPLAY_NAME: &str = "Sable";
+
+pub(crate) fn device_display_name(configured: Option<&str>) -> &str {
+    configured.unwrap_or(DEFAULT_DEVICE_DISPLAY_NAME)
+}
+
 /// For dynamic client registration. The redirect URI must match `OAuth::login`'s, and a private-use
 /// scheme must be the reverse-DNS of `client_uri`'s host.
 /// # Panics
@@ -777,27 +830,41 @@ pub(crate) async fn store_lease(store_id: &str) -> StoreLease {
 /// This function relies on `ClientMetadata` being serializable because all
 /// fields are constructed from validated URLs and static protocol values.
 #[must_use]
-pub fn client_metadata(redirect_uri: &Url) -> Raw<ClientMetadata> {
-    metadata_with(redirect_uri, false)
+pub fn client_metadata(redirect_uri: &Url, client_name: Option<&str>) -> Raw<ClientMetadata> {
+    metadata_with(redirect_uri, false, client_name)
 }
 
 /// Registered only for QR login, so an ordinary login never asks for a grant type the server may lack.
 #[must_use]
 pub fn qr_client_metadata(redirect_uri: &Url) -> Raw<ClientMetadata> {
-    metadata_with(redirect_uri, true)
+    metadata_with(redirect_uri, true, None)
 }
 
 #[expect(
     clippy::expect_used,
     reason = "metadata serialization is an invariant of this typed value"
 )]
-fn metadata_with(redirect_uri: &Url, device_code: bool) -> Raw<ClientMetadata> {
-    let client_uri = Url::parse("https://sable.moe").expect("this is a valid URL");
-
+fn metadata_with(
+    redirect_uri: &Url,
+    device_code: bool,
+    client_name: Option<&str>,
+) -> Raw<ClientMetadata> {
     let application_type = match redirect_uri.scheme() {
         _ if is_loopback_redirect(redirect_uri) => ApplicationType::Native,
         "https" | "http" => ApplicationType::Web,
         _ => ApplicationType::Native,
+    };
+    let client_uri = if application_type == ApplicationType::Web {
+        redirect_uri.join("/").expect("web redirect URI has a base")
+    } else {
+        Url::parse("https://sable.moe").expect("this is a valid URL")
+    };
+    let logo_uri = if application_type == ApplicationType::Web {
+        client_uri
+            .join("icons/logo-maskable-180x180.png")
+            .expect("client URI has a base")
+    } else {
+        Url::parse("https://docs.sable.moe/img/sable-logo.svg").expect("this is a valid URL")
     };
 
     let mut grant_types = vec![OAuthGrantType::AuthorizationCode {
@@ -811,13 +878,11 @@ fn metadata_with(redirect_uri: &Url, device_code: bool) -> Raw<ClientMetadata> {
         grant_types,
         Localized::new(client_uri, []),
     );
-    metadata.client_name = Some(Localized::new("Sable".to_owned(), []));
-    metadata.logo_uri = Some(Localized::new(
-        "https://docs.sable.moe/img/sable-logo.svg"
-            .try_into()
-            .expect("this is a valid URL"),
+    metadata.client_name = Some(Localized::new(
+        device_display_name(client_name).to_owned(),
         [],
     ));
+    metadata.logo_uri = Some(Localized::new(logo_uri, []));
 
     Raw::new(&metadata).expect("client metadata serializes")
 }
@@ -933,9 +998,79 @@ mod tests {
 
     use super::{
         AccountRegistry, PROXIED_SESSION_TIMEOUT, SESSION_TIMEOUT, account_store_id,
-        build_account_client, registered_redirect_uri, registration_redirect_uri,
-        removable_account_store, repair_room_key_sharing, session_timeout,
+        build_account_client, client_metadata, qr_client_metadata, registered_redirect_uri,
+        registration_redirect_uri, removable_account_store, repair_room_key_sharing,
+        session_timeout,
     };
+
+    #[test]
+    fn client_metadata_carries_the_configured_name() {
+        let redirect = url::Url::parse("https://app.example/callback").unwrap();
+        let name = |configured| {
+            let raw = client_metadata(&redirect, configured);
+            let value: serde_json::Value = serde_json::from_str(raw.json().get()).unwrap();
+            value["client_name"].clone()
+        };
+
+        assert_eq!(name(Some("Acme Chat")), "Acme Chat");
+        assert_eq!(name(None), "Sable");
+    }
+
+    #[test]
+    fn web_client_metadata_uses_the_deployment_origin() {
+        for origin in ["https://chat.example.org", "https://chat.example.net:8443"] {
+            let redirect =
+                url::Url::parse(&format!("{origin}/login/callback?flow=oidc#fragment")).unwrap();
+            for raw in [
+                client_metadata(&redirect, None),
+                qr_client_metadata(&redirect),
+            ] {
+                let value: serde_json::Value = serde_json::from_str(raw.json().get()).unwrap();
+                assert_eq!(value["application_type"], "web");
+                assert_eq!(value["client_uri"], format!("{origin}/"));
+                assert_eq!(
+                    value["logo_uri"],
+                    format!("{origin}/icons/logo-maskable-180x180.png")
+                );
+                assert_eq!(
+                    value["redirect_uris"],
+                    serde_json::json!([redirect.as_str()])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_client_metadata_keeps_the_sable_identity() {
+        for (redirect, registered) in [
+            ("moe.sable.app:/login", "moe.sable.app:/login"),
+            ("moe.sable.next:/login", "moe.sable.next:/login"),
+            (
+                "http://127.0.0.1:41000/callback",
+                "http://127.0.0.1/callback",
+            ),
+            ("http://[::1]:41000/callback", "http://[::1]/callback"),
+            (
+                "http://localhost:41000/callback",
+                "http://localhost/callback",
+            ),
+        ] {
+            let redirect = url::Url::parse(redirect).unwrap();
+            for raw in [
+                client_metadata(&redirect, None),
+                qr_client_metadata(&redirect),
+            ] {
+                let value: serde_json::Value = serde_json::from_str(raw.json().get()).unwrap();
+                assert_eq!(value["application_type"], "native");
+                assert_eq!(value["client_uri"], "https://sable.moe/");
+                assert_eq!(
+                    value["logo_uri"],
+                    "https://docs.sable.moe/img/sable-logo.svg"
+                );
+                assert_eq!(value["redirect_uris"], serde_json::json!([registered]));
+            }
+        }
+    }
 
     #[cfg(not(target_family = "wasm"))]
     #[tokio::test]
@@ -1093,6 +1228,32 @@ mod tests {
         ));
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn only_account_clients_open_the_shared_caches() {
+        let store = tempfile::tempdir().unwrap();
+        let store_id = store.path().to_str().unwrap();
+        crate::store_encryption::account_key(store_id)
+            .await
+            .unwrap();
+        let build = |role| {
+            build_account_client(
+                matrix_sdk::Client::builder().homeserver_url("https://example.org"),
+                store_id,
+                role,
+                true,
+            )
+        };
+
+        let notification = build(super::ClientRole::Notification).await.unwrap();
+        assert!(notification.event_cache().is_none());
+        assert!(!store.path().join("cache").exists());
+        drop(notification);
+        let account = build(super::ClientRole::Account).await.unwrap();
+        assert!(account.event_cache().is_some());
+        assert!(store.path().join("cache").exists());
+    }
+
     #[tokio::test]
     async fn repairs_room_key_sharing_once_per_account() {
         let server = MatrixMockServer::new().await;
@@ -1227,6 +1388,52 @@ mod tests {
             .await
             .unwrap();
         client
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    async fn multi_process_client(store_id: &str) -> matrix_sdk::Client {
+        let lock = matrix_sdk_common::cross_process_lock::CrossProcessLockConfig::multi_process(
+            "push".to_owned(),
+        );
+        let key = crate::store_encryption::saved_key(store_id).unwrap();
+        let store = crate::store_encryption::config(
+            std::path::Path::new(store_id).join("store"),
+            key.as_ref(),
+        );
+        matrix_sdk::Client::builder()
+            .homeserver_url("https://endpoint.invalid")
+            .sqlite_store_with_config_and_cache_path(store, None::<std::path::PathBuf>)
+            .cross_process_store_config(lock)
+            .build()
+            .await
+            .unwrap()
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn a_restored_notification_client_leaves_the_crypto_store_lock_to_the_sdk() {
+        let root = tempfile::tempdir().unwrap();
+        let store_id = root.path().to_str().unwrap();
+        drop(seed_crypto(store_id, &offline_session()).await);
+        let persisted = offline_session();
+
+        let push = multi_process_client(store_id).await;
+        super::restore_credentials_with(
+            &push,
+            &persisted,
+            matrix_sdk::store::RoomLoadSettings::default(),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            push.encryption()
+                .try_lock_store_once()
+                .await
+                .unwrap()
+                .is_none(),
+            "holding the lock from restore stalls the SDK's notification encryption sync"
+        );
     }
 
     #[cfg(not(any(target_family = "wasm", target_os = "android", target_os = "ios")))]

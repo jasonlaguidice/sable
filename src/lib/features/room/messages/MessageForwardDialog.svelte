@@ -28,9 +28,7 @@
         (room) =>
           room.state === 'joined' && room.room_kind !== 'space' && room.room_id !== fromRoomId
       )
-      .filter((room) =>
-        (room.name ?? room.room_id).toLowerCase().includes(search.trim().toLowerCase())
-      )
+      .filter((room) => room.display_name.toLowerCase().includes(search.trim().toLowerCase()))
   );
 
   function send(): void {
@@ -65,7 +63,7 @@
         class="targets"
         rooms={targets}
         bind:selected
-        label={(room) => room.name ?? room.room_id}
+        label={(room) => room.display_name}
       />
     {/if}
 

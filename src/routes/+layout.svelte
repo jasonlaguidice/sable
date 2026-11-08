@@ -17,6 +17,7 @@
   import SessionRestoreError from '#lib/ui/SessionRestoreError.svelte';
   import AccountLocked from '#lib/features/sidebar/AccountLocked.svelte';
   import favicon from '#lib/assets/favicon.png';
+  import { appName, faviconUrl } from '#lib/deployment/brand.js';
   import { trackKeyboardInset } from '#lib/platform/keyboard.js';
   import { blockEdgeNavigation } from '#lib/platform/edge-navigation.js';
   import { systemDark } from '#lib/platform/system-theme.js';
@@ -25,8 +26,7 @@
   import { guardTouchClicks } from '#lib/ui/trailing-click.js';
   import { applyDesktopWindowSettings, titleBarKind } from '#lib/platform/window-decorations.js';
   import { electronBridge } from '#lib/platform/electron.js';
-  import { runtimeConfig } from '#lib/config/runtime-config.js';
-  import { applyDeploymentDefaults, preferences } from '#lib/settings/preferences.svelte.js';
+  import { preferences } from '#lib/settings/preferences.svelte.js';
   import {
     activeCustomThemeCss,
     activeTweakCss,
@@ -103,9 +103,6 @@
     const stopGuardingClicks = guardTouchClicks();
     const stopBlockingEdgeNavigation = blockEdgeNavigation();
     void registerServiceWorker();
-    void runtimeConfig().then((config) => {
-      applyDeploymentDefaults(config.settingsDefaults);
-    });
     const stopMatrixLinks = watchMatrixLinks((path) => {
       // eslint-disable-next-line svelte/no-navigation-without-resolve -- matrixLinkPath resolves the permalink route
       void goto(path);
@@ -197,7 +194,8 @@
   $effect(() => {
     electronBridge()?.applySettings({
       hardwareAcceleration: preferences.hardwareAcceleration,
-      hardwareVideoAcceleration: preferences.hardwareVideoAcceleration,
+      hardwareVideoEncode: preferences.hardwareVideoEncode,
+      hardwareVideoDecode: preferences.hardwareVideoDecode,
       smoothScrolling: preferences.smoothScrolling,
       webRtcIpPolicy: preferences.webRtcIpPolicy,
       updateChannel: preferences.updateChannel,
@@ -250,10 +248,10 @@
   }}
 />
 
-<PageTitle title="Sable" />
+<PageTitle title={appName()} />
 
 <svelte:head>
-  <link rel="icon" href={favicon} />
+  <link rel="icon" href={faviconUrl() ?? favicon} />
 </svelte:head>
 
 <!-- Icons ride along with a labelled control, so `role="img"` would only add a

@@ -7,7 +7,14 @@ import { mergeUnread } from '#lib/rooms/merge-unread.js';
 import { withCounts } from '#lib/rooms/summary-fixtures.js';
 import { roomUnread } from '#lib/rooms/unread.js';
 
-import { buildMergeRow, buildMergeRows, mergedChildRoomIds, mergeRailRoom } from './merge-rows.js';
+import {
+  buildMergeRow,
+  buildMergeRows,
+  mergedChildRoomIds,
+  mergeRailRoom,
+  placeMergeRows,
+  type MergeRow,
+} from './merge-rows.js';
 
 function room(overrides: Partial<RoomListItemView>): RoomListItemView {
   return withCounts({
@@ -196,10 +203,86 @@ test('mergeRailRoom stands in for the merge with its id and name over the primar
 
   expect(railRoom?.room_id).toBe('m1');
   expect(railRoom?.name).toBe('Jane Doe');
+  expect(railRoom?.display_name).toBe('Jane Doe');
   expect(railRoom?.canonical_alias).toBeNull();
   expect(railRoom?.avatar_url).toBe('mxc://a');
 });
 
 test('mergeRailRoom is null while the primary child is not joined', () => {
   expect(mergeRailRoom(build(merge('m1'), [room({ room_id: '!b:example.org' })]))).toBeNull();
+});
+
+interface Entry {
+  id: string;
+  name: string;
+  timestamp: number;
+}
+
+function entry(id: string, name: string, timestamp: number): Entry {
+  return { id, name, timestamp };
+}
+
+function placement(id: string, name: string, timestamp: number) {
+  const row = { id, name, timestamp } as MergeRow;
+  return { row, item: entry(id, name, timestamp) };
+}
+
+function place(
+  sort: Parameters<typeof placeMergeRows>[2],
+  ordered: Entry[],
+  ...merges: ReturnType<typeof placement>[]
+): string[] {
+  return placeMergeRows(ordered, merges, sort, (item) => item).map((item) => item.id);
+}
+
+test('a merge slots into the recency order before the first older entry', () => {
+  const ordered = [entry('new', 'New', 100), entry('mid', 'Mid', 40), entry('old', 'Old', 5)];
+
+  expect(place('recent', ordered, placement('m', 'Merged', 50))).toEqual([
+    'new',
+    'm',
+    'mid',
+    'old',
+  ]);
+});
+
+test('an entry tying with a merge on timestamp keeps its place ahead of it', () => {
+  const ordered = [entry('a', 'A', 50), entry('b', 'B', 10)];
+
+  expect(place('recent', ordered, placement('m', 'Merged', 50))).toEqual(['a', 'm', 'b']);
+});
+
+test('a merge with no resolved child sorts after every entry that has a timestamp', () => {
+  const ordered = [entry('a', 'A', 50), entry('b', 'B', 10)];
+
+  expect(place('recent', ordered, placement('m', 'Merged', 0))).toEqual(['a', 'b', 'm']);
+});
+
+test('a merge newer than every entry leads the list', () => {
+  expect(place('recent', [entry('a', 'A', 5)], placement('m', 'Merged', 9))).toEqual(['m', 'a']);
+});
+
+test('several merges keep their own order relative to each other', () => {
+  const ordered = [entry('a', 'A', 100), entry('b', 'B', 1)];
+
+  expect(place('recent', ordered, placement('m1', 'One', 10), placement('m2', 'Two', 20))).toEqual([
+    'a',
+    'm2',
+    'm1',
+    'b',
+  ]);
+});
+
+test('the name sorts place a merge by its own name, case and accents aside', () => {
+  const ascending = [entry('a', 'Alice', 0), entry('c', 'Cleo', 0), entry('z', 'Zed', 0)];
+  const descending = ascending.toReversed();
+
+  expect(place('name-asc', ascending, placement('m', 'Émile', 0))).toEqual(['a', 'c', 'm', 'z']);
+  expect(place('name-desc', descending, placement('m', 'Émile', 0))).toEqual(['z', 'm', 'c', 'a']);
+});
+
+test('placing no merges leaves the order untouched', () => {
+  const ordered = [entry('a', 'A', 2), entry('b', 'B', 1)];
+
+  expect(place('recent', ordered)).toEqual(['a', 'b']);
 });

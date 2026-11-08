@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { panelIn, panelOut, usePanelStage } from '#lib/ui/motion.js';
   import type { MemberView, TimelineItemView } from '#src/generated/protocol';
   import { onDestroy, onMount, tick, untrack } from 'svelte';
   import XIcon from 'phosphor-svelte/lib/XIcon';
@@ -23,6 +24,7 @@
   import ConversationComposer from './ConversationComposer.svelte';
   import InlineEdit from './InlineEdit.svelte';
   import { Conversation } from './conversation.svelte.js';
+  import { donateSentMessage } from '#lib/features/share/donate-sent-message.js';
   import { timelineMediaItems } from '#lib/ui/media/media-items.js';
   import { mediaViewerState } from '#lib/ui/media/media-viewer-state.svelte.js';
   import { replyPreviewBody } from '../messages/reply-preview.js';
@@ -76,6 +78,7 @@
     onMatrixLink,
     onCopyLink,
   }: Props = $props();
+  const stage = usePanelStage();
 
   let composer = $state<ConversationComposer>();
   let timelineList = $state<TimelineList>();
@@ -101,12 +104,19 @@
     encrypted: () => encrypted,
     threadRoot: untrack(() => rootEventId),
     beforeSend: () => returnToThread(),
+    afterSend: (id) => donateSentMessage(core, roomList.byId(id)),
   });
 
   function returnToThread(): Promise<void> {
     return timeline.mode.kind === 'focused'
       ? timeline.startThread(roomId, rootEventId)
       : Promise.resolve();
+  }
+
+  function jumpToEvent(eventId: string): void {
+    if (!timelineList?.jumpToEvent(eventId)) {
+      focusEventId = eventId;
+    }
   }
 
   $effect(() => {
@@ -195,6 +205,8 @@
 
 <section
   bind:this={panel}
+  in:panelIn|global={{ cover: !sidePanel, stage }}
+  out:panelOut|global={{ cover: !sidePanel, stage }}
   class={['thread-view', { 'side-panel': sidePanel, swiping: swipe.swiping }]}
   style:width={sidePanel ? `${width}rem` : undefined}
   style:transform={swipe.transform}
@@ -264,6 +276,7 @@
     {focusEventId}
     threadRootId={rootEventId}
     onRetryLoad={() => timeline.retry()}
+    onJumpToEvent={jumpToEvent}
     onJumpToLive={timeline.mode.kind === 'focused' ? () => void returnToThread() : undefined}
     {roomId}
     {members}

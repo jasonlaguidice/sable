@@ -153,12 +153,12 @@ test('unlinking a mention makes its Matrix ID literal for a bot command', () => 
   editor.setDoc(
     composerSchema.node('doc', null, [
       composerSchema.nodes.paragraph.create(null, [
-        composerSchema.text('!ban sable-coc '),
+        composerSchema.text('!ban test-room '),
         composerSchema.nodes.mention.create({
-          userId: '@doesnm:doesnmlab.xyz',
-          name: 'doesnm',
+          userId: '@bob:example.org',
+          name: 'Bob',
         }),
-        composerSchema.text(' russian troll'),
+        composerSchema.text(' spam'),
       ]),
     ])
   );
@@ -170,7 +170,7 @@ test('unlinking a mention makes its Matrix ID literal for a bot command', () => 
   const doc = editor.doc();
   if (!doc) throw new Error('no document after unlinking mention');
   expect(serializeComposer(doc)).toEqual({
-    body: '!ban sable-coc @doesnm:doesnmlab.xyz russian troll',
+    body: '!ban test-room @bob:example.org spam',
     formatted: null,
     mentions: { user_ids: [], room: false },
   });
@@ -2258,7 +2258,9 @@ describe('the editor api the composer component drives', () => {
     const onFiles = vi.fn();
     const editor = openWith({ onFiles });
     const file = new File(['x'], 'x.png', { type: 'image/png' });
-    const event = { dataTransfer: { files: [file], items: [] } } as unknown as DragEvent;
+    const event = {
+      dataTransfer: { files: [file], items: [], getData: () => '' },
+    } as unknown as DragEvent;
     const handled = view(editor).someProp('handleDrop', (handler) =>
       handler(view(editor), event, Slice.empty, false)
     );
@@ -2689,4 +2691,24 @@ describe('pasting what select-all copied', () => {
     expect(editorView.state.doc.childCount).toBe(1);
     expect(editorView.state.doc.firstChild?.childCount).toBe(2);
   });
+});
+
+test('a length-limited editor rejects typing past the limit and still allows deletion', () => {
+  const editor = openWith({ maxLength: 5 });
+  typeAfterBreak(editor, 'hello');
+  typeAfterBreak(editor, '!');
+  expect(editor.text()).toBe('hello');
+  view(editor).dispatch(view(editor).state.tr.delete(5, 6));
+  typeAfterBreak(editor, '!');
+  expect(editor.text()).toBe('hell!');
+});
+
+test('an existing bio over the limit can still be loaded and shortened', () => {
+  const editor = openWith({ maxLength: 5 });
+  editor.setText('existing biography');
+  expect(editor.text()).toBe('existing biography');
+  typeAfterBreak(editor, '!');
+  expect(editor.text()).toBe('existing biography');
+  view(editor).dispatch(view(editor).state.tr.delete(1, 10));
+  expect(editor.text()).toBe('biography');
 });

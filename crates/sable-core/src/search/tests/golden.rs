@@ -1,15 +1,13 @@
 use matrix_sdk::deserialized_responses::TimelineEvent;
 use matrix_sdk::ruma::events::sticker::OriginalSyncStickerEvent;
 use matrix_sdk::ruma::{
-    event_id,
     events::{AnySyncMessageLikeEvent, AnySyncStateEvent, AnySyncTimelineEvent},
     serde::Raw,
 };
 use serde_json::{Value, json};
 
 use crate::search::document::{
-    document_of, poll_start_document, provisional_edit, room_message, state_document,
-    sticker_document, with_edit,
+    document_of, poll_start_document, room_message, state_document, sticker_document, with_edit,
 };
 use crate::search::replacement_of;
 
@@ -17,7 +15,7 @@ fn golden_event(position: usize, kind: &str, content: &Value) -> TimelineEvent {
     let raw: Raw<AnySyncTimelineEvent> = serde_json::from_value(json!({
         "type": kind,
         "event_id": format!("$golden{position}"),
-        "sender": "@erwan:localhost",
+        "sender": "@kris:localhost",
         "origin_server_ts": 1_000 + position,
         "content": content,
     }))
@@ -43,7 +41,7 @@ fn message_documents() -> Vec<Value> {
         json!({
             "msgtype": "m.text",
             "body": "see https://example.org/a now",
-            "m.mentions": { "user_ids": ["@erwan:localhost"] }
+            "m.mentions": { "user_ids": ["@kris:localhost"] }
         }),
         json!({
             "msgtype": "m.image",
@@ -66,7 +64,7 @@ fn message_documents() -> Vec<Value> {
         }),
         json!({
             "msgtype": "m.text",
-            "body": "> <@erwan:localhost> see https://example.org/a now\n\nreply text",
+            "body": "> <@kris:localhost> see https://example.org/a now\n\nreply text",
             "m.relates_to": {
                 "rel_type": "m.thread",
                 "event_id": "$golden0",
@@ -94,7 +92,8 @@ fn message_documents() -> Vec<Value> {
         .map(|(position, content)| {
             let event = golden_event(position, "m.room.message", &content);
             let (message, content) = room_message(&event).expect("a room message");
-            serde_json::to_value(document_of(&message, content.as_ref())).expect("document json")
+            serde_json::to_value(document_of(&message, content.as_ref(), false))
+                .expect("document json")
         })
         .collect()
 }
@@ -122,24 +121,16 @@ fn edit_documents() -> Vec<Value> {
     );
     let (edit, edit_content) = room_message(&edit).expect("an edit");
     let replacement = replacement_of(&edit).expect("a replacement");
-    vec![
-        serde_json::to_value(with_edit(
-            document_of(&original, original_content.as_ref()),
-            &edit,
-            replacement,
-            edit_content.as_ref(),
-        ))
-        .expect("edit json"),
-        serde_json::to_value(provisional_edit(&edit, event_id!("$golden0").to_owned()))
-            .expect("provisional json"),
-    ]
+    let mut document = document_of(&original, original_content.as_ref(), false);
+    with_edit(&mut document, &edit, replacement, edit_content.as_ref());
+    vec![serde_json::to_value(document).expect("edit json")]
 }
 
 fn poll_document() -> Value {
     let poll: AnySyncMessageLikeEvent = serde_json::from_value(json!({
         "type": "org.matrix.msc3381.poll.start",
         "event_id": "$golden8",
-        "sender": "@erwan:localhost",
+        "sender": "@kris:localhost",
         "origin_server_ts": 1_008,
         "content": {
             "org.matrix.msc3381.poll.start": {
@@ -162,7 +153,7 @@ fn sticker_json() -> Value {
     let sticker: OriginalSyncStickerEvent = serde_json::from_value(json!({
         "type": "m.sticker",
         "event_id": "$golden9",
-        "sender": "@erwan:localhost",
+        "sender": "@kris:localhost",
         "origin_server_ts": 1_009,
         "content": { "body": "moai", "info": {}, "url": "mxc://localhost/moai" }
     }))
@@ -176,7 +167,7 @@ fn state_json() -> Value {
         "type": "m.room.topic",
         "event_id": "$golden10",
         "state_key": "",
-        "sender": "@erwan:localhost",
+        "sender": "@kris:localhost",
         "origin_server_ts": 1_010,
         "content": topic
     }))

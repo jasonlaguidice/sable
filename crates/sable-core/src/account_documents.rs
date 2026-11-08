@@ -1,18 +1,21 @@
 use crate::api::account::SetMediaPreviewConfigParams;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use matrix_sdk::ruma::OwnedRoomId;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use serde_with::{DefaultOnError, VecSkipError, serde_as};
 
-use crate::protocol::{InviteAvatarsView, MediaPreviewConfigView, MediaPreviewsView, RpcError};
+use crate::protocol::{
+    InviteAvatarsView, MediaPreviewConfigView, MediaPreviewsView, NotificationModeView, RpcError,
+};
 use crate::{Core, ResultExt};
 
 const MEDIA_PREVIEW_EVENT: &str = "m.media_preview_config";
 const UNSTABLE_MEDIA_PREVIEW_EVENT: &str = "io.element.msc4278.media_preview_config";
 const DISMISSED_INVITES_EVENT: &str = "moe.sable.dismissed_invites";
-const DM_SPACES_EVENT: &str = "moe.sable.dm_spaces";
+pub(crate) const DM_SPACES_EVENT: &str = "moe.sable.dm_spaces";
+const SPACE_NOTIFICATIONS_EVENT: &str = "moe.sable.space_notifications";
 
 #[derive(Default, Deserialize)]
 struct MediaPreviewIn {
@@ -112,14 +115,18 @@ fn room_media_previews_content(
     content
 }
 
+fn stored_object(stored: Option<Value>) -> Map<String, Value> {
+    match stored {
+        Some(Value::Object(map)) => map,
+        _ => Map::new(),
+    }
+}
+
 pub(crate) fn media_preview_content(
     stored: Option<Value>,
     update: MediaPreviewConfigView,
 ) -> Value {
-    let mut content = match stored {
-        Some(Value::Object(map)) => map,
-        _ => Map::new(),
-    };
+    let mut content = stored_object(stored);
     if let Some(previews) = update.media_previews {
         let value = match previews {
             MediaPreviewsView::On => "on",
@@ -153,6 +160,20 @@ pub(crate) fn dismissed_invites(content: Option<&Value>) -> Vec<OwnedRoomId> {
         .room_ids
 }
 
+/// From the synced copy, for reads too frequent to fetch the server each time.
+pub(crate) async fn synced_dm_spaces(
+    client: &matrix_sdk::Client,
+) -> BTreeMap<OwnedRoomId, Vec<OwnedRoomId>> {
+    let content = client
+        .account()
+        .account_data_raw(DM_SPACES_EVENT.into())
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| raw.deserialize_as::<Value>().ok());
+    dm_spaces(content.as_ref())
+}
+
 /// Direct chats placed in spaces only for this account, keyed by chat.
 pub(crate) fn dm_spaces(content: Option<&Value>) -> BTreeMap<OwnedRoomId, Vec<OwnedRoomId>> {
     let Some(Value::Object(rooms)) = content.and_then(|content| content.get("rooms")) else {
@@ -183,13 +204,58 @@ fn dm_spaces_content(
     } else {
         links.insert(room_id, space_ids);
     }
-    let mut content = match stored {
-        Some(Value::Object(map)) => map,
-        _ => Map::new(),
-    };
+    let mut content = stored_object(stored);
     content.insert(
         "rooms".to_owned(),
         serde_json::to_value(links).unwrap_or_default(),
+    );
+    Value::Object(content)
+}
+
+/// `exempt` rooms keep the account default instead of their space's mode.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct SpaceNotifications {
+    pub(crate) modes: BTreeMap<OwnedRoomId, NotificationModeView>,
+    pub(crate) exempt: BTreeSet<OwnedRoomId>,
+}
+
+pub(crate) fn space_notifications(content: Option<&Value>) -> SpaceNotifications {
+    let modes = match content.and_then(|content| content.get("spaces")) {
+        Some(Value::Object(spaces)) => spaces
+            .iter()
+            .filter_map(|(space_id, mode)| {
+                Some((
+                    OwnedRoomId::try_from(space_id.as_str()).ok()?,
+                    NotificationModeView::deserialize(mode).ok()?,
+                ))
+            })
+            .collect(),
+        _ => BTreeMap::new(),
+    };
+    let exempt = match content.and_then(|content| content.get("exempt")) {
+        Some(Value::Array(rooms)) => rooms
+            .iter()
+            .filter_map(|room| OwnedRoomId::try_from(room.as_str()?).ok())
+            .collect(),
+        _ => BTreeSet::new(),
+    };
+    SpaceNotifications { modes, exempt }
+}
+
+fn space_notifications_content(
+    stored: Option<Value>,
+    update: impl FnOnce(&mut SpaceNotifications),
+) -> Value {
+    let mut notifications = space_notifications(stored.as_ref());
+    update(&mut notifications);
+    let mut content = stored_object(stored);
+    content.insert(
+        "spaces".to_owned(),
+        serde_json::to_value(notifications.modes).unwrap_or_default(),
+    );
+    content.insert(
+        "exempt".to_owned(),
+        serde_json::to_value(notifications.exempt).unwrap_or_default(),
     );
     Value::Object(content)
 }
@@ -293,19 +359,12 @@ impl Core {
         ))
     }
 
-    /// From the synced copy, for reads too frequent to fetch the server each time.
     pub(crate) async fn synced_dm_spaces_of(
         client: &matrix_sdk::Client,
         room_id: &matrix_sdk::ruma::RoomId,
     ) -> Vec<OwnedRoomId> {
-        let content = client
-            .account()
-            .account_data_raw(DM_SPACES_EVENT.into())
+        synced_dm_spaces(client)
             .await
-            .ok()
-            .flatten()
-            .and_then(|raw| raw.deserialize_as::<Value>().ok());
-        dm_spaces(content.as_ref())
             .remove(room_id)
             .unwrap_or_default()
     }
@@ -323,6 +382,28 @@ impl Core {
         );
         self.set_account_data(DM_SPACES_EVENT, &content).await?;
         Ok(dm_spaces(Some(&content)))
+    }
+
+    pub(crate) async fn space_notifications(&self) -> Result<SpaceNotifications, RpcError> {
+        Ok(space_notifications(
+            self.account_document(SPACE_NOTIFICATIONS_EVENT)
+                .await?
+                .as_ref(),
+        ))
+    }
+
+    pub(crate) async fn update_space_notifications(
+        &self,
+        update: impl FnOnce(&mut SpaceNotifications),
+    ) -> Result<SpaceNotifications, RpcError> {
+        let _guard = self.account_data_lock.lock().await;
+        let content = space_notifications_content(
+            self.account_document(SPACE_NOTIFICATIONS_EVENT).await?,
+            update,
+        );
+        self.set_account_data(SPACE_NOTIFICATIONS_EVENT, &content)
+            .await?;
+        Ok(space_notifications(Some(&content)))
     }
 
     pub(crate) async fn dismissed_invites(&self) -> Result<Vec<OwnedRoomId>, RpcError> {
@@ -356,9 +437,46 @@ mod tests {
 
     use super::{
         dismissed_invites, dm_spaces, dm_spaces_content, media_preview_config,
-        media_preview_content, room_media_previews_content,
+        media_preview_content, room_media_previews_content, space_notifications,
+        space_notifications_content,
     };
-    use crate::protocol::{InviteAvatarsView, MediaPreviewConfigView, MediaPreviewsView};
+    use crate::protocol::{
+        InviteAvatarsView, MediaPreviewConfigView, MediaPreviewsView, NotificationModeView,
+    };
+
+    #[test]
+    fn a_space_mode_and_an_exempt_room_are_stored_and_cleared() {
+        let stored = json!({ "spaces": { "!old:a.org": "all", "!bad:a.org": "loud" }, "kept": 1 });
+        let space = matrix_sdk::ruma::owned_room_id!("!space:a.org");
+        let room = matrix_sdk::ruma::owned_room_id!("!room:a.org");
+
+        let set = space_notifications_content(Some(stored), |notifications| {
+            notifications
+                .modes
+                .insert(space.clone(), NotificationModeView::Mute);
+            notifications.exempt.insert(room.clone());
+        });
+        assert_eq!(
+            set,
+            json!({
+                "spaces": { "!old:a.org": "all", "!space:a.org": "mute" },
+                "exempt": ["!room:a.org"],
+                "kept": 1
+            })
+        );
+        let read = space_notifications(Some(&set));
+        assert_eq!(read.modes.get(&space), Some(&NotificationModeView::Mute));
+        assert!(read.exempt.contains(&room));
+
+        let cleared = space_notifications_content(Some(set), |notifications| {
+            notifications.modes.remove(&space);
+            notifications.exempt.remove(&room);
+        });
+        assert_eq!(
+            cleared,
+            json!({ "spaces": { "!old:a.org": "all" }, "exempt": [], "kept": 1 })
+        );
+    }
 
     #[test]
     fn a_dm_is_linked_to_spaces_and_unlinked_when_none_are_left() {

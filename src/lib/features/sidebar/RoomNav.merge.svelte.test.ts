@@ -9,6 +9,7 @@ import type {
   NotificationSettingsView,
   RoomListItemView,
   RoomPermissionsView,
+  RoomSectionView,
 } from '#src/generated/protocol';
 
 import { mergeUnread, type MergeUnreadSource } from '#lib/rooms/merge-unread.js';
@@ -17,13 +18,41 @@ import { setPreference } from '#lib/settings/preferences.svelte.js';
 
 // The sidebar renders one row per merged conversation instead of the rows of
 // the rooms it hides, so the fixture below stands in for the room-list
-// context: `unreadForMerge`/`badgeUnreadFor` feed the merged row's summed
-// badge, `unreadFor`/`notificationsFor` the per-room counters behind them.
+// context: `section` hands back the rooms in the core's recency order,
+// `unreadForMerge`/`badgeUnreadFor` feed the merged row's summed badge,
+// `unreadFor`/`notificationsFor` the per-room counters behind them.
 const roomsFixture = vi.hoisted(() => {
   const fixture = {
     rooms: [] as RoomListItemView[],
     typingUsers: new Map<string, readonly string[]>(),
     byId: (roomId: string | null) => fixture.rooms.find((room) => room.room_id === roomId),
+    section: (key: string): RoomSectionView => {
+      const joined = fixture.rooms.filter((room) => room.state === 'joined');
+      const space = fixture.byId(key);
+      const listed =
+        key === 'direct'
+          ? joined.filter((room) => room.is_direct)
+          : joined.filter((room) =>
+              space ? space.space_children.some((edge) => edge.room_id === room.room_id) : true
+            );
+      const rooms = listed
+        .toSorted(
+          (left, right) =>
+            (right.latest_event?.timestamp ?? 0) - (left.latest_event?.timestamp ?? 0)
+        )
+        .map((room) => room.room_id);
+      return {
+        key,
+        favourites: [],
+        rooms,
+        subspaces: [],
+        calendars: [],
+        invites: [],
+        unread: { unread: 0, notifying: 0, highlight: 0, marked: false },
+        unread_rooms: [],
+        descendants: [],
+      };
+    },
     notificationOverride: () => null,
     unreadFor: (room: RoomListItemView) => roomUnread(room),
     badgeUnreadFor: (room: RoomListItemView) => roomUnread(room),
@@ -60,8 +89,6 @@ vi.mock('#lib/i18n.js', () => import('#lib/test-support/i18n.js'));
 vi.mock('#lib/rooms/room-list.svelte.js', async (importOriginal) => ({
   ...(await importOriginal<object>()),
   useRoomList: () => roomsFixture,
-  roomLabel: (room: RoomListItemView) => room.name ?? room.canonical_alias ?? room.room_id,
-  roomAvatarUrl: (room: RoomListItemView) => room.avatar_url,
 }));
 const presenceFixture = vi.hoisted(() => ({
   entry: null as { statusMessage: string | null } | null,

@@ -11,11 +11,13 @@
   import { mergePath } from '#lib/features/merge/merge-navigation.js';
   import { setNativeOpenConversation } from '#lib/platform/native-notifications.js';
   import { findRoomByPathId, useRoomList } from '#lib/rooms/room-list.svelte.js';
+  import { AppLayout } from '#lib/ui/app-layout.svelte.js';
 
   import ForumPage from './ForumPage.svelte';
 
   const core = useCoreClient();
   const roomList = useRoomList();
+  const appLayout = new AppLayout();
 
   let roomId = $derived(page.params.roomId ?? '');
   let mergeId = $derived(roomId in mergedRooms.merges ? roomId : null);
@@ -26,7 +28,7 @@
     eventTimeline || page.url.searchParams.has('event') || Boolean(page.state.notified)
   );
   let userId = $derived(core.session?.user_id ?? null);
-  let openRoomId = $derived(room?.room_id ?? null);
+  let openRoomId = $derived(appLayout.drawerCovers(page.state) ? null : (room?.room_id ?? null));
 
   // Redirects any navigation to a child room to its merge instead and sets
   // the send-target picker to that child.

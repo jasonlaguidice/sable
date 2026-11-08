@@ -15,9 +15,18 @@ declare const __SABLE_UPDATE_BASE_URL__: string;
 
 const FEEDS = { stable: 'latest', nightly: 'nightly' } as const;
 const builtChannel = app.getVersion().includes('-nightly.') ? 'nightly' : 'stable';
+const feedChannel = (channel: keyof typeof FEEDS) => (channel === 'stable' ? 'latest' : 'nightly');
 
+const bucket = () => __SABLE_UPDATE_BASE_URL__.replace(/\/+$/u, '');
+
+/** The bucket folder that holds a channel's manifests. */
 function feedUrl(channel: keyof typeof FEEDS): string {
-  return `${__SABLE_UPDATE_BASE_URL__.replace(/\/+$/u, '')}/${FEEDS[channel]}/`;
+  return `${bucket()}/${FEEDS[channel]}/`;
+}
+
+/** A channel's Linux manifest, taken from inside that channel's folder. */
+function feedManifest(channel: keyof typeof FEEDS): string {
+  return `${FEEDS[channel]}/${feedChannel(channel)}-linux.yml`;
 }
 
 export function supportsAutoUpdate(): boolean {
@@ -37,7 +46,9 @@ export function setUpdateChannel(channel: keyof typeof FEEDS): void {
   autoUpdater.setFeedURL({
     provider: 'generic',
     url: feedUrl(channel),
-    channel: channel === 'stable' ? 'latest' : 'nightly',
+    channel: feedChannel(channel),
+    // Differential downloads ask for one byte range per request.
+    useMultipleRangeRequest: false,
   });
   // Moving from nightly to an older stable is a downgrade to the updater.
   autoUpdater.allowDowngrade = channel !== builtChannel;
@@ -53,6 +64,14 @@ export function registerUpdater(isAppFrame: IsAppFrame): void {
     const result = await autoUpdater.checkForUpdates();
     if (!result?.isUpdateAvailable) return null;
     return { version: result.updateInfo.version, notes: notesOf(result.updateInfo) };
+  });
+
+  ipcMain.handle('sable-update-latest-version', async (event) => {
+    if (enabled || !app.isPackaged || !isAppFrame(event.senderFrame)) return null;
+    const feed = `${bucket()}/${feedManifest(builtChannel)}`;
+    const response = await fetch(feed, { cache: 'no-store' });
+    if (!response.ok) throw new Error(`Update feed request failed: ${String(response.status)}`);
+    return /^version:\s*(\S+)$/m.exec(await response.text())?.[1] ?? null;
   });
 
   ipcMain.handle('sable-update-download', async (event) => {

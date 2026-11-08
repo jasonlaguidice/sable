@@ -3,17 +3,24 @@ use std::sync::Arc;
 
 use matrix_sdk::RoomMemberships;
 
+use matrix_sdk::ruma::events::room::join_rules::JoinRule;
 use matrix_sdk::ruma::events::room::member::{MembershipState, RoomMemberEventContent};
 use matrix_sdk::ruma::events::room::power_levels::{RoomPowerLevels, RoomPowerLevelsEventContent};
 use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId};
 use serde::{Deserialize, Serialize};
 
 use super::Handler;
-use crate::protocol::{RpcError, FieldEdit, MemberLookView, MemberView, MembershipView, PowerLevelLocation, PowerLevelTagView, PowerLevelTagsView, PronounView, RoomPermissionsView, RoomPowerLevelsView};
+use crate::protocol::{
+    FieldEdit, JoinRequestRoomView, MemberLookView, MemberView, MembershipView, PowerLevelLocation,
+    PowerLevelTagView, PowerLevelTagsView, PronounView, RoomPermissionsView, RoomPowerLevelsView,
+    RpcError,
+};
 use crate::{Core, ResultExt, view};
 
 domain! {
     list,
+    join_requests,
+    member,
     permissions,
     power_levels,
     set_power_level,
@@ -38,6 +45,29 @@ fn tags_ok(tags: PowerLevelTagsView) -> PowerLevelTagsOk {
     tags.into_iter()
         .map(|(level, tag)| (level.to_string(), tag))
         .collect()
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
+pub struct MemberParams {
+    #[cfg_attr(feature = "typegen", specta(type = String))]
+    pub room_id: OwnedRoomId,
+    #[cfg_attr(feature = "typegen", specta(type = String))]
+    pub user_id: OwnedUserId,
+}
+
+impl Handler for MemberParams {
+    /// `null` when the user has no member event in the room.
+    type Ok = Option<MemberView>;
+
+    async fn run(self, core: &Arc<Core>) -> Result<Option<MemberView>, RpcError> {
+        let room = core.room(&self.room_id).await?;
+        let member = room
+            .get_member(&self.user_id)
+            .await
+            .or_failed(core, "room_member")?;
+        Ok(member.map(|member| view::member_view(&member, &core.nicknames())))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -91,16 +121,71 @@ impl Handler for ListParams {
             None
         };
 
+        let nicknames = core.nicknames();
         Ok(members
             .iter()
             .map(|member| {
-                let mut member = view::member_view(member);
+                let mut member = view::member_view(member, &nicknames);
                 if let Some(levels) = &power_levels {
                     member.power_level = view::clamp_power_level(levels.for_user(&member.user_id));
                 }
                 member
             })
             .collect())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
+pub struct JoinRequestsParams {}
+
+#[derive(Debug, Serialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
+pub struct JoinRequestsOk {
+    pub rooms: Vec<JoinRequestRoomView>,
+    pub failed: bool,
+}
+
+impl Handler for JoinRequestsParams {
+    type Ok = JoinRequestsOk;
+
+    async fn run(self, core: &Arc<Core>) -> Result<JoinRequestsOk, RpcError> {
+        let client = core.client().await?;
+        let mut rooms = Vec::new();
+        let mut failed = false;
+        for room in client.joined_rooms() {
+            if !matches!(
+                room.join_rule(),
+                Some(JoinRule::Knock | JoinRule::KnockRestricted(_))
+            ) {
+                continue;
+            }
+            let room_id = room.room_id().to_owned();
+            let result: Result<_, RpcError> = async {
+                let permissions = core.room_permissions(&room_id).await?;
+                if !permissions.can_invite && !permissions.can_kick {
+                    return Ok(None);
+                }
+                let members = ListParams {
+                    room_id: room_id.clone(),
+                    memberships: vec![MembershipView::Knock],
+                }
+                .run(core)
+                .await?;
+                Ok((!members.is_empty()).then_some(JoinRequestRoomView {
+                    room_id,
+                    members,
+                    permissions,
+                }))
+            }
+            .await;
+            match result {
+                Ok(Some(room)) => rooms.push(room),
+                Ok(None) => {}
+                Err(_) => failed = true,
+            }
+        }
+        Ok(JoinRequestsOk { rooms, failed })
     }
 }
 

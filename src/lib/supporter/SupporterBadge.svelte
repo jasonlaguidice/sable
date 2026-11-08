@@ -3,7 +3,7 @@
   import HeartIcon from 'phosphor-svelte/lib/HeartIcon';
   import type { ClassValue } from 'svelte/elements';
 
-  import { SABLE_DONATE_URL } from '#lib/config/links.js';
+  import { donateUrl } from '#lib/deployment/links.js';
   import { graphemes } from '#lib/graphemes.js';
   import { i18n } from '#lib/i18n.js';
   import { overlayLayer } from '#lib/ui/overlay-layer.js';
@@ -44,6 +44,7 @@
   let selected = $derived(supporterAppearance(appearance));
   let { variant, color, colors, customCardColors, cardColor, buttonColor } = $derived(selected);
   const id = $props.id();
+  let donateHref = $derived(donateUrl());
   let open = $state(false);
   let donorName = $derived.by(() => {
     let shortened = '';
@@ -202,36 +203,38 @@
       trapFocus={false}
       role="dialog"
       aria-labelledby={`${id}-heading`}
-      aria-describedby={`${id}-description`}
+      aria-describedby={donateHref ? `${id}-description` : undefined}
     >
       <div class="supporter-card-art" aria-hidden="true">
         <SupporterMark {...selected} />
       </div>
       <h2 id={`${id}-heading`}>{label}</h2>
-      <p id={`${id}-description`}>
-        {i18n.t(
-          isOwnBadge
-            ? 'supporter.badgeOwnDescription'
-            : donated
-              ? 'supporter.badgeDonorDescription'
-              : 'supporter.badgeDescription',
-          { name: donorName }
-        )}
-      </p>
-      <LinkButton
-        href={SABLE_DONATE_URL}
-        target="_blank"
-        rel="noopener noreferrer"
-        block
-        class="supporter-card-donate"
-        onclick={() => (open = false)}
-      >
-        <HeartIcon aria-hidden="true" weight="fill" />
-        {i18n.t(donated ? 'common.supportSable' : 'supporter.badgeDonate')}
-      </LinkButton>
-      <small class="supporter-card-hint"
-        >{i18n.t(donated ? 'supporter.badgeDonorHint' : 'supporter.badgeHint')}</small
-      >
+      {#if donateHref}
+        <p id={`${id}-description`}>
+          {i18n.t(
+            isOwnBadge
+              ? 'supporter.badgeOwnDescription'
+              : donated
+                ? 'supporter.badgeDonorDescription'
+                : 'supporter.badgeDescription',
+            { name: donorName }
+          )}
+        </p>
+        <LinkButton
+          href={donateHref}
+          target="_blank"
+          rel="noopener noreferrer"
+          block
+          class="supporter-card-donate"
+          onclick={() => (open = false)}
+        >
+          <HeartIcon aria-hidden="true" weight="fill" />
+          {i18n.t(donated ? 'common.supportSable' : 'supporter.badgeDonate')}
+        </LinkButton>
+        <small class="supporter-card-hint"
+          >{i18n.t(donated ? 'supporter.badgeDonorHint' : 'supporter.badgeHint')}</small
+        >
+      {/if}
     </Popover.Content>
   </Popover.Portal>
 </Popover.Root>

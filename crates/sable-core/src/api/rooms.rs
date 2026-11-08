@@ -125,8 +125,8 @@ impl Handler for OpenParams {
 
     async fn run(self, core: &Arc<Core>) -> Result<RoomOpenView, RpcError> {
         let room_id = self.room_id;
-        let (permissions, power_level_tags, widgets, pinned_event_ids) = futures_util::join!(
-            core.room_permissions(&room_id),
+        let (access, power_level_tags, widgets, pinned_event_ids) = futures_util::join!(
+            core.room_access(&room_id),
             core.room_state_event_content(
                 room_id.clone(),
                 power_levels::TAGS_EVENT.to_owned(),
@@ -143,8 +143,10 @@ impl Handler for OpenParams {
             .await
             .ok()
             .and_then(|room| view::predecessor(&room));
+        let (permissions, power_levels) = access?;
         Ok(RoomOpenView {
-            permissions: permissions?,
+            permissions,
+            power_levels,
             power_level_tags: power_levels::parse_tags(
                 power_level_tags
                     .unwrap_or_else(|error| {
@@ -178,7 +180,8 @@ impl Handler for ListItemParams {
 
     async fn run(self, core: &Arc<Core>) -> Result<RoomListItemView, RpcError> {
         let room = core.room(&self.room_id).await?;
-        Ok(view::listless_room_list_item(room, &core.push_rules().await?.snapshot().await).await)
+        let rules = core.push_rules().await?.snapshot().await;
+        Ok(view::listless_room_list_item(room, &rules, &core.nicknames()).await)
     }
 }
 
@@ -464,13 +467,19 @@ pub struct CreateDmParams {
     pub user_id: OwnedUserId,
     #[serde(default)]
     pub encrypted: Option<bool>,
+    /// Whether a DM created because none matched is encrypted, when `encrypted` leaves it open.
+    pub encrypt_new: bool,
 }
 
 impl Handler for CreateDmParams {
     type Ok = String;
 
     async fn run(self, core: &Arc<Core>) -> Result<String, RpcError> {
-        let Self { user_id, encrypted } = self;
+        let Self {
+            user_id,
+            encrypted,
+            encrypt_new,
+        } = self;
         let client = core.client().await?;
         let existing = client.get_dm_rooms(&user_id).find(|room| {
             !room.is_tombstoned()
@@ -478,7 +487,7 @@ impl Handler for CreateDmParams {
         });
         let room = match existing {
             Some(room) => room,
-            None if encrypted == Some(false) => {
+            None if encrypted == Some(false) || (encrypted.is_none() && !encrypt_new) => {
                 let mut request = create_room::v3::Request::new();
                 request.invite = vec![user_id];
                 request.is_direct = true;
@@ -771,10 +780,11 @@ impl Handler for ReplacedRoomsParams {
     async fn run(self, core: &Arc<Core>) -> Result<Vec<RoomListItemView>, RpcError> {
         let client = core.client().await?;
         let rules = core.push_rules().await?.snapshot().await;
+        let nicknames = core.nicknames();
         let mut rooms = Vec::new();
         for room in client.joined_rooms() {
             if room.is_tombstoned() {
-                rooms.push(view::listless_room_list_item(room, &rules).await);
+                rooms.push(view::listless_room_list_item(room, &rules, &nicknames).await);
             }
         }
         Ok(rooms)

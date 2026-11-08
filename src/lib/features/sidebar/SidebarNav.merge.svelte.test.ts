@@ -4,7 +4,12 @@ import { render, screen } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, expect, onTestFinished, test, vi } from 'vitest';
 
-import type { RoomListItemView } from '#src/generated/protocol';
+import type {
+  CoreEvent,
+  RoomListItemView,
+  RoomSectionView,
+  RoomUnreadView,
+} from '#src/generated/protocol';
 
 // The rail builds its hrefs with `resolve`, so the mock has to substitute the
 // `[roomId]` segment the way the router does.
@@ -59,6 +64,7 @@ import SidebarNav from './SidebarNavHarness.test.svelte';
 import { RoomList } from '#lib/rooms/room-list.svelte.js';
 import type { CoreClient } from '#lib/core/client.svelte.js';
 import { withCounts } from '#lib/rooms/summary-fixtures.js';
+import { badgeView, sectionsUpdate, sectionView } from '#lib/test-support/room-sections.js';
 import { mergedRooms } from '#lib/rooms/merged-rooms.svelte.js';
 
 beforeEach(() => {
@@ -103,10 +109,54 @@ function dm(roomId: string, name: string, unread: number, timestamp: number): Ro
   });
 }
 
+// The sections the core would build from `rooms`: recency order, with the
+// rooms that have unread listed in `unread_rooms` and summed into `unread`.
+function coreSections(rooms: readonly RoomListItemView[]) {
+  const ordered = rooms.toSorted(
+    (left, right) => (right.latest_event?.timestamp ?? 0) - (left.latest_event?.timestamp ?? 0)
+  );
+  const unreadRooms = (list: readonly RoomListItemView[]) =>
+    list.filter(({ counts }) => counts.unread > 0 || counts.highlight > 0 || counts.marked);
+  const section = (key: string, list: readonly RoomListItemView[]): RoomSectionView =>
+    sectionView(key, {
+      rooms: list.map((room) => room.room_id),
+      unread_rooms: unreadRooms(list).map((room) => room.room_id),
+      unread: list.reduce<RoomUnreadView>(
+        (total, { counts }) => ({
+          unread: total.unread + counts.unread,
+          notifying: total.notifying + counts.notifying,
+          highlight: total.highlight + counts.highlight,
+          marked: total.marked || counts.marked,
+        }),
+        { unread: 0, notifying: 0, highlight: 0, marked: false }
+      ),
+    });
+  return sectionsUpdate(
+    [
+      section('home', ordered),
+      section(
+        'unspaced',
+        ordered.filter((room) => !room.is_direct)
+      ),
+      section(
+        'direct',
+        ordered.filter((room) => room.is_direct)
+      ),
+    ],
+    { badges: unreadRooms(rooms).map((room) => badgeView(room.room_id, room.counts)) }
+  );
+}
+
 async function showSidebar(path: string, rooms: RoomListItemView[], mobile = true) {
+  const listeners = new Set<(event: CoreEvent) => void>();
   const core = {
     session: null,
-    subscribeEvents: () => () => {},
+    subscribeEvents: (listener: (event: CoreEvent) => void) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
     userProfile: () => Promise.reject(new Error('no profile')),
     rpc: {
       timeline: {
@@ -123,6 +173,14 @@ async function showSidebar(path: string, rooms: RoomListItemView[], mobile = tru
     fixture.roomList = null;
   });
   await roomList.start();
+  for (const listener of listeners) {
+    listener({
+      type: 'room_list_diff',
+      subscription: 1,
+      diffs: [],
+      sections: coreSections(rooms),
+    } as CoreEvent);
+  }
   visit(path);
   const instance = render(SidebarNav, { props: { mobile } });
   await tick();
@@ -159,10 +217,10 @@ test('a merge takes one rail entry, linking to the merge rather than to its chil
       `/direct/${encodeURIComponent('!c:example.org')}`,
       `/direct/${mergeId}`,
     ]);
-    const entry = screen.getByRole('link', { name: 'Bob' });
+    const entry = screen.getByRole('treeitem', { name: 'Bob' });
     expect(entry).toHaveAccessibleDescription('nav.unreadMessages:7');
-    expect(screen.queryByRole('link', { name: 'WhatsApp Bob' })).toBeNull();
-    expect(screen.queryByRole('link', { name: 'Signal Bob' })).toBeNull();
+    expect(screen.queryByRole('treeitem', { name: 'WhatsApp Bob' })).toBeNull();
+    expect(screen.queryByRole('treeitem', { name: 'Signal Bob' })).toBeNull();
   } finally {
     instance.unmount();
   }
@@ -211,9 +269,9 @@ test('a muted merge keeps its children out of the rail and adds nothing to the t
     // The merge mutes its children's unread, and the hidden children count
     // nowhere: not even in the Home total, which only carries Cleo's two.
     expect(railHrefs()).toEqual([`/direct/${encodeURIComponent('!c:example.org')}`]);
-    const direct = screen.getByRole('link', { name: 'common.directMessages' });
+    const direct = screen.getByRole('treeitem', { name: 'common.directMessages' });
     expect(direct.querySelector('.unread-badge')).toBeNull();
-    const home = screen.getByRole('link', { name: 'nav.home' });
+    const home = screen.getByRole('treeitem', { name: 'nav.home' });
     expect(home.querySelector('.unread-badge')).toBeNull();
   } finally {
     instance.unmount();

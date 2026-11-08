@@ -24,6 +24,10 @@ export function supportsAutoUpdate(): boolean {
   return updatePlatform() === 'desktop' && window.__SABLE_AUTO_UPDATE__ !== false;
 }
 
+export function supportsDesktopUpdateChecks(): boolean {
+  return supportsAutoUpdate() || electronBridge()?.platform === 'linux';
+}
+
 export function updatePlatform(): 'desktop' | 'mobile' | 'web' {
   if (electronBridge()) return 'desktop';
   if (!isTauri()) return 'web';
@@ -87,6 +91,13 @@ export async function checkForMobileUpdate(): Promise<MobileUpdate | null> {
   if (typeof version !== 'string' || typeof url !== 'string') return null;
   return isNewerVersion(version, current) ? { version, url } : null;
 }
+
+export async function checkForPackagedUpdate(): Promise<string | null> {
+  const current = import.meta.env.VITE_APP_VERSION;
+  const latest = await electronBridge()?.latestVersion();
+  return current && latest && isNewerVersion(latest, current) ? latest : null;
+}
+
 export async function checkForUpdate(): Promise<AvailableUpdate | null> {
   if (!supportsAutoUpdate()) return null;
 

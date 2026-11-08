@@ -89,6 +89,9 @@
     onSwipeMembers,
   }: TimelineItemProps = $props();
 
+  const labelId = $props.id();
+  const named = $derived(layout === 'compact' || !collapsed);
+
   const row = new TimelineRow(() => ({
     item,
     roomId,
@@ -112,6 +115,7 @@
     onCopyLink,
     onMenuOpenChange,
     onSwipeMembers,
+    onCancelSend,
   }));
 
   let defaultEmoteSize = $derived(preferences.timelineEmoteSize === 'default');
@@ -145,7 +149,7 @@
   let galleryCount = $derived(item.content.kind === 'gallery' ? item.content.items.length : 0);
   const saving = mediaProgress(row.core, () => row.actionExecutor.savingSource);
   let transfer = $derived.by(() => {
-    const onCancel = item.transaction_id ? cancelUpload : undefined;
+    const onCancel = item.transaction_id ? cancelSend : undefined;
     if (upload !== null) {
       const part = upload.total > 0 ? Math.min(1, upload.current / upload.total) : 0;
       const gallery = galleryCount > 1;
@@ -219,7 +223,7 @@
   let trailingReceiptBadge = $derived(receiptsVisible && !receiptsInline);
   let inlineReceipts = $derived(receiptsVisible && receiptsInline);
 
-  function cancelUpload(): void {
+  function cancelSend(): void {
     if (item.transaction_id) onCancelSend?.(item.transaction_id);
   }
 
@@ -229,7 +233,12 @@
 </script>
 
 {#snippet receiptSlot()}
-  <span class="receipt-slot" bind:clientWidth={receiptWidth}>
+  <span
+    class="receipt-slot"
+    bind:borderBoxSize={
+      null, (box: ResizeObserverSize[]) => (receiptWidth = box[0]?.inlineSize ?? 0)
+    }
+  >
     <ReadReceiptStack
       readers={receiptReaders}
       timestamps={item.read_timestamps}
@@ -295,7 +304,7 @@
       {...row.actions}
     />
   {/if}
-  {#if !row.actionable && editable && item.transaction_id && row.engagement.engaged}
+  {#if !row.actionable && !row.canCancelSend && editable && item.transaction_id && row.engagement.engaged}
     <MessageActions {roomId} onEdit={row.actions.onEdit} />
   {/if}
 {/snippet}
@@ -330,7 +339,7 @@
     {/if}
     <div class="message-content">
       {#if !collapsed && layout !== 'compact'}
-        <header>
+        <header id={`${labelId}-head`}>
           <Skeleton class="sender placeholder-name" />
           <div class="message-details">
             <time><Skeleton class="placeholder-time" /></time>
@@ -364,6 +373,8 @@
       },
     ]}
     data-selected={selected ? 'true' : undefined}
+    aria-labelledby={named ? `${labelId}-head` : undefined}
+    aria-describedby={`${labelId}-body`}
     style:--pmp-on-light={nameColorOnLight(sender.tint?.color_on_light) ?? undefined}
     style:--pmp-on-dark={nameColorOnDark(sender.tint?.color_on_dark) ?? undefined}
     style:--sender-name-color={row.senderColors.nameColor}
@@ -409,7 +420,7 @@
       style:--receipt-reserve={trailingReceiptBadge ? `${String(receiptWidth)}px` : undefined}
     >
       {#if layout === 'compact'}
-        <div class="compact-gutter">
+        <div class="compact-gutter" id={`${labelId}-head`}>
           {@render messageTime(formatTime)}
           {#if sourceBadge}
             <MessageSourceIndicator badge={sourceBadge} />
@@ -486,7 +497,7 @@
           </div>
         </header>
       {/if}
-      <div class="message-main">
+      <div class="message-main" id={`${labelId}-body`}>
         {#if layout === 'compact' || collapsed}
           {@render actions()}
         {/if}
@@ -748,6 +759,11 @@
     background: var(--surface-container-active);
     border-radius: var(--radius);
     box-shadow: inset 0 0 0 var(--border-width) var(--surface-container-line);
+  }
+
+  .message:focus-visible {
+    outline: var(--focus-ring-width) solid var(--focus-ring);
+    outline-offset: calc(-1 * var(--focus-ring-offset));
   }
 
   .message:has(:focus-visible):not([data-selected='true'], :has(.reply-preview:focus-visible)) {

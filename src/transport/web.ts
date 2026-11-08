@@ -1,10 +1,11 @@
 import * as Sentry from '@sentry/sveltekit';
 
 import type { CoreEvent } from '#src/generated/protocol';
-import type { WorkerMessage, WorkerRequest } from '#src/worker/protocol';
+import type { WasmDebugImage, WorkerMessage, WorkerRequest } from '#src/worker/protocol';
 import wasmVersion from '#src/generated/wasm/sable_wasm_version.js';
 import coreWorkerUrl from '../worker/core.worker.ts?sharedworker&url';
 import { CoreError, type Transport } from './index';
+import { applyWasmDebugImage } from './wasm-debug';
 import { on } from 'svelte/events';
 import { recordDebugLog } from '../lib/observability/debug-log.svelte.js';
 import {
@@ -44,9 +45,11 @@ function reportCoreError(line: string, onStorageFailure: () => void): void {
     return;
   }
   const fingerprint = wasmErrorFingerprint(line);
-  if (fingerprint === '' || reportedCoreErrors.has(fingerprint)) return;
-  reportedCoreErrors.add(fingerprint);
-  Sentry.captureException(Object.assign(new Error(wasmErrorTitle(line)), { name: 'CoreLog' }), {
+  const title = wasmErrorTitle(line);
+  const seen = isReportableCoreWarning(line) ? title : fingerprint;
+  if (fingerprint === '' || reportedCoreErrors.has(seen)) return;
+  reportedCoreErrors.add(seen);
+  Sentry.captureException(Object.assign(new Error(title), { name: 'CoreLog' }), {
     level: storage ? 'warning' : 'error',
     fingerprint: ['wasm-core-error', fingerprint],
     tags: { source: 'wasm-core' },
@@ -251,14 +254,14 @@ export function createWebTransport(open: () => CoreConnection = openSharedWorker
     }
   }
 
-  function handleCrash(message: string, stack?: string): void {
-    // A Rust panic crosses as a string and carries this file's stack; a worker
-    // JS failure brings its own. The fingerprint groups on the message.
+  function handleCrash(message: string, stack?: string, wasm?: WasmDebugImage): void {
+    // Rust panics differ only in their stack, so the fingerprint groups on the message.
     const error = new Error(message);
     if (stack) error.stack = stack;
-    Sentry.captureException(error, {
-      fingerprint: ['wasm-core-crash', message],
-      tags: { source: 'wasm-core' },
+    Sentry.captureException(error, (scope) => {
+      scope.setFingerprint(['wasm-core-crash', message]).setTag('source', 'wasm-core');
+      if (wasm) scope.addEventProcessor((event) => applyWasmDebugImage(event, wasm));
+      return scope;
     });
     console.error('[sable transport] core panicked', error);
     worker?.retire();
@@ -306,6 +309,14 @@ export function createWebTransport(open: () => CoreConnection = openSharedWorker
         return;
       }
 
+      if ('span' in data) {
+        const { name, startMs, durationMs } = data.span;
+        Sentry.startInactiveSpan({ name, op: 'core.task', startTime: startMs / 1_000 }).end(
+          (startMs + durationMs) / 1_000
+        );
+        return;
+      }
+
       if ('logs' in data) {
         for (const line of data.logs) {
           const level = wasmLogLevel(line);
@@ -323,7 +334,7 @@ export function createWebTransport(open: () => CoreConnection = openSharedWorker
       }
 
       if ('panic' in data) {
-        handleCrash(data.panic.message, data.panic.stack);
+        handleCrash(data.panic.message, data.panic.stack, data.panic.wasm);
         return;
       }
 
@@ -451,7 +462,9 @@ export function createWebTransport(open: () => CoreConnection = openSharedWorker
 
   return {
     call(method, params) {
-      return request<unknown>((id) => ({ id, call: { method, params } }));
+      return Sentry.startSpan({ name: method, op: 'rpc.core' }, () =>
+        request<unknown>((id) => ({ id, call: { method, params } }))
+      );
     },
 
     fetchMedia(source, width, height, background = false) {

@@ -40,7 +40,6 @@ import { isMediaCaptionContent } from '#lib/features/room/messages/media-caption
 import { previewableLinks, previewWhitelistEntry } from '#lib/features/room/media/link-preview.js';
 import { previewSources, resolveUrlPreview } from '#lib/features/room/media/link-preview-cache.js';
 import { projectPersona } from '#lib/personas/persona.js';
-import { profileOverrides } from '#lib/profile/profile-overrides.svelte.js';
 import type { PersonaStore } from '#lib/personas/personas.svelte.js';
 import { outgoingPersona } from '#lib/personas/outgoing-persona.js';
 import type { RoomTimeline, TimelineSnapshot } from '#lib/rooms/timeline.svelte.js';
@@ -74,6 +73,7 @@ export type ConversationDeps = {
   spaceIds?: (roomId: string) => readonly string[];
   encrypted?: () => boolean | null;
   beforeSend?: () => Promise<void>;
+  afterSend?: (roomId: string) => void;
   threadRoot?: string | null;
 };
 
@@ -100,6 +100,7 @@ export class Conversation {
   readonly #encrypted: () => boolean | null;
   readonly #threadRoot: string | null;
   readonly #beforeSend: () => Promise<void>;
+  readonly #afterSend: (roomId: string) => void;
   /* eslint-disable-next-line svelte/prefer-svelte-reactivity */
   readonly #requestedDetails = new Set<string>();
 
@@ -123,6 +124,7 @@ export class Conversation {
     spaceIds = () => [],
     encrypted,
     beforeSend = () => Promise.resolve(),
+    afterSend = () => {},
     threadRoot = null,
   }: ConversationDeps) {
     this.#core = core;
@@ -134,6 +136,7 @@ export class Conversation {
     this.#encrypted = encrypted ?? (() => null);
     this.#threadRoot = threadRoot;
     this.#beforeSend = beforeSend;
+    this.#afterSend = afterSend;
     this.restored = readReply(this.#replyKey(), this.#accountId()) ?? null;
     this.#context = this.restored;
   }
@@ -255,6 +258,7 @@ export class Conversation {
       formatted,
       developerTools: preferences.developerTools,
       rpc: this.#core.rpc,
+      e2eePolicy: () => this.#core.e2eePolicy(),
       persona: () => this.#personaFor(targetRoomId, '', null).persona,
     });
     if (outcome.kind === 'done') {
@@ -305,6 +309,7 @@ export class Conversation {
       image_source_packs: imageSourcePacks,
       forum_title: this.#threadRoot === null && !pending?.eventId ? this.forumTitle : null,
     });
+    this.#afterSend(targetRoomId);
     this.forumTitle = '';
     this.context = null;
   };
@@ -351,6 +356,7 @@ export class Conversation {
       threadRoot: this.#threadRoot,
       persona: outgoing.persona,
     });
+    this.#afterSend(targetRoomId);
   };
 
   readonly sendGallery = async (
@@ -374,6 +380,7 @@ export class Conversation {
       silentReply: reply?.silentReply ?? options.silentReply ?? false,
       threadRoot: this.#threadRoot,
     });
+    this.#afterSend(targetRoomId);
   };
 
   readonly sendSticker = async (
@@ -630,9 +637,7 @@ export class Conversation {
     this.context = {
       kind: 'reply',
       eventId,
-      sender:
-        item.per_message_profile?.display_name ??
-        (item.sender ? profileOverrides.name(item.sender, item.sender_name ?? item.sender) : null),
+      sender: item.per_message_profile?.display_name ?? item.sender_name ?? item.sender,
       silentReply: item.sender === this.#core.session?.user_id || !preferences.mentionInReplies,
       body: version?.body ?? (replyPreviewBody(item.content) || stateEventText(item, t)),
       html: version?.html ?? (item.content.kind === 'message' ? item.content.html : null),

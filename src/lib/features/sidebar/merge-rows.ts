@@ -1,6 +1,7 @@
 import type { NotificationModeView, RoomListItemView } from '#src/generated/protocol';
 import { joinedMergeChildren, type RoomLookup } from '#lib/rooms/merge-unread.js';
 import type { MergedRoom } from '#lib/rooms/merged-rooms.svelte.js';
+import type { RoomSort } from '#lib/rooms/room-sort.js';
 import type { UnreadCount } from '#lib/rooms/unread.js';
 
 export type MergeUnreadFor = (merge: MergedRoom) => UnreadCount;
@@ -8,7 +9,7 @@ export type MergeUnreadFor = (merge: MergedRoom) => UnreadCount;
 export interface MergeRow {
   id: string;
   name: string;
-  // The primary child's live avatar_url, or null if it isn't loaded.
+  // The primary child's live display_avatar_url, or null if it isn't loaded.
   avatarUrl: string | null;
   // The primary child while it is joined. Supplies the DM secondary line
   // (topic or peer status) the same way a normal DM row's own room does.
@@ -49,7 +50,7 @@ export function buildMergeRow(
   return {
     id: merge.id,
     name: merge.name,
-    avatarUrl: primaryRoom?.avatar_url ?? null,
+    avatarUrl: primaryRoom?.display_avatar_url ?? null,
     primaryRoom,
     counts: unreadFor(merge),
     notifications: merge.notifications,
@@ -72,5 +73,64 @@ export function buildMergeRows(
 // joined.
 export function mergeRailRoom(row: MergeRow): RoomListItemView | null {
   if (!row.primaryRoom) return null;
-  return { ...row.primaryRoom, room_id: row.id, canonical_alias: null, name: row.name };
+  return {
+    ...row.primaryRoom,
+    room_id: row.id,
+    canonical_alias: null,
+    name: row.name,
+    display_name: row.name,
+  };
+}
+
+export interface MergePlacement<T> {
+  row: MergeRow;
+  item: T;
+}
+
+export interface PlacedSubject {
+  name: string;
+  timestamp: number;
+}
+
+// The core's name sort key: case and accents aside.
+function nameKey(name: string): string {
+  return name.normalize('NFD').replaceAll(/\p{M}/gu, '').toLowerCase();
+}
+
+function precedes(sort: RoomSort, left: PlacedSubject, right: PlacedSubject): boolean {
+  if (sort === 'recent') return left.timestamp > right.timestamp;
+  const [leftKey, rightKey] = [nameKey(left.name), nameKey(right.name)];
+  return sort === 'name-asc' ? leftKey < rightKey : leftKey > rightKey;
+}
+
+// Slots each merge into `ordered`, a list the core already sorted under
+// `sort`. A merge goes before the first entry it outranks: by newest child
+// timestamp for the recency sort (the order the core ranks rooms by), by the
+// merge's own name for the name sorts. An entry it ties with keeps its
+// place ahead of the merge, so a merge with no joined child, whose timestamp
+// is 0, ends up last among the entries.
+export function placeMergeRows<T>(
+  ordered: readonly T[],
+  merges: readonly MergePlacement<T>[],
+  sort: RoomSort,
+  describe: (item: T) => PlacedSubject
+): T[] {
+  const queue = merges
+    .map((merge) => ({ merge, subject: { name: merge.row.name, timestamp: merge.row.timestamp } }))
+    .sort((left, right) => {
+      if (precedes(sort, left.subject, right.subject)) return -1;
+      return precedes(sort, right.subject, left.subject) ? 1 : 0;
+    });
+  const placed: T[] = [];
+  let next = 0;
+  for (const item of ordered) {
+    const subject = describe(item);
+    while (next < queue.length && precedes(sort, queue[next].subject, subject)) {
+      placed.push(queue[next].merge.item);
+      next += 1;
+    }
+    placed.push(item);
+  }
+  for (const { merge } of queue.slice(next)) placed.push(merge.item);
+  return placed;
 }

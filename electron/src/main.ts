@@ -7,6 +7,7 @@ import {
   Menu,
   nativeImage,
   protocol,
+  powerMonitor,
   screen,
   session,
   shell,
@@ -20,7 +21,7 @@ import {
   type UtilityProcess,
   type WebFrameMain,
 } from 'electron';
-import { createReadStream, existsSync } from 'node:fs';
+import { createReadStream, existsSync, readFileSync } from 'node:fs';
 import { readFile, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -38,6 +39,7 @@ import type {
 
 import { deepLinksIn, deepLinkSchemes } from './deep-links';
 import { AuthLoopback } from './auth-loopback';
+import { CallShortcuts, validBindings } from './call-shortcuts';
 import { AuthWindows } from './auth-window';
 import { autostartAvailable, setLaunchAtLogin } from './autostart';
 import { registerContextMenu } from './context-menu';
@@ -72,6 +74,12 @@ declare const __SABLE_APP_VERSION__: string;
 ignoreBrokenPipes([process.stdout, process.stderr]);
 
 const IDENTIFIER = process.env.SABLE_IDENTIFIER ?? __SABLE_IDENTIFIER__;
+const callShortcuts = new CallShortcuts((event) => {
+  if (mainWindow && !mainWindow.isDestroyed())
+    mainWindow.webContents.send('sable-call-shortcut', event);
+});
+let desktopAppId: string | undefined;
+let accessibilityPrompted = false;
 const SCHEME = 'sable-app';
 const DEEP_LINK_SCHEMES = deepLinkSchemes(IDENTIFIER);
 const APP_ORIGIN = `${SCHEME}://app`;
@@ -135,8 +143,11 @@ function setFeatures(enable: string[], disable: string[]): void {
 if (!settings.hardwareAcceleration) app.disableHardwareAcceleration();
 // In Flatpak a denied camera portal request leaves enumerateDevices() pending forever.
 const enabledFeatures = isLinux && !process.env.FLATPAK_ID ? ['WebRtcPipeWireCamera'] : [];
-if (settings.hardwareAcceleration && settings.hardwareVideoAcceleration) {
-  enabledFeatures.push('AcceleratedVideoEncoder', 'AcceleratedVideoDecoder');
+if (settings.hardwareAcceleration && settings.hardwareVideoEncode) {
+  enabledFeatures.push('AcceleratedVideoEncoder');
+}
+if (settings.hardwareAcceleration && settings.hardwareVideoDecode) {
+  enabledFeatures.push('AcceleratedVideoDecoder');
   if (isLinux) {
     enabledFeatures.push('AcceleratedVideoDecodeLinuxGL', 'AcceleratedVideoDecodeLinuxZeroCopyGL');
   }
@@ -207,6 +218,7 @@ async function serveApp(request: Request): Promise<Response> {
     'Content-Security-Policy': target.endsWith('.html')
       ? await pagePolicy(target)
       : cspHeader(__SABLE_CSP__),
+    'Document-Policy': 'js-profiling',
   });
   // Not `net.fetch`: one network loader per module exhausts Chromium's pool on first load.
   return new Response(Readable.toWeb(createReadStream(target)) as ReadableStream, { headers });
@@ -385,14 +397,24 @@ function startCore(): UtilityProcess {
     if (typeof message !== 'object' || message === null || !('keyringUnavailable' in message))
       return;
     quitting = true;
-    dialog.showErrorBox(
-      'No system keyring',
-      'Sable keeps your login and message keys in the system keyring, and none is available.\n\n' +
+    const choice = dialog.showMessageBoxSync({
+      type: 'error',
+      message: 'No system keyring',
+      detail:
+        'Sable keeps your login and message keys in the system keyring, and none is available.\n\n' +
         'On Linux, install and unlock a Secret Service provider such as GNOME Keyring or KWallet, ' +
-        'then start Sable again, or start it with --password-store=basic to keep them in files.\n\n' +
-        String(message.keyringUnavailable)
-    );
-    app.exit(1);
+        'then start Sable again. Or keep the keys in files readable only by your user, and sign in again.\n\n' +
+        String(message.keyringUnavailable),
+      buttons: ['Keep keys in files', 'Quit'],
+      defaultId: 1,
+      cancelId: 1,
+    });
+    if (choice !== 0) {
+      app.exit(1);
+      return;
+    }
+    app.relaunch({ args: [...process.argv.slice(1), '--password-store=basic'] });
+    app.exit(0);
   });
 
   child.stdout?.on('data', (chunk: Buffer) => {
@@ -478,6 +500,36 @@ ipcMain.handle('sable-clear-web-caches', async (event) => {
 
 ipcMain.handle('sable-data-dir', (event) => (isAppFrame(event.senderFrame) ? dataDir : null));
 
+ipcMain.handle('sable-gpu-video-status', (event) => {
+  if (!isAppFrame(event.senderFrame)) return null;
+  const status = app.getGPUFeatureStatus();
+  return { encode: status.video_encode, decode: status.video_decode };
+});
+
+ipcMain.handle('sable-call-shortcuts', (event, bindings: unknown) => {
+  if (
+    !isAppFrame(event.senderFrame) ||
+    event.sender !== mainWindow?.webContents ||
+    !validBindings(bindings)
+  )
+    return;
+  desktopAppId ??= (
+    JSON.parse(readFileSync(join(app.getAppPath(), 'package.json'), 'utf8')) as {
+      desktopName: string;
+    }
+  ).desktopName.replace(/\.desktop$/, '');
+  callShortcuts.setFocused(mainWindow.isFocused());
+  callShortcuts.configure(bindings, process.platform, isWayland, desktopAppId);
+  if (
+    process.platform === 'darwin' &&
+    callShortcuts.backend === 'exclusive' &&
+    !accessibilityPrompted
+  ) {
+    accessibilityPrompted = true;
+    systemPreferences.isTrustedAccessibilityClient(true);
+  }
+});
+
 ipcMain.handle('sable-apply-window-settings', (event, value: unknown) => {
   if (!isAppFrame(event.senderFrame)) return null;
   desktopWindowSettings = sanitizeDesktopWindowSettings(value);
@@ -558,10 +610,15 @@ function createWindow(): BrowserWindow {
   });
   window.on('focus', () => {
     window.flashFrame(false);
+    if (mainWindow === window) callShortcuts.setFocused(true);
+  });
+  window.on('blur', () => {
+    if (mainWindow === window) callShortcuts.setFocused(false);
   });
   window.on('closed', () => {
     if (mainWindow !== window) return;
     screenAudio.stop();
+    callShortcuts.stop();
     mainWindow = null;
     pageListening = false;
   });
@@ -618,9 +675,11 @@ function createWindow(): BrowserWindow {
     pageListening = false;
     cancelPicks();
     screenAudio.stop();
+    callShortcuts.stop();
   });
   window.webContents.on('render-process-gone', (_event, details) => {
     screenAudio.stop();
+    callShortcuts.stop();
     if (details.reason === 'clean-exit' || quitting) return;
     const now = Date.now();
     if (now - lastCrashReload < CRASH_RELOAD_INTERVAL_MS) return;
@@ -852,6 +911,7 @@ if (!app.requestSingleInstanceLock()) {
   app.on('before-quit', (event) => {
     if (!quitting) {
       quitting = true;
+      callShortcuts.stop();
       screenAudio.stop();
       if (mainWindow && !mainWindow.isDestroyed()) rememberWindowState(mainWindow);
       persistWindowState();
@@ -872,6 +932,12 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   void app.whenReady().then(() => {
+    powerMonitor.on('suspend', () => {
+      callShortcuts.releaseAll();
+    });
+    powerMonitor.on('lock-screen', () => {
+      callShortcuts.releaseAll();
+    });
     registerDeepLinks();
     desktopTray.update(desktopWindowSettings.showSystemTrayIcon);
     core = startCore();

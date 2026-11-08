@@ -6,6 +6,8 @@
 import { version } from '$app/env';
 import { resolve } from '$app/paths';
 
+import { runtimeConfig } from '#lib/config/runtime-config.js';
+import { DEFAULT_APP_NAME } from '#lib/deployment/default-app-name.js';
 import favicon from '#lib/assets/favicon.png';
 import { alertCooling } from '#lib/features/notifications/alert-cooldown.js';
 import { notificationPermalink } from '#lib/features/notifications/notification-link.js';
@@ -55,8 +57,26 @@ const worker = globalThis.self as unknown as ServiceWorkerGlobalScope;
 // A worker from an older deploy must not depend on assets the next deploy removed.
 const MODEL_CACHE = `sable-model-${version}`;
 
+function supportsModelCache(): boolean {
+  return worker.location.protocol === 'https:' || worker.location.protocol === 'http:';
+}
+
+// The SPA fallback answers a missing asset with index.html and a 200, which cache.add would store as the model.
+async function fetchModel(): Promise<Response> {
+  const response = await fetch(modelWasm);
+  if (!response.ok || response.headers.get('content-type')?.includes('text/html')) {
+    throw new Error(`model wasm unavailable: ${String(response.status)}`);
+  }
+  return response;
+}
+
 worker.addEventListener('install', (event) => {
-  event.waitUntil(caches.open(MODEL_CACHE).then((cache) => cache.add(modelWasm)));
+  if (!supportsModelCache()) return;
+  event.waitUntil(
+    Promise.all([caches.open(MODEL_CACHE), fetchModel()]).then(([cache, response]) =>
+      cache.put(modelWasm, response)
+    )
+  );
 });
 
 worker.addEventListener('activate', (event) => {
@@ -74,7 +94,13 @@ worker.addEventListener('activate', (event) => {
 });
 
 async function cachedModel(): Promise<Response> {
-  return (await caches.match(modelWasm, { cacheName: MODEL_CACHE })) ?? fetch(modelWasm);
+  if (!supportsModelCache()) return fetchModel();
+  const cached = await caches.match(modelWasm, { cacheName: MODEL_CACHE });
+  if (cached && !cached.headers.get('content-type')?.includes('text/html')) return cached;
+  const response = await fetchModel();
+  const cache = await caches.open(MODEL_CACHE);
+  await cache.put(modelWasm, response.clone());
+  return response;
 }
 
 worker.addEventListener('error', (event) => {
@@ -100,10 +126,17 @@ worker.addEventListener('push', (event) => {
   );
 });
 
+let workerName: Promise<string> | null = null;
+
+function workerAppName(): Promise<string> {
+  workerName ??= runtimeConfig().then((config) => config.branding.appName ?? DEFAULT_APP_NAME);
+  return workerName;
+}
+
 /** Safari revokes the subscription of a push that shows nothing. */
 async function showFallback(): Promise<void> {
   await record('FALLBACK_SHOWN');
-  await worker.registration.showNotification('Sable', {
+  await worker.registration.showNotification(await workerAppName(), {
     body: 'New message',
     tag: 'sable-fallback',
     icon: favicon,

@@ -380,10 +380,6 @@ jobs:
         env:
           PLATFORM: ${{ matrix.platform }}
         run: pnpm --dir electron package "$PLATFORM"
-      - name: Upload main process source maps
-        if: ${{ env.SENTRY_ENABLED == 'true' }}
-        shell: bash
-        run: node scripts/ci/upload-sentry-sourcemaps.mjs electron/dist app:///dist
       - name: Publish Electron bundles and update metadata
         shell: bash
         run: node electron/publish-updates.mjs
@@ -449,7 +445,7 @@ jobs:
           path: .
       - name: Drop assets the native app never loads
         shell: bash
-        run: rm -rf dist/deepfilternet3 dist/_app/immutable/workers
+        run: rm -rf dist/_app/immutable/workers
       - name: Set up app
         uses: ./.github/actions/setup
         with:
@@ -672,9 +668,6 @@ jobs:
       - name: Remove the signing keychain
         if: ${{ always() && env.APPLE_CERTIFICATE != '' }}
         run: security delete-keychain "$CSC_KEYCHAIN" || true
-      - name: Upload main process source maps
-        if: ${{ env.SENTRY_ENABLED == 'true' }}
-        run: node scripts/ci/upload-sentry-sourcemaps.mjs electron/dist app:///dist
       - name: Publish Electron bundles and update metadata
         run: node electron/publish-updates.mjs
   # The bucket serves only the current version of each channel; older version

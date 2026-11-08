@@ -4,6 +4,7 @@
 
 <script lang="ts">
   import { matchesAppLayout } from '#lib/ui/app-layout.svelte.js';
+  import { mediaEvents } from '#lib/ui/media-events.js';
   import { Dialog } from 'bits-ui';
   import { SvelteMap } from 'svelte/reactivity';
   import { flushSync, onDestroy, tick, untrack } from 'svelte';
@@ -599,7 +600,10 @@
   function endPan(event: PointerEvent): void {
     if (backdropPress?.pointerId === event.pointerId) {
       backdropPress = null;
-      if (event.type === 'pointerup' && event.target === stageEl) onClose();
+      if (event.type === 'pointerup' && event.target === stageEl) {
+        onClose();
+        return;
+      }
     }
     if (lens?.pointerId === event.pointerId) lens = null;
     if (!isImage) return;
@@ -898,7 +902,7 @@
                 draggable="false"
                 style:opacity={imageReady ? undefined : 0}
                 style:transform={`translate(${String(pan.x + swipeX)}px, ${String(pan.y + swipeY)}px) scale(${String(zoom)}) rotate(${String(rotation)}deg)`}
-                onload={onImageLoad}
+                {@attach mediaEvents({ load: onImageLoad })}
                 oncontextmenu={mouseContextMenu(openImageMenu)}
               />
               {#if lens}
