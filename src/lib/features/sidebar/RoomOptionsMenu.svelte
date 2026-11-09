@@ -41,8 +41,14 @@
     mergeHasUnread,
   } from '#lib/features/merge/merge-actions.js';
   import { mergePath } from '#lib/features/merge/merge-navigation.js';
+  import {
+    mergeNotificationMode,
+    restoreRoomModes,
+    setMergeNotificationMode,
+    type RoomModeSnapshot,
+  } from '#lib/features/merge/merge-notifications.js';
   import { copyRoomLink } from '#lib/rooms/permalink.js';
-  import { mergedRooms, type MergedRoom } from '#lib/rooms/merged-rooms.svelte.js';
+  import type { MergedRoom } from '#lib/rooms/merged-rooms.svelte.js';
   import { isQuiet, setQuiet } from '#lib/rooms/quiet-rooms.svelte.js';
   import { useRoomList } from '#lib/rooms/room-list.svelte.js';
   import { preferences, readReceiptIsPrivate } from '#lib/settings/preferences.svelte.js';
@@ -159,6 +165,30 @@
     { mode: 'mentions', label: 'room.notifyMentions' },
     { mode: 'mute', label: 'room.notifyMute' },
   ];
+
+  // `byId` is a method on the room list: every merge helper gets it through
+  // this wrapper so the lookup keeps its receiver.
+  let mergedMode = $derived(
+    merge ? mergeNotificationMode(merge, (id) => roomList.byId(id)) : undefined
+  );
+
+  function undoModes(snapshot: RoomModeSnapshot, message: string): void {
+    toasts.undoable(message, {
+      label: i18n.t('common.undo'),
+      onUndo: () => {
+        restoreRoomModes(core, snapshot).catch(report);
+      },
+    });
+  }
+
+  function applyMergeMode(target: MergedRoom, mode: NotificationModeView): void {
+    setMergeNotificationMode(core, target, (id) => roomList.byId(id), mode)
+      .then((snapshot) => {
+        if (snapshot.roomIds.length === 0) return;
+        undoModes(snapshot, i18n.t('room.mergeModeApplied', { count: snapshot.roomIds.length }));
+      })
+      .catch(report);
+  }
 
   const manageable = new SvelteSet<string>();
   let manageableRun = 0;
@@ -316,18 +346,11 @@
     void core.rpc.spaces.remove({ space_id: spaceId, room_id: room.room_id }).catch(report);
   }
 
-  // name and primary default silently to this room, editable later via
-  // the room-info panel. Navigates to the new merge to keep the user's
-  // view valid once the source room's own row disappears. async so
-  // MergeCreateDialog's apply() can await it before closing.
-  async function createMerge(childRoomIds: string[]): Promise<void> {
-    if (!room) return;
+  // Navigates to the merge MergeCreateDialog just created, to keep the user's
+  // view valid once the source room's own row disappears. async so the
+  // dialog's apply() can await it before closing.
+  async function openCreatedMerge(mergeId: string): Promise<void> {
     try {
-      const mergeId = mergedRooms.createMerge(
-        room.name ?? room.room_id,
-        [room.room_id, ...childRoomIds],
-        room.room_id
-      );
       // eslint-disable-next-line svelte/no-navigation-without-resolve -- mergePath() resolves the route itself
       await goto(mergePath(mergeId));
     } catch (error) {
@@ -590,11 +613,11 @@
         {/snippet}
         <IconContext values={{ 'aria-hidden': 'true' }}>
           {#each mergeNotificationModes as option (option.mode)}
-            {@const selected = merge.notifications === option.mode}
+            {@const selected = mergedMode === option.mode}
             <ActionMenuItem
               checked={selected}
               onSelect={() => {
-                mergedRooms.setNotifications(merge.id, option.mode);
+                applyMergeMode(merge, option.mode);
               }}
             >
               <span class="menu-check" aria-hidden="true">{selected ? '✓' : ''}</span>
@@ -628,7 +651,7 @@
     onApply={addToSpaces}
   />
 
-  <MergeCreateDialog bind:open={mergeCreateOpen} fromRoom={room} onCreate={createMerge} />
+  <MergeCreateDialog bind:open={mergeCreateOpen} fromRoom={room} onCreate={openCreatedMerge} />
 
   <RoomInviteDialog
     open={inviteOpen}

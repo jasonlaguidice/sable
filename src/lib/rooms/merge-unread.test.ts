@@ -2,10 +2,10 @@ import { expect, test } from 'vitest';
 
 import type { NotificationModeView, RoomListItemView } from '#src/generated/protocol';
 
-import { applyMergeMode, joinedMergeChildren, mergeUnread } from './merge-unread.js';
+import { joinedMergeChildren, mergeUnread } from './merge-unread.js';
 import type { Merge } from './merged-rooms.svelte.js';
 import { withCounts } from './summary-fixtures.js';
-import { roomUnread } from './unread.js';
+import { roomUnread, type RoomUnread, type UnreadCount } from './unread.js';
 
 function room(overrides: Partial<RoomListItemView>): RoomListItemView {
   return withCounts({
@@ -38,15 +38,12 @@ function room(overrides: Partial<RoomListItemView>): RoomListItemView {
   });
 }
 
-function merge(
-  notifications: NotificationModeView = 'all'
-): Pick<Merge, 'children' | 'notifications'> {
+function merge(): Pick<Merge, 'children'> {
   return {
     children: [
       { roomId: '!a:example.org', icon: null },
       { roomId: '!b:example.org', icon: null },
     ],
-    notifications,
   };
 }
 
@@ -54,14 +51,20 @@ function lookup(rooms: readonly RoomListItemView[]) {
   return (roomId: string) => rooms.find((candidate) => candidate.room_id === roomId);
 }
 
-function modes(byRoom: Record<string, NotificationModeView>) {
-  return (entry: RoomListItemView) =>
-    roomUnread(
-      withCounts({
-        ...entry,
-        notification: { room: byRoom[entry.room_id] ?? null, default: 'all' },
-      })
-    );
+// Resolves a room's counts the way the core does, so a test can hand
+// `mergeUnread` a child that is already narrowed by its own rule.
+function narrowed(modes: Record<string, NotificationModeView>): RoomUnread {
+  return (entry: RoomListItemView): UnreadCount => {
+    const counts = roomUnread(entry);
+    switch (modes[entry.room_id] ?? entry.notification.default) {
+      case 'mute':
+        return { unread: 0, highlight: 0, marked: counts.marked ?? false, notifying: 0 };
+      case 'mentions':
+        return { ...counts, notifying: counts.highlight };
+      default:
+        return counts;
+    }
+  };
 }
 
 const rooms = [
@@ -70,7 +73,7 @@ const rooms = [
 ];
 
 test('sums each child through unreadFor, notifying included', () => {
-  expect(mergeUnread(merge(), lookup(rooms), modes({}))).toEqual({
+  expect(mergeUnread(merge(), lookup(rooms), narrowed({}))).toEqual({
     unread: 7,
     highlight: 1,
     marked: true,
@@ -79,7 +82,7 @@ test('sums each child through unreadFor, notifying included', () => {
 });
 
 test("each child's own notification mode applies before summing", () => {
-  expect(mergeUnread(merge(), lookup(rooms), modes({ '!a:example.org': 'mute' }))).toEqual({
+  expect(mergeUnread(merge(), lookup(rooms), narrowed({ '!a:example.org': 'mute' }))).toEqual({
     unread: 5,
     highlight: 0,
     marked: true,
@@ -87,22 +90,25 @@ test("each child's own notification mode applies before summing", () => {
   });
 });
 
-test("the merge's mentions mode notifies only for mentions, like a mentions-only room", () => {
-  expect(mergeUnread(merge('mentions'), lookup(rooms), modes({}))).toEqual({
+test('the sum is plain: no merge-level narrowing on top of the children', () => {
+  expect(mergeUnread(merge(), lookup(rooms), narrowed({ '!a:example.org': 'mentions' }))).toEqual({
     unread: 7,
     highlight: 1,
     marked: true,
-    notifying: 1,
+    notifying: 6,
   });
 });
 
-test("the merge's mute mode clears counts but keeps a manual unread mark, like a muted room", () => {
-  expect(mergeUnread(merge('mute'), lookup(rooms), modes({}))).toEqual({
-    unread: 0,
-    highlight: 0,
-    marked: true,
-    notifying: 0,
-  });
+test('a child under the account default is summed exactly as itself', () => {
+  const single = room({ room_id: '!a:example.org', unread: 4, highlight: 2, marked_unread: true });
+
+  expect(
+    mergeUnread(
+      { children: [{ roomId: '!a:example.org', icon: null }] },
+      lookup([single]),
+      roomUnread
+    )
+  ).toEqual(roomUnread(single));
 });
 
 test('missing and non-joined children contribute nothing', () => {
@@ -114,29 +120,11 @@ test('missing and non-joined children contribute nothing', () => {
   expect(joinedMergeChildren(merge(), lookup(present)).map((entry) => entry.room_id)).toEqual([
     '!a:example.org',
   ]);
-  expect(mergeUnread(merge(), lookup(present), modes({})).unread).toBe(3);
-  expect(mergeUnread(merge(), lookup([]), modes({}))).toEqual({
+  expect(mergeUnread(merge(), lookup(present), narrowed({})).unread).toBe(3);
+  expect(mergeUnread(merge(), lookup([]), narrowed({}))).toEqual({
     unread: 0,
     highlight: 0,
     marked: false,
-    notifying: 0,
-  });
-});
-
-test('applyMergeMode narrows a single room under each mode', () => {
-  const single = room({ unread: 4, highlight: 2, marked_unread: true });
-  const base = roomUnread(single);
-
-  expect(applyMergeMode(base, 'all')).toEqual({ ...base, marked: true });
-  expect(applyMergeMode(base, 'mentions')).toEqual({
-    ...base,
-    marked: true,
-    notifying: base.highlight,
-  });
-  expect(applyMergeMode(base, 'mute')).toEqual({
-    unread: 0,
-    highlight: 0,
-    marked: true,
     notifying: 0,
   });
 });

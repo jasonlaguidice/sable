@@ -79,8 +79,17 @@ afterEach(() => {
   setPreference('showUnreadCounts', false);
 });
 
-function dm(roomId: string, name: string, unread: number, timestamp: number): RoomListItemView {
+const MUTED: RoomListItemView['notification'] = { room: 'mute', default: 'all' };
+
+function dm(
+  roomId: string,
+  name: string,
+  unread: number,
+  timestamp: number,
+  notification?: RoomListItemView['notification']
+): RoomListItemView {
   return withCounts({
+    ...(notification ? { notification } : {}),
     room_id: roomId,
     canonical_alias: null,
     name,
@@ -179,7 +188,7 @@ async function showSidebar(path: string, rooms: RoomListItemView[], mobile = tru
       subscription: 1,
       diffs: [],
       sections: coreSections(rooms),
-    } as CoreEvent);
+    });
   }
   visit(path);
   const instance = render(SidebarNav, { props: { mobile } });
@@ -250,23 +259,18 @@ test('a merge sorts itself among the real DMs by its newest child', async () => 
   }
 });
 
-test('a muted merge keeps its children out of the rail and adds nothing to the totals', async () => {
+test('a merge of muted children keeps them out of the rail and adds nothing to the totals', async () => {
   setPreference('showHome', true);
   setPreference('showUnreadCounts', true);
-  const id = mergedRooms.createMerge(
-    'Muted',
-    ['!a:example.org', '!b:example.org'],
-    '!a:example.org'
-  );
-  mergedRooms.setNotifications(id, 'mute');
+  mergedRooms.createMerge('Muted', ['!a:example.org', '!b:example.org'], '!a:example.org');
   const instance = await showSidebar('/home', [
-    dm('!a:example.org', 'WhatsApp Bob', 3, 10),
-    dm('!b:example.org', 'Signal Bob', 4, 20),
+    dm('!a:example.org', 'WhatsApp Bob', 3, 10, MUTED),
+    dm('!b:example.org', 'Signal Bob', 4, 20, MUTED),
     dm('!c:example.org', 'Cleo', 2, 30),
   ]);
 
   try {
-    // The merge mutes its children's unread, and the hidden children count
+    // The muted children carry no badge, and the hidden children count
     // nowhere: not even in the Home total, which only carries Cleo's two.
     expect(railHrefs()).toEqual([`/direct/${encodeURIComponent('!c:example.org')}`]);
     const direct = screen.getByRole('treeitem', { name: 'common.directMessages' });
@@ -280,15 +284,10 @@ test('a muted merge keeps its children out of the rail and adds nothing to the t
 
 test('a merge outside the top three rail entries still badges the Direct section', async () => {
   setPreference('showUnreadCounts', true);
-  const id = mergedRooms.createMerge(
-    'Merged',
-    ['!a:example.org', '!b:example.org'],
-    '!a:example.org'
-  );
-  mergedRooms.setNotifications(id, 'mute');
+  mergedRooms.createMerge('Merged', ['!a:example.org', '!b:example.org'], '!a:example.org');
   const instance = await showSidebar('/direct', [
-    dm('!a:example.org', 'WhatsApp Bob', 3, 10),
-    dm('!b:example.org', 'Signal Bob', 4, 20),
+    dm('!a:example.org', 'WhatsApp Bob', 3, 10, MUTED),
+    dm('!b:example.org', 'Signal Bob', 4, 20, MUTED),
     dm('!f:example.org', 'Faye', 2, 5),
     dm('!c:example.org', 'Cleo', 1, 30),
     dm('!d:example.org', 'Dee', 1, 40),

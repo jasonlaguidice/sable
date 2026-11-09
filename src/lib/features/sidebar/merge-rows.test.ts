@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest';
 
-import type { RoomListItemView } from '#src/generated/protocol';
+import type { NotificationModeView, RoomListItemView } from '#src/generated/protocol';
 import type { Merge, MergedRoom } from '#lib/rooms/merged-rooms.svelte.js';
 
 import { mergeUnread } from '#lib/rooms/merge-unread.js';
@@ -58,7 +58,6 @@ function merge(id: string, overrides: Partial<Merge> = {}): MergedRoom {
     ],
     autoFollow: true,
     lastManualTarget: '!a:example.org',
-    notifications: 'all',
     ...overrides,
   };
 }
@@ -120,6 +119,25 @@ test('buildMergeRow takes its counts from the merge unread aggregation', () => {
     timestamp: 0,
     childCount: 2,
   });
+});
+
+test('the row reports the mode its joined children agree on', () => {
+  const under = (id: string, mode: NotificationModeView, unread: number): RoomListItemView =>
+    room({ room_id: id, unread, notification: { room: mode, default: 'all' } });
+
+  expect(
+    build(merge('m1'), [under('!a:example.org', 'mute', 2), under('!b:example.org', 'mute', 1)])
+      .notifications
+  ).toBe('mute');
+  expect(
+    build(merge('m1'), [under('!a:example.org', 'mentions', 2), under('!b:example.org', 'mute', 1)])
+      .notifications
+  ).toBe('mixed');
+  // Two children with no rule of their own follow the account default.
+  expect(
+    build(merge('m1'), [room({ room_id: '!a:example.org' }), room({ room_id: '!b:example.org' })])
+      .notifications
+  ).toBe('all');
 });
 
 test('the primary room is null while the primary child is not joined', () => {

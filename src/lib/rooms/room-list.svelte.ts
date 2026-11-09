@@ -222,10 +222,14 @@ export class RoomList {
 
   readonly unreadFor: RoomUnread = roomUnread;
 
-  // A merge's unread state, summed over its child rooms and narrowed by the
-  // merge's own notification mode.
+  // A merge's unread state: what each joined child already shows, summed.
   readonly unreadForMerge = (merge: MergeUnreadSource): UnreadCount =>
     mergeUnread(merge, (roomId) => this.byId(roomId), this.unreadFor);
+
+  // The same sum taken from the core-resolved badge counts, so a merged row
+  // counts exactly what the ordinary rows of its children would show.
+  readonly badgeUnreadForMerge = (merge: MergeUnreadSource): UnreadCount =>
+    mergeUnread(merge, (roomId) => this.byId(roomId), this.badgeUnreadFor);
 
   readonly badgeUnreadFor: RoomUnread = (room) => this.#badges.get(room.room_id) ?? NO_UNREAD;
 

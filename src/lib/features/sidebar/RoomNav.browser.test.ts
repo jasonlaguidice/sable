@@ -5,6 +5,7 @@ import { render } from 'vitest-browser-svelte';
 import type { NotificationModeView, RoomListItemView } from '#src/generated/protocol';
 
 import { withCounts } from '#lib/rooms/summary-fixtures.js';
+import { mergeUnread, type MergeUnreadSource } from '#lib/rooms/merge-unread.js';
 import { roomNotifications, roomUnread } from '#lib/rooms/unread.js';
 import { expectNoA11yViolations, ICONS_HIDDEN_BY_LAYOUT } from '#lib/test-support/a11y.js';
 
@@ -31,6 +32,8 @@ const roomsFixture = vi.hoisted(() => {
     quietRoomIds: new Set<string>(),
     unreadFor: (room: RoomListItemView) => roomUnread(room),
     badgeUnreadFor: (room: RoomListItemView) => roomUnread(room),
+    badgeUnreadForMerge: (merge: MergeUnreadSource) =>
+      mergeUnread(merge, fixture.byId, fixture.badgeUnreadFor),
     notificationsFor: (room: RoomListItemView) => roomNotifications(room),
   };
   return fixture;

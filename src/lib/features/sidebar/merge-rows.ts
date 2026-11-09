@@ -1,4 +1,9 @@
-import type { NotificationModeView, RoomListItemView } from '#src/generated/protocol';
+import type { RoomListItemView } from '#src/generated/protocol';
+
+import {
+  mergeNotificationMode,
+  type MergeNotificationMode,
+} from '#lib/features/merge/merge-notifications.js';
 import { joinedMergeChildren, type RoomLookup } from '#lib/rooms/merge-unread.js';
 import type { MergedRoom } from '#lib/rooms/merged-rooms.svelte.js';
 import type { RoomSort } from '#lib/rooms/room-sort.js';
@@ -15,7 +20,8 @@ export interface MergeRow {
   // (topic or peer status) the same way a normal DM row's own room does.
   primaryRoom: RoomListItemView | null;
   counts: UnreadCount;
-  notifications: NotificationModeView;
+  // The mode the joined children agree on, or 'mixed' when they disagree.
+  notifications: MergeNotificationMode;
   // Most recent latest_event.timestamp across children, for sort order.
   // 0 when no child currently resolves to a room.
   timestamp: number;
@@ -53,7 +59,7 @@ export function buildMergeRow(
     avatarUrl: primaryRoom?.display_avatar_url ?? null,
     primaryRoom,
     counts: unreadFor(merge),
-    notifications: merge.notifications,
+    notifications: mergeNotificationMode(merge, byId),
     timestamp,
     childCount: merge.children.length,
   };

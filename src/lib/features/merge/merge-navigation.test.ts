@@ -49,7 +49,6 @@ const merges: Record<string, Merge> = {
     ],
     autoFollow: true,
     lastManualTarget: '!a:example.org',
-    notifications: 'all',
   },
 };
 

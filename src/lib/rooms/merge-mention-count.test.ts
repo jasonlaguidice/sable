@@ -3,7 +3,6 @@ import { expect, test } from 'vitest';
 import type { RoomListItemView } from '#src/generated/protocol';
 
 import { mentionCount } from './merge-mention-count.js';
-import type { Merge } from './merged-rooms.svelte.js';
 import { withCounts } from './summary-fixtures.js';
 import { roomNotifications } from './unread.js';
 
@@ -38,39 +37,34 @@ function room(overrides: Partial<RoomListItemView>): RoomListItemView {
   });
 }
 
-function merges(notifications: Merge['notifications']): Record<string, Merge> {
-  return {
-    merge1: {
-      name: 'Jane Doe',
-      primary: '!a:example.org',
-      children: [
-        { roomId: '!a:example.org', icon: null },
-        { roomId: '!b:example.org', icon: null },
-      ],
-      autoFollow: true,
-      lastManualTarget: '!a:example.org',
-      notifications,
-    },
-  };
-}
-
 const rooms = [
   room({ room_id: '!open:example.org', highlight: 3, unread: 3 }),
   room({ room_id: '!a:example.org', highlight: 5, unread: 5 }),
   room({ room_id: '!b:example.org', highlight: 7, unread: 7 }),
 ];
 
-test('counts mentions from every joined room outside a merge', () => {
-  expect(mentionCount(rooms, roomNotifications, {})).toBe(15);
+test('counts every joined room that is not muted', () => {
+  expect(mentionCount(rooms, roomNotifications)).toBe(15);
 });
 
-test('a muted merge leaves out the mentions of its children', () => {
-  expect(mentionCount(rooms, roomNotifications, merges('mute'))).toBe(3);
-});
+test('a muted room adds nothing while every other joined room adds its mentions', () => {
+  const narrowed = [
+    room({
+      room_id: '!a:example.org',
+      highlight: 5,
+      unread: 5,
+      notifying: 0,
+      notification: { room: 'mute', default: 'all' },
+    }),
+    room({
+      room_id: '!b:example.org',
+      highlight: 7,
+      unread: 7,
+      notification: { room: 'mentions', default: 'all' },
+    }),
+  ];
 
-test('a merge that is not muted still counts its children', () => {
-  expect(mentionCount(rooms, roomNotifications, merges('mentions'))).toBe(15);
-  expect(mentionCount(rooms, roomNotifications, merges('all'))).toBe(15);
+  expect(mentionCount(narrowed, roomNotifications)).toBe(7);
 });
 
 test('spaces and rooms that are not joined add nothing', () => {
@@ -79,5 +73,5 @@ test('spaces and rooms that are not joined add nothing', () => {
     room({ room_id: '!space:example.org', room_kind: 'space', highlight: 9, unread: 9 }),
     room({ room_id: '!left:example.org', state: 'left', highlight: 9, unread: 9 }),
   ];
-  expect(mentionCount(extra, roomNotifications, {})).toBe(15);
+  expect(mentionCount(extra, roomNotifications)).toBe(15);
 });

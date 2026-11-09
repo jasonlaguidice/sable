@@ -6,6 +6,10 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import type { RoomListItemView } from '#src/generated/protocol';
 
 const roomsFixture = vi.hoisted(() => ({ rooms: [] as RoomListItemView[] }));
+const notificationRpc = vi.hoisted(() => ({
+  setRoomsNotificationMode: vi.fn(),
+  setRoomNotificationMode: vi.fn(),
+}));
 
 // A shallow goto stores its state on the page, as SvelteKit does, so a
 // DialogFrame's back guard sees its own history entry and stays open.
@@ -25,6 +29,11 @@ vi.mock('$app/paths', () => ({
   resolve: (path: string, params: Record<string, string> = {}) =>
     path.replace('/(app)', '').replace(/\[([^\]]+)\]/g, (_, key: string) => params[key] ?? key),
 }));
+vi.mock('#lib/core/context.js', async () => {
+  const { createCoreStub } = await import('#lib/core/__mocks__/context.js');
+  const core = createCoreStub({ rpc: { notifications: notificationRpc } });
+  return { useCoreClient: () => core };
+});
 vi.mock('#lib/i18n.js', () => ({
   i18n: {
     t: (key: string, options?: Record<string, unknown>) =>
@@ -33,12 +42,16 @@ vi.mock('#lib/i18n.js', () => ({
 }));
 vi.mock('#lib/rooms/room-list.svelte.js', async (importOriginal) => ({
   ...(await importOriginal<object>()),
-  useRoomList: () => roomsFixture,
+  useRoomList: () => ({
+    rooms: roomsFixture.rooms,
+    byId: (roomId: string) => roomsFixture.rooms.find((room) => room.room_id === roomId),
+  }),
 }));
 
 import { goto } from '$app/navigation';
 import { mergedRooms } from '#lib/rooms/merged-rooms.svelte.js';
 import { withCounts } from '#lib/rooms/summary-fixtures.js';
+import { toasts } from '#lib/ui/toasts.svelte.js';
 
 import MergeInfoDialog from './MergeInfoDialog.svelte';
 
@@ -79,6 +92,8 @@ beforeEach(() => {
   pageStub.params = {};
   pageStub.state = {};
   vi.mocked(goto).mockClear();
+  notificationRpc.setRoomsNotificationMode.mockReset().mockResolvedValue(null);
+  notificationRpc.setRoomNotificationMode.mockReset().mockResolvedValue(null);
 });
 
 afterEach(() => {
@@ -86,13 +101,14 @@ afterEach(() => {
 });
 
 // The raw-key i18n mock doesn't interpolate `{{name}}` into
-// `mergeInfo.removeChild`'s aria-label, so every remove button's label
-// is identical. Finds the right one by the row's own name text instead.
+// `mergeInfo.removeChild`'s aria-label, and every row's control area starts
+// with the child's notification `Select`, so the remove control is found as
+// the row's *last* button instead.
 function removeButtonFor(roomName: string): HTMLButtonElement | undefined {
   const row = Array.from(document.querySelectorAll('.setting-row')).find((candidate) =>
     candidate.querySelector('.row-name')?.textContent.includes(roomName)
   );
-  return row?.querySelector('button') ?? undefined;
+  return [...(row?.querySelectorAll('button') ?? [])].at(-1);
 }
 
 async function mountDialog(
@@ -361,4 +377,229 @@ test('opening the add-child dialog and confirming a pick adds a new child', asyn
   ]);
 
   await unmount(instance);
+});
+
+type OwnMode = 'all' | 'mentions' | 'mute' | null;
+
+function noticedRoom(roomId: string, own: OwnMode, overrides: Partial<RoomListItemView> = {}) {
+  return room({
+    room_id: roomId,
+    name: roomId.slice(1, 2).toUpperCase(),
+    notification: { room: own, default: 'all' },
+    ...overrides,
+  });
+}
+
+async function choose(trigger: Element | null | undefined, label: string): Promise<void> {
+  if (!trigger) throw new Error('select trigger missing');
+  (trigger as HTMLElement).click();
+  await tick();
+  const option = Array.from(
+    document.querySelectorAll<HTMLElement>('[role="option"], [role="radio"]')
+  ).find((candidate) => candidate.textContent.trim() === label);
+  if (!option) throw new Error(`option ${label} missing`);
+  option.dispatchEvent(new Event('pointermove', { bubbles: true }));
+  option.dispatchEvent(new Event('pointerup', { bubbles: true }));
+  option.click();
+  await tick();
+}
+
+function mergeSelectTrigger(): HTMLElement | null {
+  return document.querySelector('#merge-info-notifications');
+}
+
+function childSelectTrigger(roomName: string): HTMLElement | null {
+  const row = Array.from(document.querySelectorAll('.setting-row')).find((candidate) =>
+    candidate.querySelector('.row-name')?.textContent.includes(roomName)
+  );
+  return row?.querySelector('button') ?? null;
+}
+
+test('the merge notification select shows Mixed when the joined children differ', async () => {
+  const mergeId = mergedRooms.createMerge(
+    'Jane Doe',
+    ['!a:example.org', '!b:example.org'],
+    '!a:example.org'
+  );
+  roomsFixture.rooms = [
+    noticedRoom('!a:example.org', 'mentions'),
+    noticedRoom('!b:example.org', null),
+  ];
+  const { instance } = await mountDialog(mergeId);
+
+  // The trigger shows the Mixed placeholder, not a mode label or the raw value.
+  expect(mergeSelectTrigger()?.querySelector('.select-text')?.classList).toContain(
+    'select-placeholder'
+  );
+  expect(mergeSelectTrigger()?.textContent).toContain('mergeInfo.notificationsMixed');
+  expect(mergeSelectTrigger()?.textContent).not.toMatch(/room\.notify/);
+
+  await unmount(instance);
+});
+
+test('the merge notification select shows the shared mode when the joined children agree', async () => {
+  const mergeId = mergedRooms.createMerge(
+    'Jane Doe',
+    ['!a:example.org', '!b:example.org'],
+    '!a:example.org'
+  );
+  roomsFixture.rooms = [
+    noticedRoom('!a:example.org', 'mentions'),
+    noticedRoom('!b:example.org', 'mentions'),
+  ];
+  const { instance } = await mountDialog(mergeId);
+
+  expect(mergeSelectTrigger()?.textContent).toContain('room.notifyMentions');
+  expect(mergeSelectTrigger()?.textContent).not.toContain('mergeInfo.notificationsMixed');
+
+  await unmount(instance);
+});
+
+test('choosing a merge mode writes it once for exactly the joined children', async () => {
+  const mergeId = mergedRooms.createMerge(
+    'Jane Doe',
+    ['!a:example.org', '!b:example.org', '!c:example.org'],
+    '!a:example.org'
+  );
+  roomsFixture.rooms = [
+    noticedRoom('!a:example.org', null),
+    noticedRoom('!b:example.org', 'mute'),
+    noticedRoom('!c:example.org', null, { state: 'invited' }),
+  ];
+  const undoable = vi.spyOn(toasts, 'undoable');
+  const { instance } = await mountDialog(mergeId);
+
+  await choose(mergeSelectTrigger(), 'room.notifyMentions');
+
+  expect(notificationRpc.setRoomsNotificationMode).toHaveBeenCalledTimes(1);
+  expect(notificationRpc.setRoomsNotificationMode).toHaveBeenCalledWith({
+    room_ids: ['!a:example.org', '!b:example.org'],
+    mode: 'mentions',
+  });
+  await vi.waitFor(() => {
+    expect(undoable).toHaveBeenCalledWith(
+      'room.mergeModeApplied:2',
+      expect.objectContaining({ label: 'common.undo' })
+    );
+  });
+
+  undoable.mockRestore();
+  await unmount(instance);
+});
+
+test('undoing a merge mode hands each child its previous own rule back', async () => {
+  const mergeId = mergedRooms.createMerge(
+    'Jane Doe',
+    ['!a:example.org', '!b:example.org'],
+    '!a:example.org'
+  );
+  roomsFixture.rooms = [noticedRoom('!a:example.org', 'mute'), noticedRoom('!b:example.org', null)];
+  const undoable = vi.spyOn(toasts, 'undoable');
+  const { instance } = await mountDialog(mergeId);
+
+  await choose(mergeSelectTrigger(), 'room.notifyMentions');
+  await vi.waitFor(() => {
+    expect(undoable).toHaveBeenCalledTimes(1);
+  });
+  notificationRpc.setRoomsNotificationMode.mockClear();
+
+  undoable.mock.calls[0][1].onUndo();
+
+  await vi.waitFor(() => {
+    expect(notificationRpc.setRoomsNotificationMode).toHaveBeenCalledTimes(2);
+  });
+  expect(notificationRpc.setRoomsNotificationMode).toHaveBeenCalledWith({
+    room_ids: ['!a:example.org'],
+    mode: 'mute',
+  });
+  expect(notificationRpc.setRoomsNotificationMode).toHaveBeenCalledWith({
+    room_ids: ['!b:example.org'],
+    mode: null,
+  });
+
+  undoable.mockRestore();
+  await unmount(instance);
+});
+
+test('changing one child select writes that child only, and Follow default sends null', async () => {
+  const mergeId = mergedRooms.createMerge(
+    'Jane Doe',
+    ['!a:example.org', '!b:example.org'],
+    '!a:example.org'
+  );
+  roomsFixture.rooms = [
+    noticedRoom('!a:example.org', null),
+    noticedRoom('!b:example.org', 'mentions'),
+  ];
+  const { instance } = await mountDialog(mergeId);
+
+  await choose(childSelectTrigger('A'), 'room.notifyMute');
+
+  expect(notificationRpc.setRoomNotificationMode).toHaveBeenCalledTimes(1);
+  expect(notificationRpc.setRoomNotificationMode).toHaveBeenLastCalledWith({
+    room_id: '!a:example.org',
+    mode: 'mute',
+  });
+
+  await choose(childSelectTrigger('B'), 'mergeInfo.childModeDefault');
+
+  expect(notificationRpc.setRoomNotificationMode).toHaveBeenCalledTimes(2);
+  expect(notificationRpc.setRoomNotificationMode).toHaveBeenLastCalledWith({
+    room_id: '!b:example.org',
+    mode: null,
+  });
+  expect(notificationRpc.setRoomsNotificationMode).not.toHaveBeenCalled();
+
+  await unmount(instance);
+});
+
+async function addThirdChild(): Promise<() => Promise<void>> {
+  const { instance } = await mountDialog(
+    mergedRooms.createMerge('Jane Doe', ['!a:example.org', '!b:example.org'], '!a:example.org')
+  );
+  buttonWithText('mergeInfo.addChild')?.click();
+  await tick();
+  document.querySelector<HTMLButtonElement>('.targets button')?.click();
+  await tick();
+  Array.from(document.querySelectorAll<HTMLButtonElement>('.actions button'))
+    .find((button) => button.textContent.includes('common.add'))
+    ?.click();
+  await tick();
+  return () => unmount(instance);
+}
+
+test('adding a child whose mode differs from the agreed one writes the new child only', async () => {
+  roomsFixture.rooms = [
+    noticedRoom('!a:example.org', 'mentions'),
+    noticedRoom('!b:example.org', 'mentions'),
+    noticedRoom('!c:example.org', null),
+  ];
+  const finish = await addThirdChild();
+
+  await vi.waitFor(() => {
+    expect(notificationRpc.setRoomNotificationMode).toHaveBeenCalledTimes(1);
+  });
+  expect(notificationRpc.setRoomNotificationMode).toHaveBeenCalledWith({
+    room_id: '!c:example.org',
+    mode: 'mentions',
+  });
+  expect(notificationRpc.setRoomsNotificationMode).not.toHaveBeenCalled();
+
+  await finish();
+});
+
+test('adding a child writes nothing when the other children disagree', async () => {
+  roomsFixture.rooms = [
+    noticedRoom('!a:example.org', 'mentions'),
+    noticedRoom('!b:example.org', 'mute'),
+    noticedRoom('!c:example.org', null),
+  ];
+  const finish = await addThirdChild();
+
+  expect(mergedRooms.merges[Object.keys(mergedRooms.merges)[0]]?.children).toHaveLength(3);
+  await tick();
+  expect(notificationRpc.setRoomNotificationMode).not.toHaveBeenCalled();
+  expect(notificationRpc.setRoomsNotificationMode).not.toHaveBeenCalled();
+
+  await finish();
 });

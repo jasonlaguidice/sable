@@ -277,7 +277,11 @@
   );
   let directMergeRows = $derived(
     directSection
-      ? buildMergeRows(mergedRooms.list, (roomId) => roomList.byId(roomId), roomList.unreadForMerge)
+      ? buildMergeRows(
+          mergedRooms.list,
+          (roomId) => roomList.byId(roomId),
+          roomList.badgeUnreadForMerge
+        )
       : []
   );
 
@@ -538,7 +542,7 @@
             : null}
     {@const live = room?.call_participants.length ?? 0}
     {@const notifyMode = merge
-      ? merge.notifications === 'all'
+      ? merge.notifications === 'all' || merge.notifications === 'mixed'
         ? null
         : merge.notifications
       : room

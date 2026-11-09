@@ -641,29 +641,16 @@ test('finds a live direct room with a user', () => {
   expect(hasDirectRoom([room(true, ['@alice:x'], true)], '@alice:x')).toBe(false);
 });
 
-test('unreadForMerge sums its joined children through unreadFor, then applies the merge mode', async () => {
-  const loud = withCounts({
-    room_id: '!loud:example.org',
-    state: 'joined',
-    unread: 3,
-    notifying: 3,
-    highlight: 1,
-    marked_unread: false,
-  } as unknown as RoomListItemView);
-  const muted = withCounts({
-    room_id: '!muted:example.org',
-    state: 'joined',
-    unread: 5,
-    notifying: 5,
-    highlight: 0,
-    marked_unread: false,
-    notification: { room: 'mute', default: 'all' },
-  } as unknown as RoomListItemView);
+async function startedMergeList(rooms: RoomListItemView[]) {
+  const listeners: ((event: object) => void)[] = [];
   const core = {
-    subscribeEvents: vi.fn(() => () => {}),
+    subscribeEvents: vi.fn((listener: (event: object) => void) => {
+      listeners.push(listener);
+      return () => {};
+    }),
     rpc: {
       timeline: {
-        subscribeRoomList: vi.fn(() => Promise.resolve({ subscription: 1, rooms: [loud, muted] })),
+        subscribeRoomList: vi.fn(() => Promise.resolve({ subscription: 1, rooms })),
         unsubscribe: vi.fn(() => Promise.resolve()),
       },
     },
@@ -673,20 +660,74 @@ test('unreadForMerge sums its joined children through unreadFor, then applies th
   await vi.waitFor(() => {
     expect(roomList.settled).toBe(true);
   });
+  const emit = (event: object) => {
+    for (const listener of listeners)
+      listener({ type: 'room_list_diff', subscription: 1, ...event });
+  };
+  return { roomList, emit };
+}
+
+function mergeChild(roomId: string, unread: number, notifying: number, highlight: number) {
+  return withCounts({
+    room_id: roomId,
+    state: 'joined',
+    unread,
+    notifying,
+    highlight,
+    marked_unread: false,
+  } as unknown as RoomListItemView);
+}
+
+test("unreadForMerge sums each joined child's raw unread", async () => {
+  const first = mergeChild('!first:example.org', 3, 3, 1);
+  const second = mergeChild('!second:example.org', 4, 2, 0);
+  const { roomList } = await startedMergeList([first, second]);
   const children = [
-    { roomId: loud.room_id, icon: null },
-    { roomId: muted.room_id, icon: null },
+    { roomId: first.room_id, icon: null },
+    { roomId: second.room_id, icon: null },
     { roomId: '!missing:example.org', icon: null },
   ];
 
-  expect(roomList.unreadForMerge({ children, notifications: 'all' })).toEqual({
-    unread: 3,
+  expect(roomList.unreadForMerge({ children })).toEqual({
+    unread: 7,
     highlight: 1,
     marked: false,
-    notifying: 3,
+    notifying: 5,
   });
-  expect(roomList.unreadForMerge({ children, notifications: 'mentions' }).notifying).toBe(1);
-  expect(roomList.unreadForMerge({ children, notifications: 'mute' })).toEqual({
+  roomList.stop();
+});
+
+test("badgeUnreadForMerge sums each joined child's core badge count", async () => {
+  const first = mergeChild('!first:example.org', 3, 3, 1);
+  const second = mergeChild('!second:example.org', 4, 2, 0);
+  const third = mergeChild('!third:example.org', 9, 9, 0);
+  const { roomList, emit } = await startedMergeList([first, second, third]);
+  emit({
+    diffs: [],
+    sections: sectionsUpdate([], {
+      badges: [
+        badgeView(first.room_id, { unread: 1, notifying: 1 }),
+        badgeView(second.room_id, { unread: 4, notifying: 4, highlight: 2 }),
+      ],
+    }),
+  });
+  const children = [
+    { roomId: first.room_id, icon: null },
+    { roomId: second.room_id, icon: null },
+    { roomId: third.room_id, icon: null },
+    { roomId: '!missing:example.org', icon: null },
+  ];
+
+  expect(roomList.badgeUnreadForMerge({ children })).toEqual({
+    unread: 5,
+    highlight: 2,
+    marked: false,
+    notifying: 5,
+  });
+  expect(roomList.unreadForMerge({ children }).unread).toBe(16);
+
+  emit({ diffs: [], sections: sectionsUpdate([], { badges: [] }) });
+  expect(roomList.badgeUnreadForMerge({ children })).toEqual({
     unread: 0,
     highlight: 0,
     marked: false,

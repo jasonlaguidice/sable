@@ -1,12 +1,23 @@
 <script lang="ts">
   import CheckIcon from 'phosphor-svelte/lib/CheckIcon';
 
-  import type { RoomListItemView } from '#src/generated/protocol';
+  import type { NotificationModeView, RoomListItemView } from '#src/generated/protocol';
   import { i18n } from '#lib/i18n.js';
+  import { useCoreClient } from '#lib/core/context.js';
+  import {
+    effectiveRoomMode,
+    restoreRoomModes,
+    setMergeNotificationMode,
+  } from '#lib/features/merge/merge-notifications.js';
+  import { mergedRooms } from '#lib/rooms/merged-rooms.svelte.js';
+  import { toasts } from '#lib/ui/toasts.svelte.js';
+  import { notificationModeLabels } from '#lib/rooms/notification-modes.js';
   import { useRoomList } from '#lib/rooms/room-list.svelte.js';
   import Avatar from '#lib/ui/primitives/Avatar.svelte';
   import Button from '#lib/ui/primitives/Button.svelte';
   import DialogFrame from '#lib/ui/primitives/DialogFrame.svelte';
+  import FormField from '#lib/ui/primitives/FormField.svelte';
+  import Select from '#lib/ui/primitives/Select.svelte';
   import TextInput from '#lib/ui/primitives/TextInput.svelte';
   import '#lib/ui/primitives/menu.css';
 
@@ -16,14 +27,25 @@
   interface Props {
     open?: boolean;
     fromRoom: RoomListItemView;
-    onCreate: (childRoomIds: string[]) => void | Promise<void>;
+    onCreate: (mergeId: string) => void | Promise<void>;
   }
 
   let { open = $bindable(false), fromRoom, onCreate }: Props = $props();
+  const core = useCoreClient();
   const roomList = useRoomList();
   let search = $state('');
   let selected = $state<string[]>([]);
   const fieldId = $props.id();
+  const modeFieldId = `${fieldId}-mode`;
+
+  // The merge starts out behaving like its primary room; a manual pick
+  // takes over from there.
+  let pickedMode = $state<NotificationModeView | null>(null);
+  let mode = $derived(pickedMode ?? effectiveRoomMode(fromRoom));
+  const modeOptions = (['all', 'mentions', 'mute'] as const).map((value) => ({
+    value,
+    label: i18n.t(notificationModeLabels[value]),
+  }));
 
   // Merges are DMs-only. An already-merged room isn't excluded or
   // flagged in this list.
@@ -47,8 +69,33 @@
     open = false;
     search = '';
     selected = [];
+    pickedMode = null;
   }
 
+  function failed(error: unknown): void {
+    console.warn('[sable rooms] notification mode not applied', error);
+    toasts.error(i18n.t('errors.actionFailed'));
+  }
+
+  // Writes the chosen mode to every joined child's own rule. The merge exists
+  // either way, so a failed write only reports itself.
+  function applyMode(mergeId: string, chosen: NotificationModeView): void {
+    const created = mergedRooms.merges[mergeId];
+    if (created === undefined) return;
+    setMergeNotificationMode(core, created, (id) => roomList.byId(id), chosen)
+      .then((snapshot) => {
+        if (snapshot.roomIds.length === 0) return;
+        toasts.undoable(i18n.t('room.mergeModeApplied', { count: snapshot.roomIds.length }), {
+          label: i18n.t('common.undo'),
+          onUndo: () => {
+            restoreRoomModes(core, snapshot).catch(failed);
+          },
+        });
+      })
+      .catch(failed);
+  }
+
+  // The merge's name and primary default to the room the flow started from.
   // Navigates (via onCreate) before closing. Closing first flips open to
   // false, triggering DialogFrame's holdOverlayBack to pop its own
   // history entry via a raw history.go(-1). If that fires before
@@ -56,8 +103,13 @@
   // on the pre-merge view. Awaiting onCreate first avoids the race.
   async function apply(): Promise<void> {
     if (selected.length === 0) return;
-    const childRoomIds = selected;
-    await onCreate(childRoomIds);
+    const mergeId = mergedRooms.createMerge(
+      fromRoom.name ?? fromRoom.room_id,
+      [fromRoom.room_id, ...selected],
+      fromRoom.room_id
+    );
+    applyMode(mergeId, mode);
+    await onCreate(mergeId);
     close();
   }
 </script>
@@ -101,6 +153,19 @@
         {/each}
       </ul>
     {/if}
+
+    <FormField fieldId={modeFieldId} label={i18n.t('room.mergeCreateNotificationsLabel')}>
+      <Select
+        id={modeFieldId}
+        forceDropdown
+        items={modeOptions}
+        value={mode}
+        onValueChange={(next: string) => {
+          pickedMode = next as NotificationModeView;
+        }}
+      />
+      <p class="hint">{i18n.t('room.mergeCreateNotificationsHint')}</p>
+    </FormField>
 
     <div class="actions">
       <Button variant="ghost" onclick={close}>{i18n.t('common.cancel')}</Button>
@@ -154,6 +219,7 @@
     width: 1.125rem;
   }
 
+  .hint,
   .empty {
     color: var(--surface-var-on-container);
     font-size: var(--font-size-small);

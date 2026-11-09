@@ -123,7 +123,11 @@
   let entries = $derived(mergeSpaces(spaceSidebar.items, orderedSpaceIds));
   let hiddenByMerge = $derived(mergedChildRoomIds(mergedRooms.list));
   let mergeRows = $derived(
-    buildMergeRows(mergedRooms.list, (roomId) => roomList.byId(roomId), roomList.unreadForMerge)
+    buildMergeRows(
+      mergedRooms.list,
+      (roomId) => roomList.byId(roomId),
+      roomList.badgeUnreadForMerge
+    )
   );
   let mergeUnreadTotal = $derived(
     mergeRows.reduce((total, row) => addUnread(total, row.counts), NO_UNREAD)

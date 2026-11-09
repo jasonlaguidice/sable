@@ -21,7 +21,6 @@ function merge(overrides: Partial<Merge> = {}): Merge {
     ],
     autoFollow: true,
     lastManualTarget: ROOM_A,
-    notifications: 'all',
     ...overrides,
   };
 }
@@ -59,12 +58,26 @@ describe('createMerge', () => {
     expect(() => store.createMerge('Dup', [ROOM_A, ROOM_A], ROOM_A)).toThrow();
   });
 
-  it('defaults auto-follow on and notifications to "all"', () => {
+  it('defaults auto-follow on', () => {
     const store = new MergedRoomsStore();
     const id = store.createMerge('Jane Doe', [ROOM_A, ROOM_B], ROOM_A);
 
     expect(store.merges[id].autoFollow).toBe(true);
-    expect(store.merges[id].notifications).toBe('all');
+    expect(store.merges[id]).not.toHaveProperty('notifications');
+  });
+
+  it('serialises a created merge without a notifications key', () => {
+    const store = new MergedRoomsStore();
+    const id = store.createMerge('Jane Doe', [ROOM_A, ROOM_B], ROOM_A);
+
+    const stored = JSON.parse(JSON.stringify(store.merges)) as Record<string, object>;
+    expect(Object.keys(stored[id]).toSorted()).toEqual([
+      'autoFollow',
+      'children',
+      'lastManualTarget',
+      'name',
+      'primary',
+    ]);
   });
 });
 
@@ -227,19 +240,6 @@ describe('auto-follow and manual targeting', () => {
   });
 });
 
-describe('setNotifications', () => {
-  it('accepts all three notification modes', () => {
-    const store = new MergedRoomsStore();
-    const id = store.createMerge('Jane Doe', [ROOM_A, ROOM_B], ROOM_A);
-
-    store.setNotifications(id, 'mentions');
-    expect(store.merges[id].notifications).toBe('mentions');
-
-    store.setNotifications(id, 'mute');
-    expect(store.merges[id].notifications).toBe('mute');
-  });
-});
-
 describe('setChildIcon', () => {
   it('sets and clears a child icon', () => {
     const store = new MergedRoomsStore();
@@ -377,11 +377,18 @@ describe('parseMerges', () => {
     expect(parsed).toEqual({});
   });
 
-  it('drops a merge entry with an invalid notifications value', () => {
-    const parsed = parseMerges({
-      id1: { ...merge(), notifications: 'loud' },
-    });
-    expect(parsed).toEqual({});
+  it('parses a stored merge that carries a legacy notifications mode and drops the field', () => {
+    const parsed = parseMerges({ id1: { ...merge(), notifications: 'mute' } });
+
+    expect(parsed).toEqual({ id1: merge() });
+    expect(parsed.id1).not.toHaveProperty('notifications');
+  });
+
+  it('parses a stored merge without a notifications mode', () => {
+    const parsed = parseMerges({ id1: merge() });
+
+    expect(Object.keys(parsed)).toEqual(['id1']);
+    expect(parsed.id1).not.toHaveProperty('notifications');
   });
 
   it('keeps valid entries alongside malformed ones instead of failing the whole document', () => {

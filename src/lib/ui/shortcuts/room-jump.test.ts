@@ -106,7 +106,7 @@ test('unreadConversationsByPriority breaks a highlight tie on unread count', () 
   expect(unreadConversationsByPriority(rooms, null)).toEqual(['!b:example.org', '!a:example.org']);
 });
 
-function merge(id: string, children: string[], notifications: MergedRoom['notifications'] = 'all') {
+function merge(id: string, children: string[]) {
   return {
     id,
     name: id,
@@ -114,7 +114,6 @@ function merge(id: string, children: string[], notifications: MergedRoom['notifi
     children: children.map((roomId) => ({ roomId, icon: null })),
     autoFollow: true,
     lastManualTarget: children[0],
-    notifications,
   } satisfies MergedRoom;
 }
 
@@ -148,12 +147,12 @@ test('the open merge is never the next unread target', () => {
   ).toEqual([]);
 });
 
-test('a muted merge is skipped as an unread stop', () => {
+test('a merge whose children are all muted is skipped as an unread stop', () => {
   const rooms = [
-    room({ room_id: '!a:example.org', unread: 2 }),
-    room({ room_id: '!b:example.org', unread: 1 }),
+    room({ room_id: '!a:example.org', unread: 2, notification: { room: 'mute', default: 'all' } }),
+    room({ room_id: '!b:example.org', unread: 1, notification: { room: 'mute', default: 'all' } }),
   ];
-  const merges = [merge('merge1', ['!a:example.org', '!b:example.org'], 'mute')];
+  const merges = [merge('merge1', ['!a:example.org', '!b:example.org'])];
 
   expect(
     unreadConversationsByPriority(rooms, null, roomUnread, merges, mergeUnreadIn(rooms))
@@ -346,9 +345,12 @@ test('unread conversation navigation treats a merge as one stop addressed by its
   expect(unreadConversationAtOffset(order, 'merge1', -1, ...args)).toBe(C);
 });
 
-test('unread conversation navigation skips a muted merge', () => {
-  const rooms = [room({ room_id: A, unread: 2 }), room({ room_id: C, unread: 1 })];
-  const merges = [merge('merge1', [A], 'mute')];
+test('unread conversation navigation skips a merge whose children are all muted', () => {
+  const rooms = [
+    room({ room_id: A, unread: 2, notification: { room: 'mute', default: 'all' } }),
+    room({ room_id: C, unread: 1 }),
+  ];
+  const merges = [merge('merge1', [A])];
 
   expect(
     unreadConversationAtOffset(['merge1', C], C, 1, rooms, merges, roomUnread, mergeUnreadIn(rooms))

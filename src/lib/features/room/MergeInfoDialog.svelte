@@ -2,12 +2,24 @@
   import ArrowsMergeIcon from 'phosphor-svelte/lib/ArrowsMergeIcon';
   import TrashIcon from 'phosphor-svelte/lib/TrashIcon';
   import { untrack } from 'svelte';
-  import type { NotificationModeView } from '#src/generated/protocol';
+  import type { NotificationModeView, RoomListItemView } from '#src/generated/protocol';
 
   import { i18n } from '#lib/i18n.js';
+  import { useCoreClient } from '#lib/core/context.js';
   import { resolveMergeChildIcon } from '#lib/features/merge/merge-child-icon.js';
+  import {
+    effectiveRoomMode,
+    matchNewChildMode,
+    mergeNotificationMode,
+    restoreRoomModes,
+    setChildNotificationMode,
+    setMergeNotificationMode,
+    type RoomModeSnapshot,
+  } from '#lib/features/merge/merge-notifications.js';
   import { mergedRooms } from '#lib/rooms/merged-rooms.svelte.js';
+  import { notificationModeLabels } from '#lib/rooms/notification-modes.js';
   import { useRoomList } from '#lib/rooms/room-list.svelte.js';
+  import { toasts } from '#lib/ui/toasts.svelte.js';
   import Avatar from '#lib/ui/primitives/Avatar.svelte';
   import Button from '#lib/ui/primitives/Button.svelte';
   import DialogFrame from '#lib/ui/primitives/DialogFrame.svelte';
@@ -36,9 +48,20 @@
   }
 
   let { open, mergeId, onOpenChange, onDissolved }: Props = $props();
+  const core = useCoreClient();
   const roomList = useRoomList();
 
+  // `byId` is a method on the room list: handing the detached method to the
+  // merge helpers would call it without its receiver, so every lookup goes
+  // through this wrapper.
+  function roomById(roomId: string): RoomListItemView | undefined {
+    return roomList.byId(roomId);
+  }
+
   let merge = $derived(mergedRooms.merges[mergeId]);
+
+  /** What the merged conversation reads as: one mode its children agree on, or a split crowd. */
+  let mergedMode = $derived(merge === undefined ? 'all' : mergeNotificationMode(merge, roomById));
 
   let dissolveOpen = $state(false);
   let dissolvedHere = false;
@@ -62,7 +85,7 @@
   });
 
   function roomName(roomId: string): string {
-    return roomList.rooms.find((room) => room.room_id === roomId)?.name ?? roomId;
+    return roomById(roomId)?.display_name ?? roomId;
   }
 
   function saveName(): void {
@@ -80,6 +103,64 @@
     { value: 'mentions', label: 'room.notifyMentions' },
     { value: 'mute', label: 'room.notifyMute' },
   ];
+
+  // The same three modes a single room offers, plus "follow default", which
+  // drops a child's own rule again. `Select` needs a string value, so the
+  // account default travels as the empty string.
+  const childModeOptions = [
+    { value: '', label: 'mergeInfo.childModeDefault' },
+    ...notificationOptions.map((option) => ({
+      value: option.value,
+      label: notificationModeLabels[option.value],
+    })),
+  ].map((option) => ({ ...option, label: i18n.t(option.label) }));
+
+  /**
+   * Announces a write of real notification rules and offers the way back. The
+   * snapshot lets undo hand every touched room back its own rule in one step,
+   * including a room that used to follow the account default.
+   */
+  function undoModes(snapshot: RoomModeSnapshot, message: string): void {
+    toasts.undoable(message, {
+      label: i18n.t('common.undo'),
+      onUndo: () => {
+        restoreRoomModes(core, snapshot).catch(failed);
+      },
+    });
+  }
+
+  function failed(error: unknown): void {
+    console.warn('[sable rooms] notification mode not applied', error);
+    toasts.error(i18n.t('errors.actionFailed'));
+  }
+
+  /** Setting the merge's mode writes every joined child's own rule at once. */
+  function applyMergeMode(mode: NotificationModeView): void {
+    if (!merge) return;
+    setMergeNotificationMode(core, merge, roomById, mode)
+      .then((snapshot) => {
+        if (snapshot.roomIds.length === 0) return;
+        undoModes(snapshot, i18n.t('room.mergeModeApplied', { count: snapshot.roomIds.length }));
+      })
+      .catch(failed);
+  }
+
+  /** One child's own rule, read back as the merge's mixed state changes. */
+  function applyChildMode(roomId: string, mode: NotificationModeView | null): void {
+    const room = roomById(roomId);
+    if (room === undefined) return;
+    setChildNotificationMode(core, room, mode)
+      .then((snapshot) => {
+        undoModes(
+          snapshot,
+          i18n.t('mergeInfo.childModeApplied', {
+            name: roomName(roomId),
+            mode: i18n.t(mode === null ? 'room.notifyDefault' : notificationModeLabels[mode]),
+          })
+        );
+      })
+      .catch(failed);
+  }
 
   let addChildOpen = $state(false);
 
@@ -128,15 +209,24 @@
             fieldId="merge-info-notifications"
             label={i18n.t('mergeInfo.notificationsLabel')}
           >
+            <!-- A merged conversation has no notification mode of its own: this
+                 writes every joined child's own rule and reads back what the
+                 children agree on. A split crowd shows the read-only "Mixed"
+                 placeholder, while the three modes stay pickable. -->
             <Select
               id="merge-info-notifications"
+              aria-label={i18n.t('mergeInfo.notificationsLabel')}
+              forceDropdown
+              placeholder={mergedMode === 'mixed'
+                ? i18n.t('mergeInfo.notificationsMixed')
+                : undefined}
               items={notificationOptions.map((option) => ({
                 value: option.value,
                 label: i18n.t(option.label),
               }))}
-              value={merge.notifications}
+              value={mergedMode === 'mixed' ? '' : mergedMode}
               onValueChange={(next: string) => {
-                mergedRooms.setNotifications(mergeId, next as NotificationModeView);
+                applyMergeMode(next as NotificationModeView);
               }}
             />
           </FormField>
@@ -151,6 +241,7 @@
         <ul class="settings-rows">
           {#each merge.children as child (child.roomId)}
             {@const childIcon = resolveMergeChildIcon(child, roomList.rooms)}
+            {@const childRoom = roomById(child.roomId)}
             <SettingsRow
               title={roomName(child.roomId)}
               description={child.roomId === merge.primary
@@ -168,6 +259,24 @@
                   <ArrowsMergeIcon />
                 </Avatar>
               {/snippet}
+              {#if childRoom !== undefined && childRoom.state === 'joined'}
+                <!-- A child that is not a joined room has no rule of its own to
+                     edit, so its row keeps nothing but the remove control. -->
+                <Select
+                  forceDropdown
+                  items={childModeOptions}
+                  aria-label={i18n.t('mergeInfo.childNotificationsLabel', {
+                    name: roomName(child.roomId),
+                  })}
+                  value={effectiveRoomMode(childRoom)}
+                  onValueChange={(next: string) => {
+                    applyChildMode(
+                      child.roomId,
+                      next === '' ? null : (next as NotificationModeView)
+                    );
+                  }}
+                />
+              {/if}
               <IconButton
                 variant="ghost"
                 size="small"
@@ -222,7 +331,19 @@
   bind:open={addChildOpen}
   excludeRoomIds={merge?.children.map((child) => child.roomId) ?? []}
   onAdd={(roomIds) => {
-    for (const roomId of roomIds) mergedRooms.addChild(mergeId, roomId);
+    for (const roomId of roomIds) {
+      const before = roomById(roomId);
+      mergedRooms.addChild(mergeId, roomId);
+      if (before === undefined) continue;
+      // A new child joins at the mode the children it joins already agree on,
+      // which keeps the merge behaving like one conversation.
+      matchNewChildMode(core, mergedRooms.merges[mergeId], roomById, before)
+        .then((snapshot) => {
+          if (snapshot === null) return;
+          undoModes(snapshot, i18n.t('mergeInfo.newChildMatched', { name: roomName(roomId) }));
+        })
+        .catch(failed);
+    }
   }}
 />
 

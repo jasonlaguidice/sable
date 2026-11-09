@@ -59,6 +59,8 @@ const roomsFixture = vi.hoisted(() => {
     quietRoomIds: new Set<string>(),
     unreadForMerge: (merge: MergeUnreadSource) =>
       mergeUnread(merge, fixture.byId, fixture.unreadFor),
+    badgeUnreadForMerge: (merge: MergeUnreadSource) =>
+      mergeUnread(merge, fixture.byId, fixture.badgeUnreadFor),
     notificationsFor: (room: RoomListItemView) => roomNotifications(room),
   };
   return fixture;
@@ -262,23 +264,58 @@ test('a merge row sorts itself by its newest child, beside the real DMs', async 
   instance.unmount();
 });
 
-test('a merge row badges the unread of every child, and nothing once muted', async () => {
+test('a merge row badges the summed unread of its children', async () => {
   roomsFixture.rooms = [
     makeRoom({ room_id: '!a:example.org', name: 'A', is_direct: true, unread: 3 }),
     makeRoom({ room_id: '!b:example.org', name: 'B', is_direct: true, unread: 4 }),
   ];
-  const merged = mergedRooms.createMerge(
-    'Merged',
-    ['!a:example.org', '!b:example.org'],
-    '!a:example.org'
-  );
+  mergedRooms.createMerge('Merged', ['!a:example.org', '!b:example.org'], '!a:example.org');
 
   const instance = await mountNav();
   expect(rowNamed('Merged')?.querySelector('.unread-badge-count')?.textContent).toBe('7');
+  instance.unmount();
+});
 
-  mergedRooms.setNotifications(merged, 'mute');
-  await tick();
-  expect(rowNamed('Merged')?.querySelector('.unread-badge-count')).toBeNull();
+test('a merge row whose children are all muted shows the mute chip and no badge', async () => {
+  roomsFixture.rooms = [
+    makeRoom({
+      room_id: '!a:example.org',
+      name: 'A',
+      is_direct: true,
+      unread: 3,
+      notification: { room: 'mute', default: 'all' },
+    }),
+    makeRoom({
+      room_id: '!b:example.org',
+      name: 'B',
+      is_direct: true,
+      unread: 4,
+      notification: { room: 'mute', default: 'all' },
+    }),
+  ];
+  mergedRooms.createMerge('Merged', ['!a:example.org', '!b:example.org'], '!a:example.org');
+
+  const instance = await mountNav();
+  const row = rowNamed('Merged');
+  expect(row?.querySelector('.unread-badge-count')).toBeNull();
+  expect(row?.querySelector('.room-mode')?.getAttribute('aria-label')).toBe('room.notifyMute');
+  instance.unmount();
+});
+
+test('a merge row whose children disagree on their mode shows no mode chip', async () => {
+  roomsFixture.rooms = [
+    makeRoom({
+      room_id: '!a:example.org',
+      name: 'A',
+      is_direct: true,
+      notification: { room: 'mute', default: 'all' },
+    }),
+    makeRoom({ room_id: '!b:example.org', name: 'B', is_direct: true }),
+  ];
+  mergedRooms.createMerge('Merged', ['!a:example.org', '!b:example.org'], '!a:example.org');
+
+  const instance = await mountNav();
+  expect(rowNamed('Merged')?.querySelector('.room-mode')).toBeNull();
   instance.unmount();
 });
 

@@ -100,7 +100,6 @@ function merge(overrides: Partial<Merge> = {}): Merge {
     ],
     autoFollow: true,
     lastManualTarget: PRIMARY,
-    notifications: 'all',
     ...overrides,
   };
 }
@@ -206,24 +205,30 @@ test('messages from two children of one merge are each posted under the merge na
   expect(second.options.body).toContain('from discord');
 });
 
-test('a muted merge posts nothing for its children and a mentions-only merge only mentions', async () => {
-  mergedRooms.replace({ [MERGE_ID]: merge({ notifications: 'mute' }) });
-  const muted = center();
-  muted.present(message({ room_id: PRIMARY }));
-  muted.present(message({ room_id: SIBLING, event_id: '$2' }));
+test('a merged child is notified like an unmerged room with the same rule', async () => {
+  mergedRooms.replace({ [MERGE_ID]: merge() });
+  const notifications = center();
+  const rule = (mode: 'all' | 'mentions' | 'mute' | null) => ({
+    notification: { room: mode, default: 'all' as const },
+  });
+  notifications.retireRead([
+    room(PRIMARY, 0, rule('mute')),
+    room(SIBLING, 0, rule(null)),
+    room('!plain:example.org', 0, rule('mute')),
+  ]);
 
-  mergedRooms.replace({ [MERGE_ID]: merge({ notifications: 'mentions' }) });
-  const mentions = center();
-  mentions.present(message({ room_id: PRIMARY }));
-  mentions.present(message({ room_id: SIBLING, event_id: '$2' }));
-
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  expect(FakeNotification.instances).toHaveLength(0);
-
-  mentions.present(message({ room_id: SIBLING, event_id: '$3', mention: true }));
+  // The push rules already decided that these notifications arrive; the merge adds no filter.
+  notifications.present(message({ room_id: PRIMARY, event_id: '$p' }));
   await vi.waitFor(() => {
     expect(FakeNotification.instances).toHaveLength(1);
   });
+  notifications.present(message({ room_id: SIBLING, event_id: '$s' }));
+  notifications.present(message({ room_id: '!plain:example.org', event_id: '$u' }));
+  await vi.waitFor(() => {
+    expect(FakeNotification.instances).toHaveLength(3);
+  });
+  const titles = FakeNotification.instances.map((posted) => posted.title);
+  expect(titles).toEqual(['Jane Doe', 'Jane Doe', 'Telegram']);
 });
 
 test('reading a merge dismisses its alert, retires the children and suppresses new ones', async () => {

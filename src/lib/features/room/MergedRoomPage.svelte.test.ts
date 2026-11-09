@@ -28,6 +28,10 @@ const roomsFixture = vi.hoisted(() => ({
   modes: {} as Record<string, NotificationModeView>,
   notificationsFor: (_room: RoomListItemView): UnreadCount => ({ unread: 0, highlight: 0 }),
   unreadForMerge: (_merge: MergeUnreadSource): UnreadCount => ({ unread: 0, highlight: 0 }),
+  badgeUnreadForMerge: (_merge: MergeUnreadSource): UnreadCount => ({ unread: 0, highlight: 0 }),
+  byId(roomId: string | null | undefined): RoomListItemView | undefined {
+    return this.rooms.find((candidate) => candidate.room_id === roomId);
+  },
   typing: {} as Record<string, string[]>,
   typingUserIds(roomId: string): readonly string[] {
     return this.typing[roomId] ?? [];
@@ -210,6 +214,12 @@ vi.mock('#lib/rooms/room-list.svelte.js', async (importOriginal) => {
     });
   roomsFixture.notificationsFor = (room) => roomNotifications(withMode(room));
   roomsFixture.unreadForMerge = (merge) =>
+    mergeUnread(
+      merge,
+      (roomId) => roomsFixture.rooms.find((candidate) => candidate.room_id === roomId),
+      (room) => roomUnread(withMode(room))
+    );
+  roomsFixture.badgeUnreadForMerge = (merge) =>
     mergeUnread(
       merge,
       (roomId) => roomsFixture.rooms.find((candidate) => candidate.room_id === roomId),
@@ -836,7 +846,7 @@ test('replying to a message locks the target to its own room, and it persists', 
 
   // A real manual pick persists past an unrelated change, exactly like a
   // direct picker tap would (unlike a one-send-only reply-lock).
-  mergedRooms.setNotifications(mergeId, 'mentions');
+  mergedRooms.rename(mergeId, 'Renamed');
   await tick();
   expect(document.querySelector('.merge-target-button')?.getAttribute('aria-label')).toContain(
     'Discord'
@@ -1812,25 +1822,20 @@ test('subscribes with hidden events per the preference and restarts when it chan
   }
 });
 
-test('the window title leaves out mentions from muted rooms and muted merges', async () => {
+test('the window title leaves out mentions from muted rooms, including those of a merge', async () => {
   const mergeId = mergedRooms.createMerge(
     'Jane Doe',
     ['!a:example.org', '!b:example.org'],
     '!a:example.org'
   );
-  const mutedMergeId = mergedRooms.createMerge(
-    'Muted',
-    ['!m1:example.org', '!m2:example.org'],
-    '!m1:example.org'
-  );
-  mergedRooms.setNotifications(mutedMergeId, 'mute');
+  mergedRooms.createMerge('Muted', ['!m1:example.org', '!m2:example.org'], '!m1:example.org');
   roomsFixture.rooms = [
     room({ room_id: '!a:example.org', highlight: 2 }),
     room({ room_id: '!b:example.org', highlight: 4 }),
     room({ room_id: '!m1:example.org', highlight: 8 }),
     room({ room_id: '!other:example.org', highlight: 1 }),
   ];
-  roomsFixture.modes = { '!b:example.org': 'mute' };
+  roomsFixture.modes = { '!b:example.org': 'mute', '!m1:example.org': 'mute' };
   activeMergedTimelineMock.mockReturnValue(fakeActive(fakeTimeline()));
 
   const instance = mount(MergedRoomPageHarness, { target: document.body, props: { mergeId } });

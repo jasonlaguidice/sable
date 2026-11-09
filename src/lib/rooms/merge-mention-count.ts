@@ -1,20 +1,15 @@
 import type { RoomListItemView } from '#src/generated/protocol';
 
-import { mergeIdForChildRoom, type Merge } from './merged-rooms.svelte.js';
 import type { RoomUnread } from './unread.js';
 
-// The account-wide mention count shown in the window title. A room muted by
-// its own notification mode or by the merge it belongs to adds nothing.
+// The account-wide mention count shown in the window title. `notificationsFor`
+// already resolves each room's own notification rule, so a room that mutes or
+// narrows itself to mentions adds nothing here either.
 export function mentionCount(
   rooms: readonly RoomListItemView[],
-  notificationsFor: RoomUnread,
-  merges: Record<string, Merge>
+  notificationsFor: RoomUnread
 ): number {
   return rooms
     .filter((room) => room.state === 'joined' && room.room_kind !== 'space')
-    .reduce((total, room) => {
-      const mergeId = mergeIdForChildRoom(merges, room.room_id);
-      if (mergeId !== null && merges[mergeId].notifications === 'mute') return total;
-      return total + notificationsFor(room).highlight;
-    }, 0);
+    .reduce((total, room) => total + notificationsFor(room).highlight, 0);
 }

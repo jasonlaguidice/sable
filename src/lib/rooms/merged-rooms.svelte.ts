@@ -1,7 +1,4 @@
-import type { NotificationModeView } from '#src/generated/protocol';
-
 const MIN_CHILDREN = 2;
-const NOTIFICATION_MODES: readonly NotificationModeView[] = ['all', 'mentions', 'mute'];
 
 export interface MergeChild {
   roomId: string;
@@ -23,7 +20,6 @@ export interface Merge {
   // auto-lock), seeded from `primary` at creation. Only an explicit user
   // action writes this field.
   lastManualTarget: string;
-  notifications: NotificationModeView;
 }
 
 export interface MergedRoom extends Merge {
@@ -47,7 +43,9 @@ function parseChild(value: unknown): MergeChild | null {
 function parseMerge(value: unknown): Merge | null {
   if (value === null || typeof value !== 'object') return null;
 
-  const { name, primary, children, autoFollow, lastManualTarget, notifications } = value as Record<
+  // Only the fields read here are kept, so a stored `notifications` key from an
+  // older build is ignored: every child now carries its own notification rule.
+  const { name, primary, children, autoFollow, lastManualTarget } = value as Record<
     string,
     unknown
   >;
@@ -56,9 +54,6 @@ function parseMerge(value: unknown): Merge | null {
   if (!Array.isArray(children)) return null;
   if (typeof autoFollow !== 'boolean') return null;
   if (typeof lastManualTarget !== 'string') return null;
-
-  const mode = NOTIFICATION_MODES.find((candidate) => candidate === notifications);
-  if (mode === undefined) return null;
 
   const parsedChildren = children
     .map(parseChild)
@@ -72,7 +67,6 @@ function parseMerge(value: unknown): Merge | null {
     children: parsedChildren,
     autoFollow,
     lastManualTarget,
-    notifications: mode,
   };
 }
 
@@ -139,7 +133,6 @@ export class MergedRoomsStore {
         children: children.map((roomId) => ({ roomId, icon: null })),
         autoFollow: true,
         lastManualTarget: primaryRoomId,
-        notifications: 'all',
       },
     };
     return id;
@@ -201,10 +194,6 @@ export class MergedRoomsStore {
     const merge = this.require(mergeId);
     this.assertChild(merge, roomId);
     this.update(mergeId, { ...merge, lastManualTarget: roomId });
-  }
-
-  setNotifications(mergeId: string, mode: NotificationModeView): void {
-    this.update(mergeId, { ...this.require(mergeId), notifications: mode });
   }
 
   setChildIcon(mergeId: string, roomId: string, icon: string | null): void {

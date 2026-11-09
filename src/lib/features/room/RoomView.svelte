@@ -24,7 +24,6 @@
   import { PinnedEvents, providePinnedEvents } from './timeline/pinned-events.svelte.js';
   import { useBookmarks } from '#lib/rooms/bookmarks.svelte.js';
   import { mentionCount as accountMentionCount } from '#lib/rooms/merge-mention-count.js';
-  import { mergedRooms } from '#lib/rooms/merged-rooms.svelte.js';
   import ConversationComposer from './conversation/ConversationComposer.svelte';
   import InlineEdit from './conversation/InlineEdit.svelte';
   import { Conversation } from './conversation/conversation.svelte.js';
@@ -380,9 +379,7 @@
     const key = ancestorSpaceKey;
     void abbreviations.load(resolvedRoomId, key === '' ? [] : key.split(','));
   });
-  let mentionCount = $derived(
-    accountMentionCount(roomList.rooms, roomList.notificationsFor, mergedRooms.merges)
-  );
+  let mentionCount = $derived(accountMentionCount(roomList.rooms, roomList.notificationsFor));
   let pageTitle = $derived(mentionCount > 0 ? `(${mentionCount}) ${roomName}` : roomName);
   const appLayout = new AppLayout();
   let phone = $derived(!appLayout.current);

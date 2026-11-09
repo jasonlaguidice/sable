@@ -95,9 +95,7 @@
   );
   let mergeAvatar = $derived(primaryRoom?.avatar_url ?? null);
 
-  let mentionCount = $derived(
-    accountMentionCount(roomList.rooms, roomList.notificationsFor, mergedRooms.merges)
-  );
+  let mentionCount = $derived(accountMentionCount(roomList.rooms, roomList.notificationsFor));
   let pageTitle = $derived(mentionCount > 0 ? `(${mentionCount}) ${mergeName}` : mergeName);
 
   let sourceBadges = $derived(buildMergeSourceBadges(merge, roomList.rooms));

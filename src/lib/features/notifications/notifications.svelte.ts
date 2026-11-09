@@ -310,9 +310,6 @@ export class NotificationCenter {
 
     const key = this.identityKeyFor(view.room_id);
     const merge = key === view.room_id ? null : (mergedRooms.merges[key] ?? null);
-    // A merge's own mute/mentions mode is client-side only, so no push rule covers it.
-    if (merge?.notifications === 'mute') return;
-    if (merge?.notifications === 'mentions' && !view.mention) return;
 
     const allowed = soundsAllowed();
     const chime = view.noisy !== false && preferences.notificationSounds && allowed;

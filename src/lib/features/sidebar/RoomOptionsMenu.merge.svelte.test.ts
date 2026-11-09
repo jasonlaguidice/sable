@@ -28,6 +28,7 @@ const coreStub = vi.hoisted(() => ({
     notifications: {
       settings: vi.fn(() => new Promise<never>(() => {})),
       setRoomNotificationMode: vi.fn(() => Promise.resolve(null)),
+      setRoomsNotificationMode: vi.fn(() => Promise.resolve(null)),
     },
     members: { permissions: vi.fn(() => new Promise<never>(() => {})) },
     spaces: { unjoinedSpaceParents: vi.fn(() => new Promise<never>(() => {})) },
@@ -51,7 +52,8 @@ vi.mock('$app/paths', () => ({
 
 vi.mock('#lib/core/context.js', () => ({ useCoreClient: () => coreStub }));
 vi.mock('#lib/i18n.js', () => ({ i18n: { t: (key: string) => key } }));
-vi.mock('#lib/ui/toasts.svelte.js', () => ({ toasts: { error: vi.fn() } }));
+const toastStub = vi.hoisted(() => ({ error: vi.fn(), undoable: vi.fn() }));
+vi.mock('#lib/ui/toasts.svelte.js', () => ({ toasts: toastStub }));
 
 // A look-alike of the real RoomList, backed by the fixture's rooms: the
 // merged rows decide their read/unread state through `unreadForMerge`, so that
@@ -70,9 +72,15 @@ vi.mock('#lib/rooms/room-list.svelte.js', async (importOriginal) => {
         return room ? (room.name ?? room.room_id) : roomId;
       },
       quietRoomIds: new Set<string>(),
-      unreadForMerge: (merge: { children: MergeChild[]; notifications: string }) =>
+      unreadForMerge: (merge: { children: MergeChild[] }) =>
         mergeUnread(
-          { children: merge.children, notifications: merge.notifications as NotificationModeView },
+          merge,
+          (roomId) => roomsFixture.rooms.find((room) => room.room_id === roomId),
+          (room) => roomUnread(room)
+        ),
+      badgeUnreadForMerge: (merge: { children: MergeChild[] }) =>
+        mergeUnread(
+          merge,
           (roomId) => roomsFixture.rooms.find((room) => room.room_id === roomId),
           (room) => roomUnread(room)
         ),
@@ -136,8 +144,7 @@ function requireItem(text: string): HTMLElement {
   return item;
 }
 
-// The merge's own store entry: the menu edits its notification mode and
-// dissolves it through that store.
+// The merge's own store entry, which the menu dissolves through that store.
 function makeMerge(name: string, childRoomIds: string[], primaryRoomId: string): MergedRoom {
   const mergeId = mergedRooms.createMerge(name, childRoomIds, primaryRoomId);
   const merge = mergedRooms.list.find((entry) => entry.id === mergeId);
@@ -161,6 +168,8 @@ async function openMenu(
 
 beforeEach(() => {
   roomsFixture.rooms = [];
+  coreStub.rpc.notifications.setRoomsNotificationMode.mockClear();
+  toastStub.undoable.mockClear();
   mergedRooms.replace({});
   pageStub.params = {};
   pageStub.state = {};
@@ -183,39 +192,82 @@ test('a merged row hides the room-only entries and offers its own', async () => 
   expect(anyItem('mergeInfo.dissolve')).toBeDefined();
 });
 
-test('a merged row offers its own notification submenu, checked to its mode', async () => {
-  const rooms = [room({ room_id: '!a:example.org' }), room({ room_id: '!b:example.org' })];
-  roomsFixture.rooms = rooms;
-  const merge = makeMerge('Team Chat', ['!a:example.org', '!b:example.org'], '!a:example.org');
+function notifyItems(): HTMLElement[] {
+  return ['room.notifyAll', 'room.notifyMentions', 'room.notifyMute'].map((label) =>
+    requireItem(label)
+  );
+}
 
+function checkedLabels(): string[] {
+  return notifyItems()
+    .filter((item) => item.querySelector('.menu-check')?.textContent === '✓')
+    .map((item) => item.textContent.replace('✓', '').trim());
+}
+
+async function openNotificationSubmenu(merge: MergedRoom) {
   const user = await openMenu({ merge });
-
   await user.click(requireItem('room.menuNotifications'));
-
   await vi.waitFor(() => {
     expect(anyItem('room.notifyAll')).toBeDefined();
     expect(anyItem('room.notifyMentions')).toBeDefined();
     expect(anyItem('room.notifyMute')).toBeDefined();
   });
-  expect(merge.notifications).toBe('all');
-});
+  return user;
+}
 
-test('choosing a notification mode writes it to the merged room itself', async () => {
-  const rooms = [room({ room_id: '!a:example.org' }), room({ room_id: '!b:example.org' })];
-  roomsFixture.rooms = rooms;
+const MUTED: RoomListItemView['notification'] = { room: 'mute', default: 'all' };
+
+test('a merged row offers a notification submenu with nothing checked while its children disagree', async () => {
+  roomsFixture.rooms = [
+    room({ room_id: '!a:example.org', notification: MUTED }),
+    room({ room_id: '!b:example.org' }),
+  ];
   const merge = makeMerge('Team Chat', ['!a:example.org', '!b:example.org'], '!a:example.org');
 
-  const user = await openMenu({ merge });
+  await openNotificationSubmenu(merge);
 
-  await user.click(requireItem('room.menuNotifications'));
+  expect(checkedLabels()).toEqual([]);
+});
+
+test('a merged row checks the one mode its children agree on', async () => {
+  roomsFixture.rooms = [
+    room({ room_id: '!a:example.org', notification: MUTED }),
+    room({ room_id: '!b:example.org', notification: MUTED }),
+  ];
+  const merge = makeMerge('Team Chat', ['!a:example.org', '!b:example.org'], '!a:example.org');
+
+  await openNotificationSubmenu(merge);
+
+  expect(checkedLabels()).toEqual(['room.notifyMute']);
+});
+
+test('choosing a notification mode writes it to every joined child in one call, with an undo toast', async () => {
+  roomsFixture.rooms = [
+    room({ room_id: '!a:example.org' }),
+    room({ room_id: '!b:example.org', notification: MUTED }),
+    room({ room_id: '!left:example.org', state: 'left' }),
+  ];
+  const merge = makeMerge(
+    'Team Chat',
+    ['!a:example.org', '!b:example.org', '!left:example.org'],
+    '!a:example.org'
+  );
+
+  const user = await openNotificationSubmenu(merge);
+  await user.click(requireItem('room.notifyMentions'));
+
   await vi.waitFor(() => {
-    expect(anyItem('room.notifyMute')).toBeDefined();
+    expect(coreStub.rpc.notifications.setRoomsNotificationMode).toHaveBeenCalledTimes(1);
   });
-
-  await user.click(requireItem('room.notifyMute'));
-
+  expect(coreStub.rpc.notifications.setRoomsNotificationMode).toHaveBeenCalledWith({
+    room_ids: ['!a:example.org', '!b:example.org'],
+    mode: 'mentions',
+  });
   await vi.waitFor(() => {
-    expect(mergedRooms.merges[merge.id]?.notifications).toBe('mute');
+    expect(toastStub.undoable).toHaveBeenCalledWith(
+      'room.mergeModeApplied',
+      expect.objectContaining({ label: 'common.undo' })
+    );
   });
 });
 
