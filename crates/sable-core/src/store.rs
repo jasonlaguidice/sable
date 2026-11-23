@@ -292,9 +292,12 @@ impl SessionStore for MemorySessionStore {
     }
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(test)]
+#[cfg(not(target_family = "wasm"))]
 mod tests {
-    use super::{FileSessionStore, SessionStore, write_atomic, write_atomic_private};
+    #[cfg(unix)]
+    use super::write_atomic_private;
+    use super::{FileSessionStore, SessionStore, write_atomic};
 
     #[test]
     fn concurrent_atomic_writers_publish_complete_files_without_leftovers() {

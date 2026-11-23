@@ -18,7 +18,14 @@
 
     return {
       get priority(): Priority {
-        return update !== null && update.version !== dismissedVersion ? 'update' : null;
+        if (update !== null && update.version !== dismissedVersion) {
+          return {
+            level: 'update',
+            icon: ArrowCircleUpIcon,
+          };
+        } else {
+          return null;
+        }
       },
 
       dismiss() {
@@ -47,7 +54,8 @@
   import type { Priority, PriorityProvider } from '#lib/features/sidebar/alerts.js';
   import ArrowCircleUpIcon from 'phosphor-svelte/lib/ArrowCircleUpIcon';
 
-  let { dismiss, update }: PriorityProvider<{ update: MobileUpdate | null }> = $props();
+  let { dismiss, update }: PriorityProvider<{ update: MobileUpdate | null; dismiss(): void }> =
+    $props();
 </script>
 
 <AlertBanner icon={ArrowCircleUpIcon}>

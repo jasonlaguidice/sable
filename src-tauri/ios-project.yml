@@ -25,18 +25,6 @@ settingGroups:
         DEPLOYMENT_POSTPROCESSING: YES
         STRIP_INSTALLED_PRODUCT: YES
         STRIP_STYLE: all
-targetTemplates:
-  app:
-    type: application
-    sources:
-      - path: Sources
-      - path: ../../ios/Sentry
-    scheme:
-      environmentVariables:
-        RUST_BACKTRACE: full
-        RUST_LOG: info
-    settings:
-      groups: [app]
 targets:
   SableNotificationService:
     type: app-extension
@@ -64,6 +52,7 @@ targets:
         keychain-access-groups: [$(AppIdentifierPrefix){{app.identifier}}.shared]
         com.apple.developer.default-data-protection: NSFileProtectionCompleteUntilFirstUserAuthentication
         com.apple.developer.usernotifications.communication: true
+        com.apple.developer.usernotifications.time-sensitive: true
     settings:
       groups: [app]
       base:
@@ -128,6 +117,7 @@ targets:
     platform: iOS
     sources:
       - path: Sources
+      - path: ../../ios/Sentry
       - path: ../../ios/Network
       - path: ../../ios/Auth
       - path: ../../ios/Conversations
@@ -190,6 +180,7 @@ targets:
         CFBundleShortVersionString: {{apple.bundle-version-short}}
         CFBundleVersion: "{{apple.bundle-version}}"
         NSPhotoLibraryAddUsageDescription: Sable saves images and videos to your photo library.
+        NSPhotoLibraryUsageDescription: Sable shows your recent photos and videos so you can send them.
         # Mirrors plugins.deep-link in tauri.conf.json: the plugin only patches
         # these in when cargo reruns its build script, so a fresh `tauri ios
         # init` silently loses them unless they live here.
@@ -205,6 +196,7 @@ targets:
       properties:
         aps-environment: development
         com.apple.developer.usernotifications.communication: true
+        com.apple.developer.usernotifications.time-sensitive: true
         com.apple.security.application-groups: [group.{{app.identifier}}]
         keychain-access-groups: [$(AppIdentifierPrefix){{app.identifier}}.shared]
         com.apple.developer.default-data-protection: NSFileProtectionCompleteUntilFirstUserAuthentication

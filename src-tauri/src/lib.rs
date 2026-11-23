@@ -31,7 +31,7 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use sable_core::{
     Core,
-    protocol::{CoreEvent, RpcError},
+    protocol::{CoreEvent, RpcCode, RpcError},
 };
 use tauri::{
     AppHandle, Manager, State,
@@ -59,7 +59,7 @@ struct SinkState {
 }
 
 impl EventSink {
-    fn replace(&self, channel: Channel<Vec<CoreEvent>>) -> bool {
+    fn replace(&self, channel: Channel<Vec<CoreEvent>>) {
         let mut state = self
             .0
             .lock()
@@ -69,7 +69,16 @@ impl EventSink {
             let tail = pending.split_off(pending.len().min(EVENT_BATCH_LIMIT));
             let _ = channel.send(std::mem::replace(&mut pending, tail));
         }
-        state.channel.replace(channel).is_some()
+        state.channel = Some(channel);
+    }
+
+    fn detach(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .channel
+            .take()
+            .is_some()
     }
 
     fn send(&self, events: Vec<CoreEvent>) {
@@ -150,7 +159,7 @@ trait Carried {
     fn metadata<T: serde::de::DeserializeOwned>(&self) -> Result<T, RpcError> {
         self.header("request")
             .and_then(|json| serde_json::from_str(&json).ok())
-            .ok_or(RpcError::InvalidMedia)
+            .ok_or_else(|| RpcCode::InvalidMedia.into())
     }
 }
 
@@ -158,7 +167,7 @@ impl Carried for Base64Invoke {
     fn bytes(&self) -> Result<Vec<u8>, RpcError> {
         STANDARD
             .decode(&self.bytes)
-            .map_err(|_| RpcError::InvalidMedia)
+            .map_err(|_| RpcCode::InvalidMedia.into())
     }
 
     fn header(&self, name: &str) -> Option<String> {
@@ -175,30 +184,43 @@ impl Carried for Request<'_> {
 
     fn bytes(&self) -> Result<Vec<u8>, RpcError> {
         let InvokeBody::Raw(bytes) = self.body() else {
-            return Err(RpcError::InvalidMedia);
+            return Err(RpcCode::InvalidMedia.into());
         };
         Ok(bytes.clone())
     }
 }
 
-async fn carried_attachment(
-    core: &sable_core::Core,
-    request: &impl Carried,
-) -> Result<(), RpcError> {
+async fn carried_attachment(core: &Core, request: &impl Carried) -> Result<(), RpcError> {
     Box::pin(core.send_attachment(request.metadata()?, request.bytes()?)).await
 }
 
-async fn carried_upload(
-    core: &sable_core::Core,
-    request: &impl Carried,
-) -> Result<String, RpcError> {
-    let mime = request.header("mime").ok_or(RpcError::InvalidMedia)?;
+async fn carried_upload(core: &Core, request: &impl Carried) -> Result<String, RpcError> {
+    let mime = request.header("mime").ok_or(RpcCode::InvalidMedia)?;
     core.upload_media(mime, request.bytes()?).await
 }
 
-async fn carried_gallery(core: &sable_core::Core, request: &impl Carried) -> Result<(), RpcError> {
+async fn carried_gallery(core: &Core, request: &impl Carried) -> Result<(), RpcError> {
     core.send_gallery(request.metadata()?, request.bytes()?)
         .await
+}
+
+async fn carried_rtc(core: &Arc<Core>, request: &impl Carried) -> Result<Response, RpcError> {
+    let session = request.header("session").ok_or(RpcCode::InvalidMedia)?;
+    let bytes = core.rtc_data(&session, &request.bytes()?).await?;
+    Ok(Response::new(bytes))
+}
+
+#[tauri::command]
+async fn rtc_data(state: State<'_, AppState>, request: Request<'_>) -> Result<Response, RpcError> {
+    carried_rtc(&state.core, &request).await
+}
+
+#[tauri::command]
+async fn rtc_data_base64(
+    state: State<'_, AppState>,
+    request: Base64Invoke,
+) -> Result<Response, RpcError> {
+    carried_rtc(&state.core, &request).await
 }
 
 #[tauri::command]
@@ -255,10 +277,7 @@ async fn upload_media_base64(
     reason = "tauri extracts command state by value"
 )]
 fn subscribe_events(state: State<'_, AppState>, channel: Channel<Vec<CoreEvent>>) {
-    if state.event_sink.replace(channel) {
-        let core = state.core.clone();
-        tauri::async_runtime::spawn(async move { core.end_all_calls().await });
-    }
+    state.event_sink.replace(channel);
 }
 
 #[tauri::command]
@@ -323,6 +342,7 @@ struct NotificationPolicy {
     clear_on_read: bool,
     private_receipts: bool,
     quiet_when_active_elsewhere: bool,
+    in_app_banners: bool,
 }
 
 #[tauri::command]
@@ -342,6 +362,7 @@ async fn set_notification_policy(
             clear_on_read,
             private_receipts,
             quiet_when_active_elsewhere,
+            in_app_banners,
         } = policy;
         app.sable_push()
             .set_policy(tauri_plugin_sable_push::Policy {
@@ -353,12 +374,13 @@ async fn set_notification_policy(
                 clear_on_read,
                 private_receipts,
                 quiet_when_active_elsewhere,
+                in_app_banners,
             })
             .await
-            .map_err(|_| RpcError::Unavailable)?;
+            .map_err(|_| RpcCode::Unavailable)?;
     }
     #[cfg(target_os = "ios")]
-    ios::write_push_policy(policy).map_err(|_| RpcError::Unavailable)?;
+    ios::write_push_policy(policy).map_err(|_| RpcCode::Unavailable)?;
     #[cfg(not(target_os = "android"))]
     let _ = &app;
     #[cfg(desktop)]
@@ -502,6 +524,7 @@ fn setup(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn std::error::Err
     #[cfg(target_os = "ios")]
     if let Some(window) = app.get_webview_window("main") {
         ios::hide_form_accessory_bar(&window);
+        ios::relayout_on_keyboard_hide(&window);
     }
 
     map_tiles::cleanup_cache(app.handle());
@@ -549,6 +572,10 @@ fn session_store(data_dir: &std::path::Path) -> Box<dyn sable_core::store::Sessi
 
 #[cfg(mobile)]
 fn set_mobile_activity(core: Arc<Core>, active: bool) {
+    tauri::async_runtime::spawn({
+        let core = core.clone();
+        async move { core.update_app_in_foreground(active).await }
+    });
     let revision = core.set_app_active(active);
     #[cfg(target_os = "ios")]
     let background_task = (!active).then(|| ios::BackgroundTask::begin("Pause sync"));
@@ -629,14 +656,17 @@ async fn dismiss_read_room_notifications(
     reason = "tauri extracts command inputs by value"
 )]
 fn open_external_url(app: AppHandle<tauri::Wry>, url: String) -> Result<(), RpcError> {
-    let parsed = tauri::Url::parse(&url).map_err(|_| RpcError::Denied)?;
-    if !matches!(parsed.scheme(), "http" | "https" | "mailto" | "tel") {
-        return Err(RpcError::Denied);
+    let parsed = tauri::Url::parse(&url).map_err(|_| RpcCode::Denied)?;
+    let scheme = parsed.scheme();
+    if !sable_core::matrix_html::link_scheme_allowed(scheme)
+        || matches!(scheme, "tauri" | "sable-app")
+    {
+        return Err(RpcCode::Denied.into());
     }
 
     app.opener()
         .open_url(parsed.to_string(), None::<String>)
-        .map_err(|_| RpcError::Unavailable)
+        .map_err(|_| RpcCode::Unavailable.into())
 }
 
 async fn restore_ahead_of_webview(core: Arc<Core>) {
@@ -661,6 +691,16 @@ fn spawn_event_pump<R: tauri::Runtime>(
                     _ => None,
                 })
                 .collect();
+            for event in &batch {
+                if let CoreEvent::Failure {
+                    log_id,
+                    context,
+                    report,
+                } = event
+                {
+                    sentry::capture_failure(log_id, context, report);
+                }
+            }
             event_sink.send(std::mem::take(&mut batch));
 
             if showing.is_empty() {
@@ -692,10 +732,8 @@ fn install_logging() {
     let console = paranoid_android::layer("sable");
     #[cfg(not(target_os = "android"))]
     let console = tracing_subscriber::fmt::layer();
-    let sentry = ::sentry::integrations::tracing::layer()
-        .event_filter(sentry::tracing_filter)
-        .span_filter(|_| false);
     let subscriber = tracing_subscriber::registry()
+        .with(sable_core::binding::ErrorLayer::default().with_filter(filter()))
         .with(console.with_filter(filter()))
         .with(
             tracing_subscriber::fmt::layer()
@@ -704,7 +742,7 @@ fn install_logging() {
                 .with_writer(debug_log::MakeDebugLogWriter)
                 .with_filter(filter()),
         )
-        .with(sentry);
+        .with(sentry::tracing_layer());
     if let Err(error) = subscriber.try_init() {
         eprintln!("could not install the log subscriber: {error}");
     }
@@ -726,7 +764,9 @@ fn with_platform_plugins(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<
     #[cfg(feature = "geolocation")]
     let builder = builder.plugin(tauri_plugin_geolocation::init());
 
-    let builder = builder.plugin(tauri_plugin_sharekit::init());
+    let builder = builder
+        .plugin(tauri_plugin_sharekit::init())
+        .plugin(tauri_plugin_native_audio::init());
 
     #[cfg(target_os = "android")]
     let builder = builder.plugin(tauri_plugin_android_fs::init());
@@ -738,7 +778,15 @@ fn app_builder(sentry_client: Option<&::sentry::Client>) -> tauri::Builder<tauri
     let builder = tauri::Builder::<tauri::Wry>::new();
     #[cfg(target_os = "ios")]
     let builder = builder.on_web_content_process_terminate(|webview| {
-        tracing::error!("webview content process terminated");
+        // iOS reclaims a suspended app's page, which is routine.
+        let visible = webview
+            .try_state::<AppState>()
+            .is_some_and(|state| state.core.is_app_active());
+        if visible {
+            tracing::error!("webview content process terminated");
+        } else {
+            tracing::warn!("webview content process terminated in the background");
+        }
         // WebKit leaves the page blank until reloaded.
         if let Err(error) = webview.reload() {
             tracing::error!(%error, "webview reload failed");
@@ -766,6 +814,22 @@ fn app_builder(sentry_client: Option<&::sentry::Client>) -> tauri::Builder<tauri
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_notifications::init())
         .register_asynchronous_uri_scheme_protocol(map_tiles::TILE_URI_SCHEME, map_tiles::respond)
+        .on_page_load(|webview, payload| {
+            if payload.event() != tauri::webview::PageLoadEvent::Started {
+                return;
+            }
+            debug_log::detach();
+            if let Some(state) = webview.try_state::<AppState>()
+                && state.event_sink.detach()
+            {
+                let core = state.core.clone();
+                let dropping = core.drop_open_subscriptions();
+                tauri::async_runtime::spawn(async move {
+                    dropping.await;
+                    core.end_all_calls().await;
+                });
+            }
+        })
         .setup(setup)
 }
 
@@ -788,6 +852,8 @@ pub fn run() {
             send_attachment_base64,
             upload_media,
             upload_media_base64,
+            rtc_data,
+            rtc_data_base64,
             open_external_url,
             register_push,
             unregister_push,
@@ -813,6 +879,14 @@ pub fn run() {
             #[cfg(target_os = "ios")]
             ios::save_media_to_photos,
             #[cfg(target_os = "ios")]
+            ios::recent_media,
+            #[cfg(target_os = "ios")]
+            ios::recent_media_thumbnail,
+            #[cfg(target_os = "ios")]
+            ios::recent_media_file,
+            #[cfg(target_os = "ios")]
+            ios::h264_from_hevc,
+            #[cfg(target_os = "ios")]
             ios::open_in_app_auth_url,
             #[cfg(target_os = "ios")]
             ios::close_in_app_auth_window,
@@ -826,8 +900,14 @@ pub fn run() {
             ios::haptic_feedback,
             #[cfg(target_os = "ios")]
             ios::set_system_bars_hidden,
+            #[cfg(target_os = "ios")]
+            ios::set_keep_screen_on,
+            #[cfg(target_os = "ios")]
+            ios::set_badge_count,
             #[cfg(target_os = "android")]
             mobile::copy_image_to_clipboard,
+            #[cfg(target_os = "android")]
+            mobile::recent_media,
             #[cfg(target_os = "android")]
             mobile::haptic_feedback,
             #[cfg(target_os = "android")]
@@ -836,6 +916,8 @@ pub fn run() {
             mobile::set_navigation_bar_light,
             #[cfg(target_os = "android")]
             mobile::set_system_bars_hidden,
+            #[cfg(target_os = "android")]
+            mobile::set_keep_screen_on,
             #[cfg(target_os = "android")]
             mobile::set_window_background
         ])
@@ -850,8 +932,19 @@ pub fn run() {
     app.run(|app, event| {
         if matches!(event, tauri::RunEvent::Exit) {
             hang_up_before_exit(app);
+            #[cfg(target_os = "android")]
+            exit_without_destructors();
         }
     });
+}
+
+/// tao's `exit()` would run C++ static destructors under live binder and
+/// webview threads, aborting on a destroyed mutex.
+#[cfg(target_os = "android")]
+#[expect(unsafe_code, reason = "libc::_exit has no safe wrapper")]
+fn exit_without_destructors() -> ! {
+    // SAFETY: `_exit` takes no pointers and never returns.
+    unsafe { libc::_exit(0) }
 }
 
 const EXIT_HANGUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
@@ -899,8 +992,8 @@ mod tests {
         });
 
         let sink = EventSink::default();
-        assert!(!sink.replace(first));
-        assert!(sink.replace(second));
+        sink.replace(first);
+        sink.replace(second);
         sink.send(vec![CoreEvent::SessionEnded {
             reason: "test".to_owned(),
         }]);

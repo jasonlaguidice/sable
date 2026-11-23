@@ -10,6 +10,7 @@
   sable-wasm-bindgen-cli,
   binaryen,
   lld,
+  llvmPackages,
 }:
 
 let
@@ -25,14 +26,14 @@ stdenv.mkDerivation (finalAttrs: {
 
   cargoDeps = rustPlatform.fetchCargoVendor {
     inherit (finalAttrs) src;
-    hash = "sha256-/KMNPgiuHiVvsKlKATXEGMHWVdr0lrIeSzWGpvEutBQ=";
+    hash = "sha256-50Q37gFxq2MYSCE1Ojy44+WQUtEsat2dQg/Ht6FtuTk=";
   };
 
   pnpmDeps = fetchPnpmDeps {
     inherit (finalAttrs) pname version src;
     inherit pnpm;
     fetcherVersion = 4;
-    hash = "sha256-R7zAnL8MApMBGHjN8hOBp3oLI01F8PsYFZcMPKMZdig=";
+    hash = "sha256-CbhaU2lojoCR1AG5AEZBSHz/amFO3ewvZ1bml+gLG+0=";
   };
 
   nativeBuildInputs = [
@@ -48,6 +49,8 @@ stdenv.mkDerivation (finalAttrs: {
   ];
 
   env = {
+    CC_wasm32_unknown_unknown = lib.getExe llvmPackages.clang-unwrapped;
+    AR_wasm32_unknown_unknown = lib.getExe' llvmPackages.bintools-unwrapped "llvm-ar";
     SABLE_FOSS = "1";
     VITE_APP_VERSION = finalAttrs.version;
     VITE_BUILD_HASH = src.shortRev or src.dirtyShortRev or "";

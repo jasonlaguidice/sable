@@ -9,9 +9,10 @@ use serde::{Deserialize, Serialize};
 use sable_model::bot_commands::BotCommand;
 
 use super::{Handler, Json};
-use crate::protocol::{AbbreviationView, RpcError, HistoryVisibilityView, JoinRuleView, RoomStateEventView};
-use crate::{Core, ResultExt, account_data, presence};
+use crate::protocol::{AbbreviationView, RpcError, HistoryVisibilityView, PresenceHintView, JoinRuleView, RoomRulesSettingsView, RoomRulesView, RoomStateEventView};
+use crate::{Core, ResultExt, account_data};
 use crate::media::mxc_uri;
+use crate::room_rules::RulesEdit;
 use crate::room_settings::AclEdit;
 
 domain! {
@@ -26,9 +27,15 @@ domain! {
     set_banner,
     member_list_threshold,
     set_member_list_threshold,
+    presence_hint,
+    set_presence_hint,
     update_server_acl,
     abbreviations,
     set_abbreviations,
+    rules,
+    accept_rules,
+    own_rules,
+    set_rules,
     event,
     events,
     events_raw,
@@ -61,7 +68,7 @@ impl Handler for SetNameParams {
             .await?
             .set_name(self.name.unwrap_or_default())
             .await
-            .map_err(|error| core.room_error("set_room_name", error))?;
+            .or_failed(core, "set_room_name")?;
         Ok(())
     }
 }
@@ -89,7 +96,7 @@ impl Handler for SetTopicParams {
             .await?
             .send_state_event(topic_content(&self.topic))
             .await
-            .map_err(|error| core.room_error("set_room_topic", error))?;
+            .or_failed(core, "set_room_topic")?;
         Ok(())
     }
 }
@@ -113,13 +120,13 @@ impl Handler for SetAvatarParams {
             Some(url) => {
                 room.set_avatar_url(&mxc_uri(&url)?, None)
                     .await
-                    .map_err(|error| core.room_error("set_room_avatar", error))?;
+                    .or_failed(core, "set_room_avatar")?;
             }
             // State cannot be deleted, so empty content is the removal.
             None => {
                 room.send_state_event(RoomAvatarEventContent::new())
                     .await
-                    .map_err(|error| core.room_error("clear_room_avatar", error))?;
+                    .or_failed(core, "clear_room_avatar")?;
             }
         }
 
@@ -269,6 +276,37 @@ impl Handler for SetMemberListThresholdParams {
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
+pub struct PresenceHintParams {
+    #[cfg_attr(feature = "typegen", specta(type = String))]
+    pub room_id: OwnedRoomId,
+}
+
+impl Handler for PresenceHintParams {
+    type Ok = PresenceHintView;
+
+    async fn run(self, core: &Arc<Core>) -> Result<PresenceHintView, RpcError> {
+        core.presence_hint(&self.room_id).await
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
+pub struct SetPresenceHintParams {
+    #[cfg_attr(feature = "typegen", specta(type = String))]
+    pub room_id: OwnedRoomId,
+    pub hint: PresenceHintView,
+}
+
+impl Handler for SetPresenceHintParams {
+    type Ok = ();
+
+    async fn run(self, core: &Arc<Core>) -> Result<(), RpcError> {
+        core.set_presence_hint(self.room_id, self.hint).await
+    }
+}
+
 /// Server globs to add to and remove from each list.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
@@ -408,6 +446,85 @@ impl Handler for FullStateParams {
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
+pub struct RulesParams {
+    #[cfg_attr(feature = "typegen", specta(type = String))]
+    pub room_id: OwnedRoomId,
+}
+
+impl Handler for RulesParams {
+    type Ok = Option<RoomRulesView>;
+
+    async fn run(self, core: &Arc<Core>) -> Result<Option<RoomRulesView>, RpcError> {
+        core.room_rules(&self.room_id).await
+    }
+}
+
+/// `room_id` is the view's `source_room_id` and `version` the one it showed.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
+pub struct AcceptRulesParams {
+    #[cfg_attr(feature = "typegen", specta(type = String))]
+    pub room_id: OwnedRoomId,
+    #[cfg_attr(feature = "typegen", specta(type = specta_typescript::Number))]
+    pub version: i64,
+}
+
+impl Handler for AcceptRulesParams {
+    type Ok = ();
+
+    async fn run(self, core: &Arc<Core>) -> Result<(), RpcError> {
+        core.accept_room_rules(self.room_id, self.version).await
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
+pub struct OwnRulesParams {
+    #[cfg_attr(feature = "typegen", specta(type = String))]
+    pub room_id: OwnedRoomId,
+}
+
+impl Handler for OwnRulesParams {
+    type Ok = RoomRulesSettingsView;
+
+    async fn run(self, core: &Arc<Core>) -> Result<RoomRulesSettingsView, RpcError> {
+        core.room_rules_settings(&self.room_id).await
+    }
+}
+
+/// An empty `body` removes the rules. `notify` asks members to accept again.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
+pub struct SetRulesParams {
+    #[cfg_attr(feature = "typegen", specta(type = String))]
+    pub room_id: OwnedRoomId,
+    pub body: String,
+    #[serde(default)]
+    pub formatted: Option<String>,
+    pub require_acceptance: bool,
+    #[cfg_attr(feature = "typegen", specta(type = Option<String>))]
+    #[serde(default)]
+    pub delegate_to: Option<OwnedRoomId>,
+    pub notify: bool,
+}
+
+impl Handler for SetRulesParams {
+    type Ok = ();
+
+    async fn run(self, core: &Arc<Core>) -> Result<(), RpcError> {
+        let edit = RulesEdit {
+            body: self.body,
+            formatted: self.formatted,
+            require_acceptance: self.require_acceptance,
+            delegate_to: self.delegate_to,
+            notify: self.notify,
+        };
+        core.set_room_rules(self.room_id, &edit).await
+    }
+}
+
 /// Escape hatch for unmodelled state. `content` is validated only by the
 /// server, so prefer a typed command.
 #[derive(Debug, Deserialize)]
@@ -447,7 +564,7 @@ impl Handler for AccountDataParams {
         let event = core
             .with_open_stores(async || room.account_data(self.event_type.into()).await)
             .await
-            .map_err(|error| core.room_error("room_account_data", error))?;
+            .or_failed(core, "room_account_data")?;
 
         Ok(event
             .and_then(|raw| raw.get_field::<serde_json::Value>("content").ok().flatten())
@@ -470,7 +587,7 @@ impl Handler for AccountDataTypesParams {
         let types = account_data::room_server_types(
             &client,
             &self.room_id,
-            presence::state(core.desired_presence()),
+            core.sync_presence().await,
         )
         .await
         .or_failed(core, "room_account_data_types")?;
@@ -499,7 +616,7 @@ impl Handler for SetAccountDataParams {
             .await?
             .set_account_data_raw(self.event_type.into(), raw)
             .await
-            .map_err(|error| core.room_error("set_room_account_data", error))?;
+            .or_failed(core, "set_room_account_data")?;
         Ok(())
     }
 }
@@ -574,7 +691,7 @@ impl Handler for BotCommandsParams {
         let mut commands = core
             .bot_commands_for(&client, &room)
             .await
-            .map_err(|error| core.room_error("bot_commands", error))?;
+            .or_failed(core, "bot_commands")?;
         let nicknames = core.nicknames();
         for command in &mut commands {
             nicknames.apply_bot(command);

@@ -15,6 +15,7 @@ vi.mock('@sentry/sveltekit', () => ({ captureException }));
 const { createTauriTransport } = await import('./tauri');
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -39,6 +40,18 @@ test.each([undefined, false, true])(
     });
   }
 );
+
+test('sends an RTC frame as raw bytes with the session in a header', async () => {
+  invoke.mockResolvedValue(new Uint8Array([3]).buffer);
+  const transport = createTauriTransport();
+  const frame = new Uint8Array([1, 2]);
+
+  await expect(transport.rtcData('session id', frame)).resolves.toEqual(new Uint8Array([3]));
+  const call = invoke.mock.calls.at(-1) ?? [];
+  expect(call[0]).toBe('rtc_data');
+  expect(call[1]).toBe(frame);
+  expect(headersOf(call)).toEqual({ session: 'session%20id' });
+});
 
 test('percent-encodes the attachment request header', async () => {
   invoke.mockResolvedValue(undefined);
@@ -140,4 +153,25 @@ test.each(['attachment', 'gallery'])('carries %s thumbnails as binary', async (k
   expect(bytes.slice(24, 29)).toEqual(new Uint8Array([1, 2, 255, 216, 255]));
   expect(decodeURIComponent(headersOf(call).request)).not.toContain('bytes');
   if (kind === 'gallery') expect(bytes.slice(29)).toEqual(bytes.slice(0, 29));
+});
+
+test.each([
+  ['answers', true, []],
+  ['stays silent', false, [true]],
+])('a slow command with a core that %s reports the right stall state', async (_, answers, seen) => {
+  vi.useFakeTimers();
+  invoke.mockImplementation((command: string, args?: { method?: string }) => {
+    if (command !== 'call') return Promise.resolve(undefined);
+    if (args?.method === 'session.sync_status' && answers) return Promise.resolve('live');
+    return new Promise(() => {});
+  });
+  const transport = createTauriTransport();
+  const stalls: boolean[] = [];
+  transport.subscribeStall((stalled) => stalls.push(stalled));
+
+  void transport.call('members.list', { room_id: '!r:example.org' });
+  await vi.advanceTimersByTimeAsync(23_000);
+
+  expect(stalls).toEqual(seen);
+  transport.close();
 });

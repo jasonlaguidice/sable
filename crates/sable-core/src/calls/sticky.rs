@@ -3,14 +3,13 @@ use std::time::Duration;
 use crate::delayed_events::DelayedEventsSupport;
 use matrix_sdk::deserialized_responses::{EncryptionInfo, VerificationLevel, VerificationState};
 use matrix_sdk::{Client, Room};
-use ruma::api::client::sync::sync_events::v5;
+use ruma::api::client::sync::sync_events::msc4186 as v5;
 use ruma::events::{StateEventType, room::encrypted::OriginalSyncRoomEncryptedEvent};
 use ruma::serde::Raw;
 use ruma::{OwnedDeviceId, OwnedEventId};
 use serde_json::Value;
 
-const STICKY_DURATION_MS: u32 = 3_600_000;
-const ENCRYPTED_STICKY_DURATION_MS: u32 = 120_000;
+pub(super) const STICKY_DURATION_MS: u32 = 3_600_000;
 
 pub(super) struct StickySync {
     conn_id: String,
@@ -175,7 +174,7 @@ impl StickySync {
                     .filter_map(|event| serde_json::from_str(event.json().get()).ok()),
             );
         }
-        let now = super::keys::now_ms();
+        let now = crate::now_ms();
         let mut candidates = std::mem::take(&mut self.pending);
         candidates.retain(|(_, expires)| *expires > now);
         for value in events {
@@ -390,7 +389,7 @@ pub(super) async fn send(
     _client: &Client,
     room: &Room,
     content: impl serde::Serialize,
-) -> Result<ruma::OwnedEventId, matrix_sdk::Error> {
+) -> Result<OwnedEventId, matrix_sdk::Error> {
     send_wire(room, content, super::membership::RtcWire::Deployed).await
 }
 
@@ -398,13 +397,13 @@ pub(super) async fn send_wire(
     room: &Room,
     content: impl serde::Serialize,
     wire: super::membership::RtcWire,
-) -> Result<ruma::OwnedEventId, matrix_sdk::Error> {
+) -> Result<OwnedEventId, matrix_sdk::Error> {
     let content = serde_json::to_value(content)?;
-    let duration = match room.latest_encryption_state().await? {
-        matrix_sdk::EncryptionState::NotEncrypted => STICKY_DURATION_MS,
-        state if state.is_encrypted() => ENCRYPTED_STICKY_DURATION_MS,
+    match room.latest_encryption_state().await? {
+        matrix_sdk::EncryptionState::NotEncrypted => {}
+        state if state.is_encrypted() => {}
         _ => return Err(matrix_sdk::Error::InsufficientData),
-    };
+    }
     Ok(room
         .send_raw(
             if wire == super::membership::RtcWire::Stable {
@@ -414,7 +413,7 @@ pub(super) async fn send_wire(
             },
             content,
         )
-        .with_sticky_duration(Duration::from_millis(duration.into()))
+        .with_sticky_duration(Duration::from_millis(STICKY_DURATION_MS.into()))
         .await?
         .response
         .event_id)

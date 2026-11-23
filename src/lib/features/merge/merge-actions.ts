@@ -52,10 +52,9 @@ export function mergeHasUnread(
 export function markMergeRead(
   merge: Merge,
   rooms: readonly RoomListItemView[],
-  timeline: Pick<Rpc['timeline'], 'markRead'>,
-  privateReceipt = false
+  timeline: Pick<Rpc['timeline'], 'markRead'>
 ): void {
-  markRoomsRead(mergeChildRooms(merge, rooms), timeline, privateReceipt);
+  markRoomsRead(mergeChildRooms(merge, rooms), timeline);
 }
 
 export function markMergeUnread(

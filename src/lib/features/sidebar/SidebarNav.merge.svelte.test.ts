@@ -110,6 +110,7 @@ function dm(
     supports_restricted: true,
     supports_knock_restricted: true,
     space_children: [],
+    bridge: null,
     unread,
     notifying: unread,
     highlight: 0,

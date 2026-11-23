@@ -14,7 +14,7 @@ use crate::search::MessageIndex;
 pub(super) async fn empty_cache(
     server: &MatrixMockServer,
     client: &matrix_sdk::Client,
-    room_id: &matrix_sdk::ruma::OwnedRoomId,
+    room_id: &ruma::OwnedRoomId,
 ) -> (
     matrix_sdk::Room,
     matrix_sdk::event_cache::RoomEventCache,
@@ -94,7 +94,7 @@ fn test_a_cache_refill_costs_nothing_when_the_index_already_holds_it() {
             TimelineEvent::from_plaintext(
                 factory
                     .text_msg(*body)
-                    .event_id(&EventId::parse(format!("$refill{index}")).expect("an event id"))
+                    .event_id(EventId::parse(format!("$refill{index}")).expect("an event id"))
                     .into_raw_sync(),
             )
         })
@@ -603,7 +603,7 @@ fn test_a_plaintext_edit_cannot_rewrite_an_encrypted_message() {
     let encrypted = TimelineEvent::from_decrypted(
         DecryptedRoomEvent {
             event: serde_json::from_value(original.clone()).expect("original"),
-            encryption_info: std::sync::Arc::new(EncryptionInfo {
+            encryption_info: Arc::new(EncryptionInfo {
                 sender: user_id!("@alice:localhost").to_owned(),
                 sender_device: None,
                 forwarder: None,
@@ -665,7 +665,7 @@ async fn test_ignored_senders_are_read_from_the_store() {
 
     assert_eq!(
         client.subscribe_to_ignore_user_list_changes().get(),
-        [] as [matrix_sdk::ruma::OwnedUserId; 0]
+        Vec::<ruma::OwnedUserId>::new()
     );
     assert_eq!(
         core.ignored_senders().await,
@@ -912,6 +912,56 @@ async fn test_redacting_an_edit_brings_the_previous_body_back() {
         "a redacted edit must not leave its text searchable"
     );
     let hits = in_room(&index, &room_id, "deploying", 10, 0);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].event_id, original_id);
+
+    drop(room);
+}
+
+#[async_test]
+async fn test_a_live_pass_applies_an_edit_that_arrives_with_its_original() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room_id = room_id!("!live:localhost").to_owned();
+    let original_id = event_id!("$original");
+    let room = server.sync_joined_room(&client, &room_id).await;
+    let factory = EventFactory::new()
+        .room(&room_id)
+        .sender(user_id!("@kris:localhost"));
+
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(&room_id)
+                .add_timeline_event(
+                    factory
+                        .text_msg("the deploy pipeline is broken")
+                        .event_id(original_id),
+                )
+                .add_timeline_event(
+                    factory
+                        .text_msg("* the rollback finished")
+                        .edit(
+                            original_id,
+                            RoomMessageEventContentWithoutRelation::text_plain(
+                                "the rollback finished",
+                            ),
+                        )
+                        .event_id(event_id!("$edit")),
+                ),
+        )
+        .await;
+    let (cache, _drop) = client
+        .event_cache()
+        .unwrap()
+        .room(&room_id)
+        .await
+        .expect("room event cache");
+    let mut index = MessageIndex::new();
+    reingest_whole_room(&mut index, &cache, &room_id).await;
+
+    assert!(in_room(&index, &room_id, "deploy", 10, 0).is_empty());
+    let hits = in_room(&index, &room_id, "rollback", 10, 0);
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].event_id, original_id);
 

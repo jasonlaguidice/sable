@@ -72,6 +72,11 @@ test('mobile: Back returns to the selected space', async ({ page }) => {
     await expect(drawer).toHaveAttribute('aria-pressed', 'false');
     await page.goBack();
     await expect(drawer).toHaveAttribute('aria-pressed', 'true');
+    await expect(page).toHaveURL(new RegExp(`${random(name)}$`));
+    await expect(nav.locator(`a.room-row[href="${random(name)}"]`)).toHaveAttribute(
+      'aria-current',
+      'page'
+    );
     await expect(nav.getByRole('heading', { name, exact: true })).toBeVisible();
     await page.goForward();
     await expect(page).toHaveURL(new RegExp(`${random(name)}$`));
@@ -81,9 +86,9 @@ test('mobile: Back returns to the selected space', async ({ page }) => {
       await page.reload();
       await expect(drawer).toHaveAttribute('aria-pressed', 'false');
     }
-    await page.getByRole('button', { name: 'Back to rooms', exact: true }).click();
+    await page.getByRole('button', { name: /^Back to rooms/ }).click();
     await expect(drawer).toHaveAttribute('aria-pressed', 'true');
-    await expect(page).toHaveURL(new RegExp(`${general(name)}$`));
+    await expect(page).toHaveURL(new RegExp(`${random(name)}$`));
   }
 
   await page.goBack();
@@ -109,6 +114,10 @@ test('mobile: Back closes dialogs before returning to the list', async ({ page }
   await page.goBack();
   await expect(page.locator('#drawer-toggle')).toHaveAttribute('aria-pressed', 'true');
   await expect(nav.getByRole('heading', { name: 'Alpha', exact: true })).toBeVisible();
+  await expect(page).toHaveURL(new RegExp(`${general('Alpha')}$`));
+
+  await page.goBack();
+  await expect(page).toHaveURL(new RegExp(`${root('Alpha')}$`));
 });
 
 test('desktop Back keeps the selected space', async ({ page }) => {

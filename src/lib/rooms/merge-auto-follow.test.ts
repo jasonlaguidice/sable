@@ -34,6 +34,7 @@ function room(overrides: Partial<RoomListItemView> = {}): RoomListItemView {
     supports_restricted: true,
     supports_knock_restricted: true,
     space_children: [],
+    bridge: null,
     unread: 0,
     notifying: 0,
     highlight: 0,
@@ -53,7 +54,14 @@ function merge(overrides: Partial<Pick<Merge, 'children'>> = {}): Pick<Merge, 'c
   };
 }
 
-function item(overrides: Partial<TimelineItemView> = {}): TimelineItemView {
+// The omitted keys are derived by `withRowFields` or spread-widened by the
+// overrides, so they stay out of the parameter type and the base literal.
+type ItemOverrides = Omit<
+  Partial<TimelineItemView>,
+  'row' | 'visibility' | 'forwardable' | 'redactable' | 'shared_by' | 'redacted_on_ban'
+>;
+
+function item(overrides: ItemOverrides = {}): TimelineItemView {
   return withRowFields({
     id: 'item',
     event_id: '$item',
@@ -82,6 +90,8 @@ function item(overrides: Partial<TimelineItemView> = {}): TimelineItemView {
     per_message_profile: null,
     bundled_link_previews: [],
     link_previews_removed: null,
+    shared_by: null,
+    redacted_on_ban: null,
     mention: 'none',
     forwarded: null,
     forum_title: null,

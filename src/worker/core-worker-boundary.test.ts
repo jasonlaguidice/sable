@@ -1,4 +1,5 @@
 import { attachmentBytes } from '../transport/attachment-bytes';
+import { transportFailure } from '../transport';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { createCoreWorkerBoundary, type WorkerCore, type WorkerPort } from './core-worker-boundary';
@@ -29,6 +30,7 @@ function fakeCore(call: WorkerCore['call'] = () => Promise.resolve('null')): Wor
     sendAttachment: () => Promise.resolve(),
     sendGallery: () => Promise.resolve(),
     uploadMedia: () => Promise.resolve(''),
+    rtcData: () => Promise.resolve(new Uint8Array(new ArrayBuffer())),
     setActive: () => Promise.resolve(),
   };
 }
@@ -85,7 +87,7 @@ test('a core rejecting with a plain message fails the command', async () => {
 
   await port.send({ id: 1, call: { method: 'session.restore', params: {} } });
 
-  expect(port.messages).toEqual([{ id: 1, err: { code: 'failed', log_id: 'the media is gone' } }]);
+  expect(port.messages).toEqual([{ id: 1, err: transportFailure('the media is gone') }]);
 });
 
 test.each([undefined, false, true])(
@@ -172,6 +174,20 @@ test('asks the WASM core to forget a media source', async () => {
 
   expect(forgetMedia).toHaveBeenCalledWith('mxc://example.org/broken');
   expect(port.messages).toEqual([{ id: 1, uri: null }]);
+});
+
+test('passes an RTC frame to the core and returns the reply bytes', async () => {
+  const core = fakeCore();
+  const rtcData = vi.fn(() => Promise.resolve(new Uint8Array([9, 8])));
+  core.rtcData = rtcData;
+  const boundary = createCoreWorkerBoundary(Promise.resolve(core));
+  const port = new FakePort();
+  boundary.connect(port);
+
+  await port.send({ id: 1, rtc: { sessionId: 'session', frame: new Uint8Array([1, 2]) } });
+
+  expect(rtcData).toHaveBeenCalledWith('session', new Uint8Array([1, 2]));
+  expect(port.messages).toEqual([{ id: 1, bytes: new Uint8Array([9, 8]) }]);
 });
 
 test('passes gallery items and shared metadata to the WASM core', async () => {
@@ -304,6 +320,26 @@ test('sends the subscription snapshot before startup events buffered for its por
     },
   ]);
   expect(second.messages).toEqual([]);
+});
+
+test('a core failure reaches one page, so it is reported once', () => {
+  const boundary = createCoreWorkerBoundary(Promise.resolve(fakeCore(() => Promise.resolve('{}'))));
+  const first = new FakePort();
+  const second = new FakePort();
+  boundary.connect(first);
+  boundary.connect(second);
+  const failure = {
+    type: 'failure',
+    log_id: 'e1',
+    context: 'join_room',
+    report: { frames: [], http: null, span_trace: null },
+  };
+
+  boundary.handleEvent(JSON.stringify([failure, { type: 'sync_status', status: 'running' }]));
+
+  const status = { events: [{ type: 'sync_status', status: 'running' }] };
+  expect(first.messages).toEqual([status, { events: [failure] }]);
+  expect(second.messages).toEqual([status]);
 });
 
 test('forwards a core batch as one message per port', async () => {
@@ -467,7 +503,7 @@ test('a panic reaches every port and later commands fail instead of hanging', as
   expect(second.messages).toEqual([{ panic: { message: 'index out of bounds' } }]);
   expect(first.messages).toEqual([
     { panic: { message: 'index out of bounds' } },
-    { id: 1, err: { code: 'failed', log_id: 'core panicked: index out of bounds' } },
+    { id: 1, err: transportFailure('core panicked: index out of bounds') },
   ]);
 });
 
@@ -555,6 +591,21 @@ test('the lines after a log entry stay attached to it', () => {
   vi.useRealTimers();
 });
 
+test('a line the core marked as reported starts its own entry', () => {
+  vi.useFakeTimers();
+  const boundary = createCoreWorkerBoundary(Promise.resolve(fakeCore(() => Promise.resolve('{}'))));
+  const port = new FakePort();
+  boundary.connect(port);
+
+  boundary.handleLog('ERROR matrix_sdk: first(\n    detail,\n)\n\u001eERROR sable_core: second');
+  vi.advanceTimersByTime(250);
+
+  expect(port.messages).toEqual([
+    { logs: ['ERROR matrix_sdk: first(\n    detail,\n)', '\u001eERROR sable_core: second'] },
+  ]);
+  vi.useRealTimers();
+});
+
 test('overflowing the log buffer drops and reports the excess', () => {
   const setLogCapture = vi.fn();
   vi.useFakeTimers();
@@ -616,7 +667,7 @@ test('a reset request fails while another port is connected', () => {
 
   expect(terminate).not.toHaveBeenCalled();
   expect(first.messages).toEqual([
-    { id: 1, err: { code: 'failed', log_id: 'close other Sable tabs before resetting the cache' } },
+    { id: 1, err: transportFailure('close other Sable tabs before resetting the cache') },
   ]);
   expect(second.messages).toEqual([]);
 });
@@ -670,6 +721,70 @@ test('a superseded worker tells every page', () => {
   expect(second.messages).toEqual([{ superseded: true }]);
 });
 
+describe('foreground across tabs', () => {
+  const foregroundCalls = (call: ReturnType<typeof vi.fn<WorkerCore['call']>>) =>
+    call.mock.calls
+      .filter(([method]) => method === 'session.set_app_in_foreground')
+      .map(([, params]) => (JSON.parse(params) as { foreground: boolean }).foreground);
+
+  test('a hidden page cannot background the app while another page is visible', async () => {
+    const call = vi.fn<WorkerCore['call']>(() => Promise.resolve('null'));
+    const boundary = createCoreWorkerBoundary(Promise.resolve(fakeCore(call)));
+    const first = new FakePort();
+    const second = new FakePort();
+    boundary.connect(first);
+    boundary.connect(second);
+    await first.send({ visible: true });
+    await second.send({ visible: false });
+    await second.send({
+      id: 1,
+      call: { method: 'session.set_app_in_foreground', params: { foreground: false } },
+    });
+    expect(foregroundCalls(call)).toEqual([true]);
+    expect(second.messages).toEqual([{ id: 1, ok: null }]);
+  });
+
+  test('closing the last visible page backgrounds the app', async () => {
+    const call = vi.fn<WorkerCore['call']>(() => Promise.resolve('null'));
+    const boundary = createCoreWorkerBoundary(Promise.resolve(fakeCore(call)));
+    const first = new FakePort();
+    const second = new FakePort();
+    boundary.connect(first);
+    boundary.connect(second);
+    await first.send({ visible: true });
+    await second.send({ visible: false });
+    await first.send({ disconnect: true });
+    expect(first.onmessage).toBeNull();
+    await second.send({ visible: true });
+    expect(foregroundCalls(call)).toEqual([true, false, true]);
+  });
+
+  test('cache reset drains foreground updates before closing the stores', async () => {
+    const pending = Promise.withResolvers<string>();
+    const call = vi.fn<WorkerCore['call']>(() => pending.promise);
+    const stop = vi.fn(() => Promise.resolve());
+    const boundary = createCoreWorkerBoundary(
+      Promise.resolve(fakeCore(call)),
+      undefined,
+      undefined,
+      undefined,
+      stop
+    );
+    const port = new FakePort();
+    boundary.connect(port);
+    await port.send({ visible: true });
+    const resetting = port.onmessage?.({
+      data: { id: 2, reset: true },
+    } as MessageEvent<WorkerRequest>);
+    await Promise.resolve();
+    expect(stop).not.toHaveBeenCalled();
+    pending.resolve('null');
+    await resetting;
+    expect(stop).toHaveBeenCalledOnce();
+    expect(port.onmessage).toBeNull();
+  });
+});
+
 describe('sync activity', () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -709,17 +824,6 @@ describe('sync activity', () => {
     const { second, setActive } = setup();
 
     send(second, { visible: true });
-    await vi.advanceTimersByTimeAsync(0);
-
-    expect(setActive).toHaveBeenCalledExactlyOnceWith(true);
-  });
-
-  test('a returning network retries sync even with every tab hidden', async () => {
-    const { boundary, first, second, setActive } = setup();
-    send(first, { visible: false });
-    send(second, { visible: false });
-
-    boundary.handleOnline();
     await vi.advanceTimersByTimeAsync(0);
 
     expect(setActive).toHaveBeenCalledExactlyOnceWith(true);

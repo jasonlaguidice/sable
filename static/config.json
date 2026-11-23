@@ -1,4 +1,5 @@
 {
+  "$schema": "./config.schema.json",
   "homeserverList": [
     "matrix.org",
     "mozilla.org",
@@ -19,7 +20,7 @@
     "nativePushAppID": "moe.sable.client.android"
   },
   "embeds": {
-    "serviceUrl": "https://gifs.sable.moe"
+    "serviceUrl": "https://preview.sable.moe"
   },
   "supporterAwards": {
     "serviceUrl": "https://awards.sable.moe",

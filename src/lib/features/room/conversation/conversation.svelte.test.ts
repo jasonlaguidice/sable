@@ -41,7 +41,8 @@ function setup(
   userId: string,
   store: Partial<PersonaStore> = {},
   beforeSend?: () => Promise<void>,
-  threadRoot: string | null = null
+  threadRoot: string | null = null,
+  canRedactOwn?: () => boolean
 ) {
   const sendMessage = vi.fn((..._args: unknown[]) => Promise.resolve());
   const editMessage = vi.fn((..._args: unknown[]) => Promise.resolve());
@@ -59,6 +60,7 @@ function setup(
   const sendGesture = vi.fn(() => Promise.resolve());
   const toggleReaction = vi.fn(() => Promise.resolve());
   const urlPreview = vi.fn(() => Promise.resolve(null));
+  const setTyping = vi.fn((..._args: unknown[]) => Promise.resolve());
   const core = {
     session: { user_id: userId },
     media: {
@@ -77,6 +79,7 @@ function setup(
         sendGesture,
         react: toggleReaction,
         urlPreview,
+        setTyping,
       },
       account: {},
     },
@@ -87,6 +90,7 @@ function setup(
     disabledIn: () => false,
     select: () => Promise.resolve(),
     save: () => Promise.resolve(),
+    load: () => Promise.resolve(),
     ...store,
   };
   const personas = {
@@ -111,6 +115,7 @@ function setup(
     sendGesture,
     toggleReaction,
     urlPreview,
+    setTyping,
     timeline,
     conversation: new Conversation({
       core,
@@ -119,6 +124,7 @@ function setup(
       roomId: () => ROOM,
       beforeSend,
       threadRoot,
+      canRedactOwn,
     }),
   };
 }
@@ -158,6 +164,21 @@ test('quick reactions resume live before choosing the latest message', async () 
     persona: null,
   });
   expect(fixture.sendMessage).not.toHaveBeenCalled();
+});
+
+test.each(['', '#alias:example.org', 'room'])(
+  'typing is not announced to %j, which is not a room id',
+  async (target) => {
+    const fixture = setup([], '@kris:example.org');
+    await fixture.conversation.setTyping(target, true);
+    expect(fixture.setTyping).not.toHaveBeenCalled();
+  }
+);
+
+test('typing is announced to a room id', async () => {
+  const fixture = setup([], '@kris:example.org');
+  await fixture.conversation.setTyping(ROOM, true);
+  expect(fixture.setTyping).toHaveBeenCalledWith({ room_id: ROOM, typing: true });
 });
 
 test('quick reactions do nothing in an empty room', async () => {
@@ -229,6 +250,19 @@ test('toggling an existing custom quick reaction omits its source pack', async (
     subscription: 7,
     persona: null,
   });
+});
+
+test('removing your own reaction is skipped without permission to redact it', async () => {
+  const mine = {
+    ...item('$latest', '@ana:example.org'),
+    reactions: [{ key: '😂', senders: ['@kris:example.org'] }],
+  };
+  const fixture = setup([mine], '@kris:example.org', {}, undefined, null, () => false);
+  fixture.conversation.toggleReaction('$latest', '😂');
+  await fixture.conversation.quickReact(ROOM, '😂');
+  expect(fixture.toggleReaction).not.toHaveBeenCalled();
+  fixture.conversation.toggleReaction('$latest', '🎉');
+  expect(fixture.toggleReaction).toHaveBeenCalledOnce();
 });
 
 test('reaction failures reach the composer', async () => {
@@ -439,6 +473,46 @@ test.each([
     }
   }
 );
+
+test('a picked GIF is uploaded instead of linked when reuploading is on', async () => {
+  setPreference('reuploadGifs', true);
+  vi.spyOn(runtime, 'runtimeConfig').mockResolvedValue(
+    runtime.parseRuntimeConfig({
+      gifs: { proxyUrl: 'gifs.example' },
+      embeds: { serviceUrl: 'https://embeds.test' },
+    })
+  );
+  const fetched = vi
+    .spyOn(globalThis, 'fetch')
+    .mockResolvedValue(new Response(new Uint8Array([71, 73, 70])));
+  const fixture = setup([], '@kris:example.org');
+  const gif = {
+    id: 'cat',
+    title: 'cat',
+    mediaUrl: 'https://media.tenor.com/abc123/cat.gif',
+    previewUrl: 'https://media.tenor.com/abc123/cat-tiny.gif',
+    width: 320,
+    height: 240,
+    size: 1000,
+    mimetype: 'image/gif',
+  };
+
+  await fixture.conversation.sendGif(ROOM, gif);
+  expect(fetched).toHaveBeenCalledWith(
+    'https://embeds.test/_soliditas/gifs/media?url=https%3A%2F%2Fmedia.tenor.com%2Fabc123%2Fcat.gif'
+  );
+  expect(fixture.sendGif).not.toHaveBeenCalled();
+  const [, file] = fixture.sendAttachment.mock.lastCall as unknown as [string, File];
+  expect([file.name, file.type, file.size]).toEqual(['cat.gif', 'image/gif', 3]);
+
+  await fixture.conversation.sendGif(ROOM, { ...gif, mediaUrl: 'mxc://example.org/already' });
+  expect(fixture.sendGif).toHaveBeenCalledTimes(1);
+
+  await expect(
+    fixture.conversation.sendGif(ROOM, { ...gif, mediaUrl: 'https://evil.example/cat.gif' })
+  ).rejects.toThrow();
+  expect(fetched).not.toHaveBeenCalledWith('https://evil.example/cat.gif', expect.anything());
+});
 
 test('a reply to a persona message names the persona', () => {
   const target = withRowFields({
@@ -847,6 +921,7 @@ function refusingSchedule(encrypted: boolean) {
     core,
     personas: {
       personas: [],
+      load: () => Promise.resolve(),
       selectionFor: () => null,
       associationFor: () => undefined,
     } as unknown as PersonaStore,
@@ -860,6 +935,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   clearDrafts();
   setPreference('personaProxying', false);
+  setPreference('reuploadGifs', false);
 });
 
 test('an encrypted room without delayed-event support rejects the schedule', async () => {
@@ -895,6 +971,7 @@ function rescheduling(
     core,
     personas: {
       personas: [],
+      load: () => Promise.resolve(),
       selectionFor: () => null,
       associationFor: () => undefined,
     } as unknown as PersonaStore,

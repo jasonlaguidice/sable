@@ -45,7 +45,9 @@ docker run -d --name sable-server --restart unless-stopped \
 Put an HTTPS reverse proxy in front of the server. The session cookie is secure,
 so HTTPS is required outside loopback local development. Non-loopback `http`
 `public_url` values are rejected because browsers will not keep the login cookie.
-Back up the data directory; it contains the Matrix stores and encryption keys.
+Back up the data directory and its parent, which contains the Matrix account
+stores. Server mode keeps store keys in owner-only files under
+`data_dir/secrets`, so the backup must include that directory.
 
 ## Binary
 
@@ -103,6 +105,14 @@ deployments. Quote the password hash in shell commands: it contains `$`.
 Account stores are created alongside `data_dir`, so its parent must also be
 writable and included in backups.
 
+In a Compose YAML file, escape each `$` in the password hash as `$$` to prevent
+variable interpolation, even when the value is quoted. For example:
+
+```yaml
+environment:
+  SABLE_SERVER_PASSWORD_HASH: '$$argon2id$$v=19$$m=19456,t=2,p=1$$...'
+```
+
 The image health check uses port `18008`; if you change the listening port,
 also override the health check. The server exposes `/healthz` for health checks.
 
@@ -157,7 +167,7 @@ with the same data volume and configuration.
 
 Once loaded, users continue syncing after browsers disconnect, until they are
 disabled or the server stops. The server stores each new user's Matrix
-credentials and encryption keys under `data_dir/users/USER_ID`. The server
+credentials and account data under `data_dir/users/USER_ID`. The server
 operator can access every user's data. Isolation is enforced within one process,
 not by separate operating-system sandboxes.
 

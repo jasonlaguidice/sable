@@ -1,3 +1,4 @@
+import { localpartOf } from '#lib/matrix-id.js';
 import type {
   ImagePackView,
   MemberView,
@@ -7,6 +8,7 @@ import type {
 
 import { REACTION_EMOJI, searchReactionEmoji } from '#lib/emoji/emoji.js';
 import { packName } from '#lib/emoji/pack-name.js';
+import type { RoomSpacesLookup } from '#lib/rooms/spaces.js';
 import { t } from '#lib/i18n.js';
 
 import { adminSuggestions, type AdminCommand, type AdminScope } from './admin-commands';
@@ -16,10 +18,6 @@ import { descriptionKey, slashCommandNames } from './slash-commands';
 import { byUsage, usageOf } from './suggestion-usage';
 
 const limit = 8;
-
-function localpartOf(userId: string): string {
-  return userId.slice(1).split(':')[0] ?? '';
-}
 
 function rank(left: boolean, right: boolean): number {
   if (left === right) return 0;
@@ -135,15 +133,19 @@ function emoteSuggestions(
     .map((suggestion, index) => ({ suggestion, index }))
     .sort(
       (left, right) =>
-        byUsage(left.suggestion.id, right.suggestion.id) ||
         rank(isExact(left.suggestion), isExact(right.suggestion)) ||
+        byUsage(left.suggestion.id, right.suggestion.id) ||
         left.index - right.index
     )
     .slice(0, limit)
     .map(({ suggestion }) => suggestion);
 }
 
-function roomSuggestions(needle: string, rooms: readonly RoomListItemView[]): Suggestion[] {
+function roomSuggestions(
+  needle: string,
+  rooms: readonly RoomListItemView[],
+  roomSpaces: RoomSpacesLookup
+): Suggestion[] {
   const normalized = (text: string) => text.toLowerCase().replace(/\s/g, '');
   const normalizedNeedle = normalized(needle);
   if (!normalizedNeedle) return [];
@@ -181,7 +183,9 @@ function roomSuggestions(needle: string, rooms: readonly RoomListItemView[]): Su
       id: room.canonical_alias ?? room.room_id,
       insert: name.startsWith('#') ? name : `#${name}`,
       label: label.startsWith('#') ? label : `#${label}`,
-      detail: room.canonical_alias,
+      detail:
+        [roomSpaces(room.room_id)?.root_name, room.canonical_alias].filter(Boolean).join(' · ') ||
+        null,
       avatarUrl: room.display_avatar_url,
     }))
     .filter(({ id }) => {
@@ -212,6 +216,7 @@ function commandSuggestions(
   const bots = botCommands
     .filter((command) => !builtIn.has(command.command.toLowerCase()))
     .map((command) => {
+      // eslint-disable-next-line no-restricted-properties -- no profile here
       const bot = command.sender_name ?? command.sender;
       return {
         name: command.command.toLowerCase(),
@@ -253,7 +258,8 @@ export function suggestionsFor(
   translate: Translate = t,
   admin: AdminScope = null,
   adminCommands: readonly AdminCommand[] | null = null,
-  botCommands: readonly BotCommand[] = []
+  botCommands: readonly BotCommand[] = [],
+  roomSpaces: RoomSpacesLookup = () => undefined
 ): Suggestion[] {
   if (!query) return [];
   if (query.sigil === '!') return adminSuggestions(query.query, admin, adminCommands);
@@ -266,6 +272,6 @@ export function suggestionsFor(
       limit
     );
   }
-  if (query.sigil === '#') return roomSuggestions(needle, rooms);
+  if (query.sigil === '#') return roomSuggestions(needle, rooms, roomSpaces);
   return emoteSuggestions(needle, emotes, translate);
 }

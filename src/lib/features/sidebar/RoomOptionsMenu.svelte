@@ -15,6 +15,7 @@
   import FingerprintIcon from 'phosphor-svelte/lib/FingerprintIcon';
   import FlagIcon from 'phosphor-svelte/lib/FlagIcon';
   import GearIcon from 'phosphor-svelte/lib/GearIcon';
+  import ImageIcon from 'phosphor-svelte/lib/ImageIcon';
   import LinkIcon from 'phosphor-svelte/lib/LinkIcon';
   import ListBulletsIcon from 'phosphor-svelte/lib/ListBulletsIcon';
   import PushPinSlashIcon from 'phosphor-svelte/lib/PushPinSlashIcon';
@@ -51,13 +52,13 @@
   import type { MergedRoom } from '#lib/rooms/merged-rooms.svelte.js';
   import { isQuiet, setQuiet } from '#lib/rooms/quiet-rooms.svelte.js';
   import { useRoomList } from '#lib/rooms/room-list.svelte.js';
-  import { preferences, readReceiptIsPrivate } from '#lib/settings/preferences.svelte.js';
+  import { preferences } from '#lib/settings/preferences.svelte.js';
   import { toasts } from '#lib/ui/toasts.svelte.js';
   import type { CursorAnchor } from '#lib/ui/cursor-anchor.js';
   import ActionMenu from '#lib/ui/primitives/ActionMenu.svelte';
   import ActionMenuItem from '#lib/ui/primitives/ActionMenuItem.svelte';
-  import ActionMenuSeparator from '#lib/ui/primitives/ActionMenuSeparator.svelte';
   import ActionMenuSub from '#lib/ui/primitives/ActionMenuSub.svelte';
+  import ActionMenuSeparator from '#lib/ui/primitives/ActionMenuSeparator.svelte';
   import { untrack } from 'svelte';
   import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 
@@ -88,6 +89,7 @@
     onMoveDown?: () => void;
     onUnpin?: () => void;
     onRemoveFromFolder?: () => void;
+    onChangeIcon?: () => void;
   }
 
   let {
@@ -105,6 +107,7 @@
     onMoveDown,
     onUnpin,
     onRemoveFromFolder,
+    onChangeIcon,
   }: Props = $props();
   const core = useCoreClient();
   const roomList = useRoomList();
@@ -360,11 +363,11 @@
 
   function markRead(): void {
     if (merge) {
-      markMergeRead(merge, roomList.rooms, core.rpc.timeline, readReceiptIsPrivate());
+      markMergeRead(merge, roomList.rooms, core.rpc.timeline);
       return;
     }
     if (!room) return;
-    markRoomsRead(readable, core.rpc.timeline, readReceiptIsPrivate());
+    markRoomsRead(readable, core.rpc.timeline);
   }
 
   function markUnread(): void {
@@ -378,8 +381,7 @@
 
   async function copyLink(): Promise<void> {
     if (!room) return;
-    if (!(await copyRoomLink(core, room))) toasts.error(i18n.t('errors.copyFailed'));
-    else toasts.info(i18n.t('timeline.linkCopied'));
+    await copyRoomLink(core, room);
   }
 
   async function copyId(): Promise<void> {
@@ -558,6 +560,12 @@
           {i18n.t('nav.folderRemoveSpace')}
         </ActionMenuItem>
       {/if}
+      {#if onChangeIcon}
+        <ActionMenuItem onSelect={onChangeIcon}>
+          <ImageIcon />
+          {i18n.t('nav.changeIcon')}
+        </ActionMenuItem>
+      {/if}
 
       <RoomNotificationSubmenu roomId={room.room_id} active={opened} />
 
@@ -572,16 +580,22 @@
         </ActionMenuItem>
       {/if}
 
-      {#each joinableParents as parent (parent.room_id)}
-        <ActionMenuItem
-          onSelect={() => {
-            joinParent(parent);
-          }}
-        >
+      <ActionMenuSub label={i18n.t('room.menuJoinSpace')} disabled={joinableParents.length === 0}>
+        {#snippet trigger()}
           <SignInIcon />
-          {i18n.t('room.menuJoinParentSpace', { space: parent.name ?? parent.room_id })}
-        </ActionMenuItem>
-      {/each}
+          {i18n.t('room.menuJoinSpace')}
+        {/snippet}
+        {#each joinableParents as parent (parent.room_id)}
+          <ActionMenuItem
+            onSelect={() => {
+              joinParent(parent);
+            }}
+          >
+            <SignInIcon />
+            {i18n.t('room.menuJoinParentSpace', { space: parent.name ?? parent.room_id })}
+          </ActionMenuItem>
+        {/each}
+      </ActionMenuSub>
 
       {#if room.room_kind !== 'space' && removableParent}
         <ActionMenuItem

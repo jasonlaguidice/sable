@@ -30,8 +30,55 @@ pub(in crate::calls) fn member(mode: CallMode, created_ts: u64, foci: &[&str]) -
         foci: foci.iter().map(ToString::to_string).collect(),
         screen_sharing: false,
         wire: super::membership::RtcWire::Deployed,
-        focus_servers: std::collections::HashMap::default(),
+        focus_servers: HashMap::default(),
     }
+}
+
+#[tokio::test]
+async fn encrypted_media_key_reaches_another_sable_call_member() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let (alice, bob) = server.set_up_alice_and_bob_for_encryption().await;
+    let room_id = owned_room_id!("!call:example.org");
+    let room = server.sync_joined_room(&alice, &room_id).await;
+    let mut sender = member(CallMode::Compatibility, 1, &["https://sfu.example.org"]);
+    sender.user_id = alice.user_id().unwrap().to_owned();
+    sender.device_id = Some(alice.device_id().unwrap().to_owned());
+    sender.member_id = Some("alice-member".to_owned());
+    sender.identity = "alice-livekit-identity".to_owned();
+    let mut receiver = member(CallMode::Matrix2, 1, &["https://sfu.example.org"]);
+    receiver.user_id = bob.user_id().unwrap().to_owned();
+    receiver.device_id = Some(bob.device_id().unwrap().to_owned());
+    receiver.member_id = Some("bob-member".to_owned());
+    let (core, mut events) = Core::new("test", Box::new(MemorySessionStore::default()));
+    let state = Arc::new(Mutex::new(State::new(
+        receiver.clone(),
+        vec![sender.clone(), receiver.clone()],
+        super::StickyMemberships::default(),
+        &room_id,
+        false,
+        None,
+        false,
+    )));
+    let _guards = super::watch_keys(&core, &bob, 1, CallSessionId(1), room_id.clone(), state);
+    let synced = server
+        .mock_capture_put_to_device_then_sync_back(alice.user_id().unwrap(), &bob)
+        .await;
+    let mut distributor = super::keys::KeyDistributor::new(
+        room_id,
+        sender.user_id.clone(),
+        sender.device_id.clone().unwrap(),
+        sender.member_id.clone().unwrap(),
+        sender.identity.clone(),
+    );
+    assert!(matches!(
+        distributor.roll(&room, &[receiver]).await,
+        super::keys::Rolled::Rotated { .. }
+    ));
+    synced.await;
+    assert!(
+        matches!(events.try_recv(), Ok(crate::protocol::CoreEvent::CallEncryptionKey { identity, own: false, .. }) if identity == sender.identity)
+    );
 }
 
 #[tokio::test]
@@ -164,7 +211,7 @@ async fn pending_key_with_a_custom_membership_id_is_emitted() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
     let parsed_room_id = room_id!("!call:example.org");
-    let now = super::keys::now_ms();
+    let now = crate::now_ms();
     let event = json!({
         "type": "org.matrix.msc3401.call.member",
         "state_key": "_@user:example.org_DEVICE_m.call",
@@ -212,7 +259,7 @@ async fn pending_key_with_a_custom_membership_id_is_emitted() {
             session: super::keys::SessionRef::default(),
             sent_ts: Some(1),
         },
-        received: super::keys::now_ms(),
+        received: crate::now_ms(),
         reported: false,
     };
     let mut state = State::new(
@@ -277,7 +324,7 @@ async fn an_element_call_peers_key_is_emitted_on_the_oldest_members_focus() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
     let parsed_room_id = room_id!("!call:example.org");
-    let now = super::keys::now_ms();
+    let now = crate::now_ms();
     let event = json!({
         "type": "org.matrix.msc3401.call.member",
         "state_key": "_@peer:remote.example.org_PEERDEVICE_m.call",
@@ -385,7 +432,7 @@ async fn a_key_whose_member_has_not_resolved_waits_for_the_roster() {
         sender: owned_user_id!("@user:example.org"),
         device: owned_device_id!("DEVICE"),
         content,
-        received: super::keys::now_ms() - super::UNRESOLVED_KEY_REPORT_MS,
+        received: crate::now_ms() - super::UNRESOLVED_KEY_REPORT_MS,
         reported: false,
     }];
 
@@ -412,7 +459,7 @@ async fn an_element_call_focus_without_an_alias_still_counts() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
     let parsed_room_id = room_id!("!call:example.org");
-    let now = super::keys::now_ms();
+    let now = crate::now_ms();
     let event = json!({
         "type": "org.matrix.msc3401.call.member",
         "state_key": "_@peer:remote.example.org_PEERDEVICE_m.call",
@@ -534,7 +581,7 @@ async fn refresh_fixture(
 
 #[tokio::test]
 async fn refresh_rejoins_when_an_observed_membership_disappears() {
-    let (core, _events, room, state) = refresh_fixture(super::keys::now_ms(), true).await;
+    let (core, _events, room, state) = refresh_fixture(crate::now_ms(), true).await;
     assert_eq!(
         refresh(&core, 0, CallSessionId(1), &room, &state).await,
         Refreshed::Absent
@@ -579,20 +626,20 @@ async fn sdk_redaction_removes_sticky_membership_and_wakes_the_call() {
         Raw::new(&json!({
             "type":"m.room.redaction", "event_id":"$redaction", "sender":"@moderator:example.org",
             "origin_server_ts":200, "redacts":"$member", "content":{"redacts":"$member"}
-        })).unwrap().cast_unchecked::<matrix_sdk::ruma::events::AnySyncTimelineEvent>()
+        })).unwrap().cast_unchecked::<ruma::events::AnySyncTimelineEvent>()
     )).await;
     tokio::time::timeout(std::time::Duration::from_secs(1), wake.notified())
         .await
         .unwrap();
     assert_eq!(
         state.lock().await.sticky.members(200),
-        [] as [crate::calls::membership::CallMember; 0]
+        Vec::<CallMember>::new()
     );
 }
 
 #[tokio::test]
 async fn refresh_allows_a_recent_unobserved_membership() {
-    let (core, _events, room, state) = refresh_fixture(super::keys::now_ms(), false).await;
+    let (core, _events, room, state) = refresh_fixture(crate::now_ms(), false).await;
     assert_eq!(
         refresh(&core, 0, CallSessionId(1), &room, &state).await,
         Refreshed::Current
@@ -601,7 +648,7 @@ async fn refresh_allows_a_recent_unobserved_membership() {
 
 #[tokio::test]
 async fn an_unchanged_roster_is_emitted_once() {
-    let (core, mut events, room, state) = refresh_fixture(super::keys::now_ms(), false).await;
+    let (core, mut events, room, state) = refresh_fixture(crate::now_ms(), false).await;
     assert_eq!(
         refresh(&core, 1, CallSessionId(1), &room, &state).await,
         Refreshed::Current
@@ -622,7 +669,7 @@ async fn an_unchanged_roster_is_emitted_once() {
 #[tokio::test]
 async fn refresh_stops_when_an_unobserved_membership_is_old() {
     let (core, _events, room, state) =
-        refresh_fixture(super::keys::now_ms().saturating_sub(30_001), false).await;
+        refresh_fixture(crate::now_ms().saturating_sub(30_001), false).await;
     assert_eq!(
         refresh(&core, 0, CallSessionId(1), &room, &state).await,
         Refreshed::Ended
@@ -716,6 +763,36 @@ async fn a_delayed_leave_the_server_already_sent_is_reported_gone() {
 }
 
 #[tokio::test]
+async fn renewal_checks_that_the_delayed_leave_is_still_pending() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let (server, core, _room) = delayed_leave_fixture().await;
+    Mock::given(method("POST"))
+        .and(path(
+            "/_matrix/client/unstable/org.matrix.msc4140/delayed_events/fired",
+        ))
+        .respond_with(ResponseTemplate::new(404).set_body_json(
+            serde_json::json!({"errcode": "M_NOT_FOUND", "error": "Delayed event not found"}),
+        ))
+        .expect(1)
+        .mount(server.server())
+        .await;
+    let delay = Mutex::new(super::super::DelayState {
+        id: Some("fired".to_owned()),
+        active: true,
+        lost: false,
+    });
+    assert_eq!(
+        super::protect_membership_renewal(&core, &delay).await,
+        super::super::Postponed::Gone
+    );
+    let delay = delay.lock().await;
+    assert!(delay.lost);
+    assert!(delay.id.is_none());
+}
+
+#[tokio::test]
 async fn a_lost_delayed_leave_is_scheduled_again_once() {
     use wiremock::matchers::{method, path_regex};
     use wiremock::{Mock, ResponseTemplate};
@@ -739,8 +816,8 @@ async fn a_lost_delayed_leave_is_scheduled_again_once() {
         lost: true,
     });
 
-    super::restore_hangup(&core, &room, &own, &delay, false).await;
-    super::restore_hangup(&core, &room, &own, &delay, false).await;
+    super::restore_hangup(&core, &room, &own, &delay).await;
+    super::restore_hangup(&core, &room, &own, &delay).await;
 
     let delay = delay.lock().await;
     assert_eq!(delay.id.as_deref(), Some("new"));
@@ -773,16 +850,45 @@ async fn refreshing_a_delayed_leave_cancels_the_old_event_and_respects_hangup() 
         .await;
     let mut own = member(CallMode::Matrix2, 1, &[]);
     own.member_id = Some("member".to_owned());
-    let delay = Arc::new(Mutex::new(super::super::DelayState {
-        id: Some("old".to_owned()),
-        active: true,
-        lost: false,
-    }));
+    let delay = super::super::DelayState::shared(Some("old".to_owned()));
     super::refresh_encrypted_hangup(core.clone(), room.clone(), own.clone(), delay.clone()).await;
     assert_eq!(delay.lock().await.id.as_deref(), Some("new"));
     delay.lock().await.active = false;
     super::refresh_encrypted_hangup(core, room, own, delay.clone()).await;
     assert_eq!(delay.lock().await.id.as_deref(), Some("new"));
+}
+
+#[tokio::test]
+async fn a_screen_share_update_after_hangup_does_not_republish_the_membership() {
+    use wiremock::matchers::{method, path_regex};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let (server, _core, room) = delayed_leave_fixture().await;
+    Mock::given(method("PUT"))
+        .and(path_regex(r"/rooms/.*/state/.*call\.member/.*"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"event_id":"$member"})),
+        )
+        .expect(1)
+        .mount(server.server())
+        .await;
+    let state = Mutex::new(State::new(
+        member(CallMode::Legacy, 1, &["https://focus.example.org"]),
+        Vec::new(),
+        super::StickyMemberships::default(),
+        &room.room_id().to_owned(),
+        false,
+        None,
+        false,
+    ));
+    let delay = super::super::DelayState::shared(None);
+    super::set_screen_sharing(&room, &state, &delay, true)
+        .await
+        .unwrap();
+    delay.lock().await.active = false;
+    super::set_screen_sharing(&room, &state, &delay, false)
+        .await
+        .unwrap();
 }
 
 async fn legacy_move_fixture(
@@ -865,7 +971,6 @@ async fn legacy_move_fixture(
 #[tokio::test]
 async fn rejoining_a_call_resumes_sync_after_a_background_leave() {
     use matrix_sdk_ui::sync_service::State as SyncState;
-    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     let (server, sfu, room, _, _, _) = legacy_move_fixture(true).await;
@@ -905,7 +1010,7 @@ async fn rejoining_a_call_resumes_sync_after_a_background_leave() {
     core.apply_app_activity(false).await;
     core.leave_call(first.session).await.unwrap();
     assert!(matches!(sync_service.state().get(), SyncState::Idle));
-    assert!(core.sync_suspended.load(Ordering::SeqCst));
+    assert!(core.activity.sync_suspended());
 
     let second = core
         .join_call(
@@ -918,12 +1023,12 @@ async fn rejoining_a_call_resumes_sync_after_a_background_leave() {
         .unwrap();
 
     assert!(matches!(sync_service.state().get(), SyncState::Running));
-    assert!(!core.sync_suspended.load(Ordering::SeqCst));
-    assert!(!core.app_active.load(Ordering::Relaxed));
+    assert!(!core.activity.sync_suspended());
+    assert!(!core.activity.app_active());
 
-    core.set_network_available(false).await;
+    core.update_network_conditions(false, true).await;
     sync_service.stop().await;
-    core.set_network_available(true).await;
+    core.update_network_conditions(true, true).await;
     assert!(matches!(sync_service.state().get(), SyncState::Running));
 
     core.leave_call(second.session).await.unwrap();
@@ -1172,7 +1277,7 @@ async fn a_key_without_a_sent_timestamp_is_accepted() {
         sender: owned_user_id!("@user:example.org"),
         device: owned_device_id!("DEVICE"),
         content,
-        received: super::keys::now_ms(),
+        received: crate::now_ms(),
         reported: false,
     }];
 
@@ -1234,7 +1339,7 @@ async fn a_key_sent_again_unchanged_is_not_applied_twice() {
             session: super::keys::SessionRef::default(),
             sent_ts: Some(sent_ts),
         },
-        received: super::keys::now_ms(),
+        received: crate::now_ms(),
         reported: false,
     };
     let mut state = State::new(
@@ -1299,7 +1404,7 @@ async fn a_key_older_than_one_already_emitted_for_the_same_index_is_dropped() {
             session: super::keys::SessionRef::default(),
             sent_ts: Some(sent_ts),
         },
-        received: super::keys::now_ms(),
+        received: crate::now_ms(),
         reported: false,
     };
     let mut state = State::new(
@@ -1338,4 +1443,43 @@ async fn a_key_older_than_one_already_emitted_for_the_same_index_is_dropped() {
         events.try_recv(),
         Ok(crate::protocol::CoreEvent::CallEncryptionKey { .. })
     ));
+}
+
+#[tokio::test]
+async fn call_support_reuses_the_prefetched_well_known() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room_id = owned_room_id!("!call:example.org");
+    server.sync_joined_room(&client, &room_id).await;
+    let sync_service = Arc::new(SyncService::builder(client.clone()).build().await.unwrap());
+    let (core, _events) = Core::new("test", Box::new(MemorySessionStore::default()));
+    *core.session.write().await = Some(Session {
+        account_id: "test".to_owned(),
+        client: client.clone(),
+        sync_service,
+        homeserver: server.server().uri(),
+        oauth: false,
+    });
+    let well_known_requests = || async {
+        server
+            .server()
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path() == "/.well-known/matrix/client")
+            .count()
+    };
+
+    let _ = client.well_known_rtc_transports().await;
+    let prefetched = well_known_requests().await;
+    core.call_support(crate::api::calls::SupportParams {
+        room_id,
+        livekit_service_url: None,
+    })
+    .await
+    .unwrap();
+
+    assert!(prefetched > 0);
+    assert_eq!(well_known_requests().await, prefetched);
 }

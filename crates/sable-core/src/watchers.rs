@@ -1,7 +1,8 @@
 use sable_model::text::visible_name;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use futures_util::{StreamExt, pin_mut};
 use matrix_sdk::deserialized_responses::TimelineEvent;
@@ -15,12 +16,12 @@ use matrix_sdk::ruma::events::{
 };
 use matrix_sdk::ruma::push::Action;
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::ruma::{EventId, MilliSecondsSinceUnixEpoch, OwnedEventId};
+use matrix_sdk::ruma::{EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, RoomId};
 use matrix_sdk_ui::sync_service::State as SyncState;
 use tracing::Instrument as _;
 use web_time::Instant;
 
-use crate::protocol::{CoreEvent, RpcError, SyncStatus};
+use crate::protocol::{CoreEvent, RpcCode, RpcError, SyncStatus};
 use matrix_sdk_base::deserialized_responses::RawAnySyncOrStrippedTimelineEvent;
 use matrix_sdk_base::sync::Notification;
 use matrix_sdk_ui::notification_client::{NotificationClient, NotificationProcessSetup};
@@ -29,6 +30,7 @@ use crate::Core;
 use crate::notifications;
 use crate::search::ignored_user_ids;
 use crate::spaces::{self, SidebarSpacesEvent};
+use crate::timeline_overlay::BanRedaction;
 
 type NotificationSender = tokio::sync::mpsc::UnboundedSender<(Notification, matrix_sdk::Room)>;
 pub(crate) type NotificationRoute = Arc<parking_lot::Mutex<Option<NotificationSender>>>;
@@ -125,12 +127,7 @@ impl Core {
                         after_running = Some(
                             spawn(
                                 async move {
-                                    core.resubscribe_timeline_rooms().await;
-                                    core.reconcile_memberships().await;
-                                    core.fill_own_members().await;
-                                    if !rules_cleaned.load(Ordering::SeqCst) {
-                                        core.retry_rule_cleanup(generation, &rules_cleaned).await;
-                                    }
+                                    core.after_sync_running(generation, &rules_cleaned).await;
                                 }
                                 .instrument(tracing::info_span!(
                                     target: "sable_core::tasks",
@@ -141,7 +138,7 @@ impl Core {
                         );
                     }
 
-                    if !core.network_available.load(Ordering::SeqCst) {
+                    if !core.sync_allowed() {
                         continue;
                     }
                     if idle {
@@ -153,12 +150,15 @@ impl Core {
                         }
                         if matches!(
                             core.require_sliding_sync(&support_client).await,
-                            Err(RpcError::SlidingSyncUnsupported)
+                            Err(RpcError {
+                                code: RpcCode::SlidingSyncUnsupported,
+                                ..
+                            })
                         ) {
                             restarted.stop().await;
                             core.emit_if_current(
                                 generation,
-                                CoreEvent::SyncStatus(crate::protocol::SyncStatus::Error {
+                                CoreEvent::SyncStatus(SyncStatus::Error {
                                     message: "This homeserver does not support Sliding Sync."
                                         .to_owned(),
                                 }),
@@ -168,7 +168,7 @@ impl Core {
                         if steady {
                             failures = 0;
                         }
-                        crate::watchers::retry_backoff(failures).await;
+                        retry_backoff(failures).await;
                         failures = failures.saturating_add(1);
                         core.resume_sync(&restarted).await;
                     }
@@ -188,11 +188,7 @@ impl Core {
             move |event: AnyGlobalAccountDataEvent, client: matrix_sdk::Client| {
                 let core = core.clone();
                 async move {
-                    if core
-                        .session_generation
-                        .load(std::sync::atomic::Ordering::SeqCst)
-                        == generation
-                    {
+                    if core.is_current(generation) {
                         let event_type = event.event_type().to_string();
                         crate::dehydrated_device::on_account_data(&client, &event).await;
                         core.remember_account_data_type(event_type.clone()).await;
@@ -258,13 +254,7 @@ impl Core {
         generation: u64,
     ) {
         let (sender, mut pending) = tokio::sync::mpsc::unbounded_channel();
-        let Some(account_id) = self
-            .session
-            .read()
-            .await
-            .as_ref()
-            .map(|session| session.account_id.clone())
-        else {
+        let Some(account_id) = self.session.current(|session| session.account_id.clone()) else {
             return;
         };
         let mut routes = self.notification_routes.lock().await;
@@ -365,31 +355,62 @@ impl Core {
                     return;
                 };
                 let mut changes = rules.subscribe();
-                loop {
-                    while changes.try_recv().is_ok() {}
+                while let Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) =
+                    changes.recv().await
+                {
                     core.emit_if_current(generation, CoreEvent::NotificationSettingsChanged);
-                    let retry = match rules.reconcile_direct_default().await {
-                        Ok(()) => false,
-                        Err(error) => {
-                            tracing::warn!(%error, "could not reconcile DM notification defaults");
-                            true
-                        }
-                    };
-                    if retry {
-                        matrix_sdk::sleep::sleep(std::time::Duration::from_secs(30)).await;
-                        continue;
-                    }
-                    let received = changes.recv().await;
-                    if matches!(
-                        received,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed)
-                    ) {
-                        return;
-                    }
                 }
             })
             .abort_on_drop(),
         );
+    }
+
+    pub(crate) fn watch_room_keys(self: &Arc<Self>, client: &matrix_sdk::Client) {
+        let core = self.clone();
+        let client = client.clone();
+        self.track_session_task(
+            spawn(async move {
+                // The stream ends when the SDK rebuilds its crypto machine, which it does after
+                // another process wrote to the crypto store.
+                while let Some(keys) = client.encryption().room_keys_received_stream().await {
+                    pin_mut!(keys);
+                    while let Some(received) = keys.next().await {
+                        match received {
+                            Ok(keys) => {
+                                let rooms: BTreeSet<&RoomId> =
+                                    keys.iter().map(|key| &*key.room_id).collect();
+                                for room in rooms {
+                                    core.refresh_encrypted_replies(Some(room), |session| {
+                                        keys.iter().any(|key| {
+                                            &*key.room_id == room && key.session_id == session
+                                        })
+                                    })
+                                    .await;
+                                }
+                            }
+                            Err(_) => core.refresh_encrypted_replies(None, |_| true).await,
+                        }
+                    }
+                    core.refresh_encrypted_replies(None, |_| true).await;
+                }
+            })
+            .abort_on_drop(),
+        );
+    }
+
+    /// `Encryption::devices_stream` owns the crypto machine it came from. A machine the SDK
+    /// replaced then never closes its room key stream, so the redecryptor keeps listening to it
+    /// and events stay undecryptable after their key arrives.
+    async fn identity_changes(&self) -> Option<impl futures_util::Stream<Item = ()> + use<>> {
+        let base = self.base_client().await.ok()?;
+        let machine = base.olm_machine().await;
+        Some(
+            machine
+                .as_ref()?
+                .store()
+                .identities_stream_raw()
+                .map(|_| ()),
+        )
     }
 
     /// Re-read the full status when verification, recovery, or backup changes.
@@ -468,22 +489,29 @@ impl Core {
         let watched = client.clone();
         self.track_session_task(
             spawn(async move {
-                let Ok(updates) = watched.encryption().devices_stream().await else {
-                    return;
-                };
-                pin_mut!(updates);
-                let mut known = crate::verification::local_own_devices(&watched).await;
-                while updates.next().await.is_some() {
-                    let devices = crate::verification::local_own_devices(&watched).await;
-                    if devices != known {
-                        known.clone_from(&devices);
-                        core.emit_if_current(
-                            generation,
-                            CoreEvent::EncryptionStatus {
-                                status: crate::verification::encryption_status(&watched).await,
-                            },
-                        );
-                        core.emit_if_current(generation, CoreEvent::DevicesChanged { devices });
+                let mut known = None;
+                while let Some(updates) = core.identity_changes().await {
+                    pin_mut!(updates);
+                    loop {
+                        let devices = crate::verification::local_own_devices(&watched).await;
+                        if known.as_ref().is_some_and(|known| *known != devices) {
+                            core.emit_if_current(
+                                generation,
+                                CoreEvent::EncryptionStatus {
+                                    status: crate::verification::encryption_status(&watched).await,
+                                },
+                            );
+                            core.emit_if_current(
+                                generation,
+                                CoreEvent::DevicesChanged {
+                                    devices: devices.clone(),
+                                },
+                            );
+                        }
+                        known = Some(devices);
+                        if updates.next().await.is_none() {
+                            break;
+                        }
                     }
                 }
             })
@@ -536,17 +564,28 @@ impl Core {
 
         let handle = client.add_event_handler({
             let core = self.clone();
-            move |_: OriginalSyncRoomMemberEvent, room: matrix_sdk::Room| {
+            move |event: OriginalSyncRoomMemberEvent, room: matrix_sdk::Room| {
                 let core = core.clone();
                 async move {
                     // Sliding sync reads state from `required_state` only, so a member event
                     // in the timeline leaves the stored member list stale.
                     room.mark_members_missing();
                     core.forget_members_loaded(room.room_id());
+                    let power_levels = room.power_levels().await.ok();
+                    let service = room.service_members().is_some_and(|members| {
+                        members.iter().any(|id| id == event.state_key.as_str())
+                    });
+                    let member = crate::view::member_event_view(
+                        &event,
+                        power_levels.as_ref(),
+                        service,
+                        &core.nicknames(),
+                    );
                     core.emit_if_current(
                         generation,
                         CoreEvent::MembersChanged {
                             room_id: room.room_id().to_owned(),
+                            member,
                         },
                     );
                 }
@@ -571,6 +610,16 @@ impl Core {
                     if event.prev_content().is_none() {
                         core.emit_profile_changed(generation, &room, &event).await;
                     }
+                    let ban = room.power_levels().await.ok().and_then(|power_levels| {
+                        BanRedaction::from_membership(
+                            &event.sender,
+                            &event.state_key,
+                            &event.content,
+                            &power_levels,
+                        )
+                    });
+                    core.overlay_ban_redaction(room.room_id(), &event.state_key, ban)
+                        .await;
                 }
             }
         });
@@ -586,7 +635,7 @@ impl Core {
         if event.content.membership != MembershipState::Join {
             return;
         }
-        let Ok(user_id) = matrix_sdk::ruma::OwnedUserId::try_from(event.state_key.as_str()) else {
+        let Ok(user_id) = ruma::OwnedUserId::try_from(event.state_key.as_str()) else {
             return;
         };
         let display_name = event.content.displayname.clone().and_then(visible_name);
@@ -754,7 +803,7 @@ struct ForegroundNotifier {
     client: matrix_sdk::Client,
     notifications: NotificationClient,
     generation: u64,
-    alerted_invites: std::collections::HashSet<matrix_sdk::ruma::OwnedRoomId>,
+    alerted_invites: std::collections::HashSet<ruma::OwnedRoomId>,
     alerted_events: std::collections::HashMap<OwnedEventId, MilliSecondsSinceUnixEpoch>,
 }
 
@@ -894,7 +943,7 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use crate::Core;
-    use crate::protocol::CoreEvent;
+    use crate::protocol::{CoreEvent, MembershipView};
     use crate::store::MemorySessionStore;
 
     const ALICE: &str = "@alice:example.org";
@@ -930,15 +979,14 @@ mod tests {
 
     #[test]
     fn a_fresh_redecrypted_event_that_notifies_is_forwarded_once_and_stale_ones_are_not() {
-        let raw: Raw<matrix_sdk::ruma::events::AnySyncTimelineEvent> =
-            serde_json::from_value(json!({
-                "type": "m.room.message",
-                "event_id": "$late",
-                "sender": ALICE,
-                "origin_server_ts": 100_000,
-                "content": { "msgtype": "m.text", "body": "hi @bob" }
-            }))
-            .expect("event");
+        let raw: Raw<ruma::events::AnySyncTimelineEvent> = serde_json::from_value(json!({
+            "type": "m.room.message",
+            "event_id": "$late",
+            "sender": ALICE,
+            "origin_server_ts": 100_000,
+            "content": { "msgtype": "m.text", "body": "hi @bob" }
+        }))
+        .expect("event");
         let event = TimelineEvent::from_plaintext(raw.clone());
         let at = |ms: u64| MilliSecondsSinceUnixEpoch(ms.try_into().expect("timestamp"));
 
@@ -1096,12 +1144,28 @@ mod tests {
             )
             .await;
 
-        let announced = std::iter::from_fn(|| events.try_recv().ok())
-            .filter(
-                |event| matches!(event, CoreEvent::MembersChanged { room_id: id } if id == room_id),
-            )
-            .count();
-        assert_eq!(announced, 7);
+        let announced: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                CoreEvent::MembersChanged {
+                    room_id: id,
+                    member: Some(member),
+                } if id == room_id => Some((member.user_id.to_string(), member.membership)),
+                _ => None,
+            })
+            .collect();
+        let alice = |membership| (ALICE.to_owned(), membership);
+        assert_eq!(
+            announced,
+            [
+                ("@bob:example.org".to_owned(), MembershipView::Join),
+                alice(MembershipView::Invite),
+                alice(MembershipView::Join),
+                alice(MembershipView::Leave),
+                alice(MembershipView::Ban),
+                alice(MembershipView::Leave),
+                alice(MembershipView::Join),
+            ]
+        );
     }
 
     #[tokio::test]

@@ -51,7 +51,7 @@ fn changed(event: &TimelineEvent, field: &str, value: serde_json::Value) -> Time
     TimelineEvent::from_plaintext(serde_json::from_value(raw).unwrap())
 }
 
-async fn restart(mut index: MessageIndex, room: &matrix_sdk::ruma::OwnedRoomId) -> MessageIndex {
+async fn restart(mut index: MessageIndex, room: &ruma::OwnedRoomId) -> MessageIndex {
     let (flush, _, _) = index.take_flush(room).unwrap();
     let manifest = serde_json::from_slice(&serde_json::to_vec(&flush.manifest).unwrap()).unwrap();
     let mut restored = MessageIndex::new();
@@ -164,7 +164,7 @@ async fn test_cold_edit_rollback_survives_save() {
     };
     let mut raw = serde_json::to_value(redaction().raw()).unwrap();
     raw["content"]["redacts"] = json!("$edit");
-    let redaction: matrix_sdk::ruma::serde::Raw<matrix_sdk::ruma::events::AnySyncTimelineEvent> =
+    let redaction: ruma::serde::Raw<ruma::events::AnySyncTimelineEvent> =
         serde_json::from_value(raw).unwrap();
     server
         .sync_room(
@@ -203,7 +203,7 @@ async fn test_cold_edit_rollback_survives_save() {
 }
 
 #[async_test]
-async fn test_redaction_survives_restart_before_backup_import() {
+async fn test_redaction_survives_restart_before_peer_import() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
     let room = room_id!("!updates:localhost").to_owned();
@@ -246,7 +246,7 @@ async fn test_redaction_survives_restart_before_backup_import() {
         .await;
     assert!(
         in_room(&restored, &room, "original", 10, 0).is_empty(),
-        "backup import resurrected a deleted message after restart"
+        "peer import resurrected a deleted message after restart"
     );
 }
 
@@ -364,7 +364,7 @@ async fn test_redacting_a_pending_edit_before_restart_keeps_the_original() {
 }
 
 #[async_test]
-async fn test_a_stale_backup_cannot_restore_a_redacted_edit() {
+async fn test_a_stale_peer_cannot_restore_a_redacted_edit() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
     let room = room_id!("!updates:localhost").to_owned();

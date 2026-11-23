@@ -6,6 +6,8 @@ NODE_OPTIONS = "--max-old-space-size=4096"
 # Here rather than in .mise/config.tauri.toml: the setup task's own MISE_ENV reaches the
 # commands it spawns, not the template that renders them.
 ANDROID_NDK_VERSION = "29.0.14206865"
+ANDROID_BUILD_TOOLS_VERSION = "36.0.0"
+ANDROID_PLATFORM = "android-37.0"
 
 [settings]
 idiomatic_version_file_enable_tools = ["pnpm", "rust"]
@@ -18,11 +20,12 @@ includes = ["scripts"]
 excludes = ["scripts/ci"]
 
 [tools]
-node = "24.22.0"
+node = "24.22.3"
 "github:wasm-bindgen/wasm-bindgen" = { version = "0.2.130" }
 "github:WebAssembly/binaryen" = { version = "133", version_prefix = "version_" }
 "aqua:watchexec/watchexec" = "2.8.0"
 "aqua:evilmartians/lefthook" = "2.2.2"
+"aqua:crate-ci/typos" = "1.52.2"
 
 [tasks.setup]
 description = "Install mise tools and pnpm dependencies (pnpm installs the git hooks)"
@@ -32,8 +35,8 @@ outputs = ['node_modules/.pnpm/lock.yaml']
 
 [tasks.knope]
 description = "Run Knope, the changelog and release tool"
-run = "knope"
-tools = { "github:knope-dev/knope" = { version = "0.23.0", version_prefix = "knope/v" } }
+run = "node scripts/release/knope.mjs"
+tools = { "github:knope-dev/knope" = { version = "0.23.2", version_prefix = "knope/v" } }
 
 [tasks."knope:document-change"]
 description = "Document a change with Knope"
@@ -114,13 +117,13 @@ run = [
   "cargo test --locked -p sable-wasm --target wasm32-unknown-unknown --profile wasm-test",
 ]
 raw = true
-tools = { "github:nextest-rs/nextest" = { version = "0.9.148", version_prefix = "cargo-nextest-" } }
+tools = { "github:nextest-rs/nextest" = { version = "0.9.151", version_prefix = "cargo-nextest-" } }
 
 [tasks.mutants]
 description = "Mutation-test Rust code, e.g. `mise run mutants -- --file crates/sable-core/src/messages.rs`"
 run = "cargo mutants --test-tool nextest --all-features"
 raw = true
-tools = { "cargo:cargo-mutants" = "27.1.0", "github:nextest-rs/nextest" = { version = "0.9.148", version_prefix = "cargo-nextest-" } }
+tools = { "cargo:cargo-mutants" = "27.1.0", "github:nextest-rs/nextest" = { version = "0.9.151", version_prefix = "cargo-nextest-" } }
 
 [tasks.doc]
 description = "Build Rust documentation with warnings denied"
@@ -202,7 +205,7 @@ env = { MISE_ENV = "tauri" }
 # Through `mise exec`, which is what puts the tauri env's sdkmanager on PATH.
 run = [
   "yes | mise exec -- sdkmanager --licenses",
-  'mise exec -- sdkmanager "platform-tools" "platforms;android-36" "build-tools;35.0.0" "ndk;{{env.ANDROID_NDK_VERSION}}"',
+  'mise exec -- sdkmanager "platform-tools" "platforms;{{env.ANDROID_PLATFORM}}" "build-tools;{{env.ANDROID_BUILD_TOOLS_VERSION}}" "ndk;{{env.ANDROID_NDK_VERSION}}"',
 ]
 
 [tasks."tauri:setup:macos"]
@@ -222,7 +225,7 @@ run = "tofu"
 dir = "infra/web"
 raw_args = true
 hide = true
-tools = { "opentofu" = "1.13.1" }
+tools = { "opentofu" = "1.13.9" }
 
 [tasks."check:settings-changes"]
 description = "Check that the generated settings changes match the release tags"

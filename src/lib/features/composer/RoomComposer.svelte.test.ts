@@ -38,6 +38,7 @@ import {
 import { ComposerEditor } from './editor/composer-editor';
 import { composerSchema } from './editor/schema';
 import { textDoc } from './editor/serialize';
+import { testPersona } from '#lib/personas/persona.js';
 import Harness from './RoomComposerHarness.test.svelte';
 
 afterEach(() => {
@@ -45,6 +46,7 @@ afterEach(() => {
   mediaConfig.mockReset();
   mediaConfig.mockResolvedValue({ upload_size: 100 * 1024 * 1024 });
   clearDrafts();
+  setPreference('composerForm', 'tall');
   setPreference('formattingToolbar', false);
   setPreference('composerFormatButton', true);
   setPreference('composerButtonOrder', ['gif', 'sticker', 'emoticon', 'persona', 'format']);
@@ -131,10 +133,21 @@ function core(): CoreClient {
     },
     rpc: {
       members: { list: () => Promise.resolve(members) },
-      messages: { mediaConfig, frequentReactions: () => Promise.resolve([]) },
+      messages: {
+        mediaConfig,
+        frequentReactions: () => Promise.resolve([]),
+        rememberEmoji: () => Promise.resolve(null),
+      },
       room_state: { botCommands: () => Promise.resolve(botCommands) },
       personas: {
-        list: () => Promise.resolve({ personas: [], account: null, rooms: {}, disabled_rooms: [] }),
+        list: () =>
+          Promise.resolve({
+            personas: [],
+            account: null,
+            rooms: {},
+            account_rooms: [],
+            disabled_rooms: [],
+          }),
       },
       packs: { list: () => Promise.resolve({ packs, complete: true }) },
     },
@@ -255,6 +268,58 @@ test('the editor mounts as a labelled combobox surface', async () => {
   expect(editable?.getAttribute('contenteditable')).toBe('true');
 });
 
+test.each([
+  { prefix: 'k: ', suffix: null, before: 'hello', after: 'k: hello' },
+  { prefix: null, suffix: '-k', before: 'hello-', after: 'hello-k' },
+])('completing a shorthand previews its profile without another edit: $after', async (trigger) => {
+  vi.useFakeTimers();
+  setPreference('personaProxying', true);
+  const mount = vi.spyOn(ComposerEditor.prototype, 'mount');
+  const client = Object.assign(core(), { onProfileChanged: () => () => {} });
+  vi.spyOn(client.rpc.personas, 'list').mockResolvedValue({
+    personas: [
+      {
+        ...testPersona,
+        triggers: [
+          {
+            prefix: trigger.prefix,
+            suffix: trigger.suffix,
+            keep_trigger: false,
+            alternate_avatar_id: null,
+          },
+        ],
+      },
+    ],
+    account: null,
+    rooms: {},
+    account_rooms: [],
+    disabled_rooms: [],
+  });
+  try {
+    setup({ roomId: '!room:example.org' }, client);
+    await flushed();
+    const editor = mount.mock.contexts[0] as ComposerEditor;
+    mount.mockRestore();
+    await vi.advanceTimersByTimeAsync(300);
+
+    editor.setText(trigger.before);
+    await flushed();
+    expect(screen.getByRole('button', { name: 'Send as' })).toBeInTheDocument();
+    editor.setText(trigger.after);
+    await flushed();
+    expect(screen.getByRole('button', { name: 'Sending as Kris' })).toBeInTheDocument();
+
+    editor.setText(trigger.before);
+    await flushed();
+    expect(screen.getByRole('button', { name: 'Send as' })).toBeInTheDocument();
+  } finally {
+    mount.mockRestore();
+    setPreference('personaProxying', false);
+    cleanup();
+    vi.useRealTimers();
+  }
+});
+
 test('the emoji board shortcut works while the composer is not focused', async () => {
   setup({ roomId: '!room:example.org' });
   await flushed();
@@ -351,12 +416,15 @@ test.each([
 
 test('an unmount stops the typing notice for the room it was mounted with', async () => {
   const typing = vi.fn(async () => {});
-  const instance = setup({ roomId: '!first:example.org', onTyping: typing });
-  await flushed();
+  draftText('hello');
+  const instance = setup({ roomId: '!room:example.org', onTyping: typing });
+  await vi.waitFor(() => {
+    expect(typing).toHaveBeenLastCalledWith('!room:example.org', true);
+  });
 
   instance.unmount();
 
-  expect(typing).toHaveBeenLastCalledWith('!first:example.org', false);
+  expect(typing).toHaveBeenLastCalledWith('!room:example.org', false);
 });
 
 test('stages any selected attachment, not only images, and sends it on submit', async () => {
@@ -399,6 +467,7 @@ test('sends multiple staged files as one gallery', async () => {
     formattedCaption: null,
     mentions: { user_ids: [], room: false },
     spoilers: [false, false],
+    gifs: [undefined, undefined],
   });
   expect(attachment).not.toHaveBeenCalled();
 });
@@ -609,7 +678,7 @@ test.each([true, false])(
     const message = vi.fn(async () => {});
     const body = 'hey @_one:example.org :wave:';
     const html =
-      'hey <a href="https://matrix.to/#/@one:example.org">@_one:example.org</a> <img data-mx-emoticon="" src="mxc://example.org/wave" alt="wave" title="wave" height="32">';
+      'hey <a href="matrix:u/one:example.org">@_one:example.org</a> <img data-mx-emoticon="" src="mxc://example.org/wave" alt="wave" title="wave" height="32">';
     setup({
       roomId: '!room:example.org',
       onSend: message,
@@ -734,7 +803,7 @@ test.each([true, false])(
     expect(attachment).toHaveBeenCalledWith('!room:example.org', file, {
       caption: 'hey Member One :wave:',
       formattedCaption:
-        'hey <a href="https://matrix.to/#/@one:example.org">Member One</a> <img data-mx-emoticon="" src="mxc://example.org/wave" alt="wave" title="wave" height="32">',
+        'hey <a href="matrix:u/one:example.org">Member One</a> <img data-mx-emoticon="" src="mxc://example.org/wave" alt="wave" title="wave" height="32">',
       mentions: { user_ids: ['@one:example.org'], room: false },
       spoiler: false,
     });
@@ -944,6 +1013,38 @@ test('finishing an edit keeps focus in the editor', async () => {
   expect(document.activeElement).toBe(editor);
 });
 
+test('on a phone, sending a reply keeps the keyboard up', async () => {
+  vi.stubGlobal('matchMedia', () => ({
+    matches: false,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  }));
+  let setContext: ((next: ComposerContext | null) => void) | undefined;
+  draftText('thanks');
+  setup({
+    roomId: '!room:example.org',
+    context: { kind: 'reply', eventId: '$one:example.org', sender: 'Alice', body: 'Hello' },
+    registerContext: (set) => {
+      setContext = set;
+    },
+    onSend: () => {
+      setContext?.(null);
+      return Promise.resolve();
+    },
+  });
+  await flushed();
+  const editor = document.querySelector('[role="combobox"]');
+  if (!(editor instanceof HTMLElement)) throw new Error('editor not found');
+  editor.focus();
+
+  submit();
+  await flushed();
+  await new Promise((resolve) => requestAnimationFrame(resolve));
+
+  expect(document.activeElement).toBe(editor);
+  vi.unstubAllGlobals();
+});
+
 test('staging files returns focus to the editor', async () => {
   setup({ roomId: '!room:example.org' });
   await flushed();
@@ -1034,14 +1135,31 @@ test.each([
   }
 );
 
-test('recording a voice message keeps the typed draft', async () => {
+async function withDeniedMicrophone(run: () => Promise<void>): Promise<void> {
   vi.stubGlobal('AudioContext', vi.fn());
   vi.stubGlobal('Worker', vi.fn());
+  vi.stubGlobal('MediaRecorder', { isTypeSupported: () => true });
   Object.defineProperty(navigator, 'mediaDevices', {
     configurable: true,
     value: { getUserMedia: () => Promise.reject(new DOMException('', 'NotAllowedError')) },
   });
   try {
+    await run();
+  } finally {
+    vi.unstubAllGlobals();
+    Reflect.deleteProperty(navigator, 'mediaDevices');
+  }
+}
+
+async function startRecording(): Promise<void> {
+  await press(screen.getByRole('button', { name: 'Record a voice message' }));
+  await vi.waitFor(() => {
+    expect(document.querySelector('.voice-close')).not.toBeNull();
+  });
+}
+
+test('recording a voice message keeps the typed draft', () =>
+  withDeniedMicrophone(async () => {
     writeDraft('!room:example.org', {
       doc: textDoc('hold on').toJSON(),
       staged: [],
@@ -1050,21 +1168,42 @@ test('recording a voice message keeps the typed draft', async () => {
     setup({ roomId: '!room:example.org' });
     await flushed();
 
-    await press(screen.getByRole('button', { name: 'Record a voice message' }));
-    await vi.waitFor(() => {
-      expect(document.querySelector('.voice-close')).not.toBeNull();
-    });
+    await startRecording();
     await press(document.querySelector('.voice-close'));
 
     await vi.waitFor(() => {
       expect(editorText()).toBe('hold on');
     });
     expect(screen.getByRole('button', { name: 'Record a voice message' })).toBeInTheDocument();
-  } finally {
-    vi.unstubAllGlobals();
-    Reflect.deleteProperty(navigator, 'mediaDevices');
-  }
-});
+  }));
+
+test('switching rooms drops the voice recording and keeps its draft in the old room', () =>
+  withDeniedMicrophone(async () => {
+    writeDraft('!first:example.org', {
+      doc: textDoc('hold on').toJSON(),
+      staged: [],
+      nextStagedId: 0,
+    });
+    let switchRoom: ((roomId: string) => void) | undefined;
+    setup({
+      roomId: '!first:example.org',
+      registerRoom: (set) => {
+        switchRoom = set;
+      },
+    });
+    await flushed();
+
+    await startRecording();
+    switchRoom?.('!second:example.org');
+    await flushed();
+
+    expect(document.querySelector('.voice-close')).toBeNull();
+    expect(editorText()).toBe('');
+
+    switchRoom?.('!first:example.org');
+    await flushed();
+    expect(editorText()).toBe('hold on');
+  }));
 
 test('a failed send puts the message back in the editor', async () => {
   setup({
@@ -1925,13 +2064,13 @@ test('an edited scheduled message loads its text and saves through its own time'
     context: {
       kind: 'schedule',
       eventId: 'delay',
-      body: 'see you tomorow',
+      body: 'see you tomorrow',
       scheduled: { source: 'server', dueTs },
     },
   });
   await flushed();
 
-  expect(editorText()).toBe('see you tomorow');
+  expect(editorText()).toBe('see you tomorrow');
 
   submit();
   await flushed();
@@ -1945,7 +2084,7 @@ test('an edited scheduled message loads its text and saves through its own time'
   if (!scheduleForm) throw new Error('schedule form not found');
   await fireEvent.submit(scheduleForm);
 
-  expect(schedule).toHaveBeenCalledWith('!room:example.org', 'see you tomorow', null, dueTs);
+  expect(schedule).toHaveBeenCalledWith('!room:example.org', 'see you tomorrow', null, dueTs);
 });
 
 test('a press beside the text focuses the editor, and one on a button does not', async () => {
@@ -2018,6 +2157,37 @@ test('the expand button makes the editor taller and keeps focus in it', async ()
   expect(toggle).toHaveAttribute('aria-pressed', 'true');
   expect(document.querySelector('.editor')).toHaveClass('expanded');
   expect(document.querySelector('[contenteditable="true"]')).toHaveFocus();
+});
+
+test('an expanded composer keeps the expand button laid out while it is empty', async () => {
+  setPreference('composerForm', 'short');
+  setup({ roomId: '!room:example.org' });
+  await flushed();
+  expect(document.querySelector('.composer-row')).toHaveClass('short');
+
+  await press(screen.getByRole('button', { name: 'Expand composer' }));
+
+  expect(document.querySelector('.editor')).toHaveClass('expanded');
+  expect(document.querySelector('.composer-row')).not.toHaveClass('short');
+});
+
+test('sending a message collapses an expanded composer', async () => {
+  setPreference('composerForm', 'short');
+  draftText('hello');
+  const send = vi.fn(async () => {});
+  setup({ roomId: '!room:example.org', onSend: send });
+  await flushed();
+  await press(screen.getByRole('button', { name: 'Expand composer' }));
+  expect(document.querySelector('.editor')).toHaveClass('expanded');
+
+  submit();
+
+  await vi.waitFor(() => {
+    expect(send).toHaveBeenCalled();
+  });
+  await vi.waitFor(() => {
+    expect(document.querySelector('.editor')).not.toHaveClass('expanded');
+  });
 });
 
 test('the insert menu offers scheduling once there is something to send', async () => {
@@ -2349,6 +2519,29 @@ test('choosing a bot command suggestion opens its argument form', async () => {
   expect(screen.getByLabelText('days')).toBeTruthy();
 });
 
+test('an open bot command form and its values survive switching rooms', async () => {
+  draftText('/wa');
+  let switchRoom: ((roomId: string) => void) | undefined;
+  setup({
+    roomId: '!room:example.org',
+    onSendBotCommand: async () => {},
+    registerRoom: (set) => {
+      switchRoom = set;
+    },
+  });
+  await press(await screen.findByRole('option', { name: /\/warn/ }));
+  await fireEvent.input(screen.getByLabelText('days'), { target: { value: '7' } });
+
+  switchRoom?.('!other:example.org');
+  await flushed();
+  expect(screen.queryByRole('form', { name: 'Arguments for /warn' })).toBeNull();
+  switchRoom?.('!room:example.org');
+  await flushed();
+
+  expect(screen.getByRole('form', { name: 'Arguments for /warn' })).toBeTruthy();
+  expect(screen.getByLabelText('days')).toHaveProperty('value', '7');
+});
+
 test.each(['command', 'argument'])('formatting a bot %s keeps its invocation', async (part) => {
   const onSendBotCommand = vi.fn(async () => {});
   const draft = composerSchema.node('doc', null, [
@@ -2455,11 +2648,14 @@ test('a failed bot command does not restore into another room', async () => {
   setRoom?.('!other:example.org');
   await flushed();
   rejectSend?.(new Error('offline'));
+  await flushed();
+  await new Promise((resolve) => setTimeout(resolve, 0));
 
-  await vi.waitFor(() => {
-    expect(screen.getByRole('alert')).toBeInTheDocument();
-  });
+  expect(screen.queryByRole('alert')).toBeNull();
   expect(editorText()).toBe('');
+  setRoom?.('!room:example.org');
+  await flushed();
+  expect(editorText()).toBe('/register payload');
 });
 
 test('a bot command lookup does not clear a newer draft', async () => {
@@ -2769,4 +2965,51 @@ test('without bot command support an unknown command still goes to the slash han
       room: false,
     });
   });
+});
+
+test('a send that fails after leaving the room returns its text to that room, not the open one', async () => {
+  let failSend: ((error: Error) => void) | undefined;
+  const send = vi.fn(
+    () =>
+      new Promise<void>((_, reject) => {
+        failSend = reject;
+      })
+  );
+  let switchRoom: ((roomId: string) => void) | undefined;
+  const doc = composerSchema.node('doc', null, [
+    composerSchema.nodes.paragraph.create(null, [composerSchema.text('meant for the first room')]),
+  ]);
+  writeDraft('!first:example.org', { doc: doc.toJSON(), staged: [], nextStagedId: 0 });
+  setup({
+    roomId: '!first:example.org',
+    onSend: send,
+    registerRoom: (set) => {
+      switchRoom = set;
+    },
+  });
+  await flushed();
+
+  submit();
+  await vi.waitFor(() => {
+    expect(send).toHaveBeenCalled();
+  });
+  switchRoom?.('!second:example.org');
+  await flushed();
+  expect(editorText()).toBe('');
+  failSend?.(new Error('network'));
+  await flushed();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await flushed();
+
+  expect(send).toHaveBeenCalledWith(
+    '!first:example.org',
+    'meant for the first room',
+    null,
+    expect.anything()
+  );
+  expect(editorText()).toBe('');
+  expect(screen.queryByRole('alert')).toBeNull();
+  switchRoom?.('!first:example.org');
+  await flushed();
+  expect(editorText()).toBe('meant for the first room');
 });

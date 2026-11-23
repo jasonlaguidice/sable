@@ -2,17 +2,32 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
 import type { CoreEvent } from '#src/generated/protocol';
 import type { CoreClient } from '#lib/core/client.svelte.js';
-import {
-  preferences,
-  setPreference,
-  type CallInputMode,
-} from '#lib/settings/preferences.svelte.js';
+import { preferences, setPreference } from '#lib/settings/preferences.svelte.js';
+import { type CallInputMode } from '#lib/settings/definitions.js';
 
 const screenAudio = vi.hoisted(() => ({ supported: vi.fn(() => false) }));
 vi.mock('#lib/platform/screen-audio.js', async (original) => ({
   ...(await original<typeof import('#lib/platform/screen-audio.js')>()),
   screenAudioSupported: screenAudio.supported,
 }));
+
+const sentry = vi.hoisted(() => ({ captureException: vi.fn() }));
+vi.mock('@sentry/sveltekit', async (original) => ({
+  ...(await original<typeof import('@sentry/sveltekit')>()),
+  captureException: sentry.captureException,
+}));
+
+const sounds = vi.hoisted(() => ({ played: [] as string[] }));
+vi.mock('#lib/features/notifications/sound.js', async (original) => {
+  const actual = await original<typeof import('#lib/features/notifications/sound.js')>();
+  return {
+    ...actual,
+    playSound: (...args: Parameters<typeof actual.playSound>) => {
+      sounds.played.push(args[0]);
+      return actual.playSound(...args);
+    },
+  };
+});
 
 let gains: { gain: { value: number } }[];
 class MockAudioContext {
@@ -36,7 +51,6 @@ class MockAudioContext {
     return node as unknown as GainNode;
   });
 }
-// vi.stubGlobal('AudioContext', MockAudioContext);
 
 import { CallSession, TALK_RELEASE_DELAY_MS, voiceStates } from './call-session.svelte.js';
 import { MatrixKeyProvider } from './key-provider';
@@ -173,6 +187,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+  sentry.captureException.mockClear();
 });
 
 test('an unencrypted call connects without waiting for a key', async () => {
@@ -261,6 +276,22 @@ test('a call tears down after a successful join reports disconnected', async () 
   const retry = new CallSession(client, { createTransport: () => transport });
   await retry.join('!other:example.org', { microphone: true, camera: false });
   expect(retry.lifecycle).toBe('active');
+});
+
+test('a call server blocked by the local network fails with its own message', async () => {
+  const { client, transport } = harness();
+  vi.mocked(client.rpc.calls.join).mockResolvedValueOnce({
+    ...(await client.rpc.calls.join({} as never)),
+    url: 'wss://192.168.1.20:7880',
+  });
+  transport.connect = vi.fn(() => Promise.reject(new Error('connect')));
+  globalThis.fetch = vi.fn<() => Promise<Response>>().mockRejectedValue(new TypeError('blocked'));
+  const session = new CallSession(client, { createTransport: () => transport });
+
+  await session.join('!room:example.org', { microphone: true, camera: false });
+
+  expect(session.failure).toBe('local-network-blocked');
+  expect(transport.connect).toHaveBeenCalledOnce();
 });
 
 test('a connect promise does not make the session active while transport is still connecting', async () => {
@@ -1366,4 +1397,110 @@ test('a camera failure that lands after leaving is not reported', async () => {
   await enabling;
 
   expect(session.deviceError).toBeNull();
+});
+
+test.each(['AbortError', 'NotAllowedError'])(
+  'a screen picker cancelled with %s stays silent',
+  async (name) => {
+    const { client, transport } = harness();
+    const cancelled = new DOMException('cancelled', name);
+    transport.capabilities = {
+      screenShare: { setEnabled: vi.fn(() => Promise.reject(cancelled)) },
+    };
+    const session = new CallSession(client, { createTransport: () => transport });
+    await session.join('!room:example.org', { microphone: true, camera: false });
+    sounds.played.length = 0;
+
+    await session.toggleScreenShare();
+
+    expect(session.deviceError).toBeNull();
+    expect(sounds.played).not.toContain('screenshare_start');
+  }
+);
+
+test('a started screen share plays its sound', async () => {
+  const { client, transport } = harness();
+  transport.capabilities = { screenShare: { setEnabled: vi.fn(() => Promise.resolve()) } };
+  const session = new CallSession(client, { createTransport: () => transport });
+  await session.join('!room:example.org', { microphone: true, camera: false });
+  sounds.played.length = 0;
+
+  await session.toggleScreenShare();
+
+  expect(sounds.played).toContain('screenshare_start');
+});
+
+const reportedCause = (): string =>
+  (sentry.captureException.mock.calls[0] as [Error, { tags: Record<string, string> }])[1].tags[
+    'call.error_category'
+  ];
+
+test('an abnormal disconnect after joining is reported once with the livekit reason', async () => {
+  const { client, transport, emitTransportState } = harness();
+  const session = new CallSession(client, { createTransport: () => transport });
+  await session.join('!room:example.org', { microphone: true, camera: false });
+
+  emitTransportState({
+    ...idleTransportState(),
+    connection: 'disconnected',
+    disconnectReason: 'CONNECTION_TIMEOUT',
+  });
+  await vi.waitFor(() => {
+    expect(session.lifecycle).toBe('failed');
+  });
+
+  expect(sentry.captureException).toHaveBeenCalledOnce();
+  expect(reportedCause()).toBe('disconnect.CONNECTION_TIMEOUT');
+});
+
+test('a server-side room end is not reported', async () => {
+  const { client, transport, emitTransportState } = harness();
+  const session = new CallSession(client, { createTransport: () => transport });
+  await session.join('!room:example.org', { microphone: true, camera: false });
+
+  emitTransportState({
+    ...idleTransportState(),
+    connection: 'disconnected',
+    disconnectReason: 'ROOM_DELETED',
+  });
+  await vi.waitFor(() => {
+    expect(session.lifecycle).toBe('failed');
+  });
+
+  expect(sentry.captureException).not.toHaveBeenCalled();
+});
+
+test('a failed join reports the core error instead of a placeholder', async () => {
+  const error = Object.assign(new Error('rpc failed'), {
+    detail: { code: 'failed', log_id: 'log-9' },
+  });
+  const { client, transport } = harness({ joinError: error });
+  const session = new CallSession(client, { createTransport: () => transport });
+
+  await session.join('!room:example.org', { microphone: true, camera: false });
+
+  expect(sentry.captureException).toHaveBeenCalledOnce();
+  expect(reportedCause()).toBe('code.failed');
+});
+
+test('a join cancelled by a denied device is not reported', async () => {
+  const { client, transport } = harness();
+  transport.connect = vi.fn(() => Promise.reject(new DOMException('denied', 'NotAllowedError')));
+  const session = new CallSession(client, { createTransport: () => transport });
+
+  await session.join('!room:example.org', { microphone: true, camera: false });
+
+  expect(session.lifecycle).toBe('failed');
+  expect(sentry.captureException).not.toHaveBeenCalled();
+});
+
+test('a non-fatal signaling error stays a breadcrumb', async () => {
+  const h = harness();
+  const session = new CallSession(h.client, { createTransport: () => h.transport });
+  await session.join('!room:example.org', { microphone: true, camera: false });
+
+  h.emit({ type: 'call_signaling_error', session: 7, stage: 'sync', fatal: false });
+
+  expect(session.lifecycle).toBe('active');
+  expect(sentry.captureException).not.toHaveBeenCalled();
 });

@@ -10,6 +10,7 @@
   } from '#src/generated/protocol';
 
   import { useCoreClient } from '#lib/core/context.js';
+  import { preferences } from '#lib/settings/preferences.svelte.js';
   import { i18n } from '#lib/i18n.js';
   import { nativeFilePicker } from '#lib/platform/native-file-picker.js';
   import { parsePronouns } from '#lib/personas/pronouns.js';
@@ -22,13 +23,15 @@
   import IconButton from '#lib/ui/primitives/IconButton.svelte';
   import Switch from '#lib/ui/primitives/Switch.svelte';
   import TextInput from '#lib/ui/primitives/TextInput.svelte';
-  import TextArea from '#lib/ui/primitives/TextArea.svelte';
   import MediaImage from '#lib/ui/MediaImage.svelte';
   import { hexColorOrEmpty } from '#lib/ui/hex-color.js';
   import ColorSetting from '#lib/ui/ColorSetting.svelte';
-  import { uprightJpeg } from '#lib/ui/upright-jpeg.js';
+  import { requestCrop } from '#lib/ui/image-crop/crop-request.svelte.js';
+  import { uprightImageBytes } from '#lib/ui/upright-jpeg.js';
   import Select from '#lib/ui/primitives/Select.svelte';
   import ProhibitIcon from 'phosphor-svelte/lib/ProhibitIcon';
+  import BioEditor from './BioEditor.svelte';
+  import { bioContent, bioHtml, type BioContent } from './bio-content';
 
   interface Props {
     open?: boolean;
@@ -53,7 +56,7 @@
   let alternateAvatars = $state<{ id: string; avatar_url: string | null }[]>([]);
   let saving = $state(false);
   let error = $state<string | null>(null);
-  let biography = $state('');
+  let biography: BioContent = $state({ body: '', formatted: '' });
   let banner_url = $state('');
   let is_animal = $state('');
   let has_animal = $state('');
@@ -71,7 +74,7 @@
       triggers =
         persona?.triggers.map((trigger) => ({ ...trigger, id: crypto.randomUUID() })) ?? [];
       alternateAvatars = persona?.alternate_avatars ?? [];
-      biography = persona?.biography ?? '';
+      biography = bioContent(persona?.biography ?? '');
       banner_url = persona?.banner_url ?? '';
       is_animal = persona?.is_animal ?? '';
       has_animal = persona?.has_animal ?? '';
@@ -84,16 +87,14 @@
   async function pickAvatar(event: Event & { currentTarget: HTMLInputElement }): Promise<void> {
     const file = event.currentTarget.files?.[0];
     event.currentTarget.value = '';
-    if (!file) return;
+    const cropped = file && (await requestCrop(file, 'avatar'));
+    if (!cropped) return;
 
     saving = true;
     error = null;
     try {
-      const upright = await uprightJpeg(file);
-      avatarUrl = await core.media.uploadMedia(
-        upright.type || 'image/*',
-        new Uint8Array(await upright.arrayBuffer())
-      );
+      const { mime, bytes } = await uprightImageBytes(cropped);
+      avatarUrl = await core.media.uploadMedia(mime, bytes);
     } catch (cause) {
       console.warn('[sable personas] uploading the picture failed', cause);
       error = i18n.t('personas.saveFailed');
@@ -133,16 +134,14 @@
   ): Promise<void> {
     const file = event.currentTarget.files?.[0];
     event.currentTarget.value = '';
-    if (!file) return;
+    const cropped = file && (await requestCrop(file, 'avatar'));
+    if (!cropped) return;
 
     saving = true;
     error = null;
     try {
-      const upright = await uprightJpeg(file);
-      alternateAvatars[index].avatar_url = await core.media.uploadMedia(
-        upright.type || 'image/*',
-        new Uint8Array(await upright.arrayBuffer())
-      );
+      const { mime, bytes } = await uprightImageBytes(cropped);
+      alternateAvatars[index].avatar_url = await core.media.uploadMedia(mime, bytes);
     } catch (cause) {
       console.warn('[sable personas] uploading the picture failed', cause);
       error = i18n.t('personas.saveFailed');
@@ -154,16 +153,14 @@
   async function pickBanner(event: Event & { currentTarget: HTMLInputElement }): Promise<void> {
     const file = event.currentTarget.files?.[0];
     event.currentTarget.value = '';
-    if (!file) return;
+    const cropped = file && (await requestCrop(file, 'banner'));
+    if (!cropped) return;
 
     saving = true;
     error = null;
     try {
-      const upright = await uprightJpeg(file);
-      banner_url = await core.media.uploadMedia(
-        upright.type || 'image/*',
-        new Uint8Array(await upright.arrayBuffer())
-      );
+      const { mime, bytes } = await uprightImageBytes(cropped);
+      banner_url = await core.media.uploadMedia(mime, bytes);
     } catch (cause) {
       console.warn('[sable personas] uploading the picture failed', cause);
       error = i18n.t('personas.saveFailed');
@@ -177,6 +174,12 @@
     const displayName = name.trim();
     if (displayName === '') {
       error = i18n.t('personas.nameRequired');
+      return;
+    }
+
+    const htmlBio = bioHtml(biography);
+    if ((htmlBio?.length ?? 0) >= 2048) {
+      error = i18n.t('personas.bioTooLong');
       return;
     }
 
@@ -204,7 +207,7 @@
           ),
           pluralkit: persona?.pluralkit ?? null,
           last_used: persona?.last_used ?? null,
-          biography: biography && biography.length < 2048 ? biography : null,
+          biography: htmlBio ? htmlBio : null,
           banner_url: banner_url ?? null,
           is_animal: is_animal ?? null,
           has_animal: has_animal ?? null,
@@ -426,20 +429,15 @@
     <fieldset class="triggers">
       <legend>{i18n.t('settings.profile')}</legend>
 
-      <label class="field">
+      <div class="field">
         <span>{i18n.t('settings.biography')}</span>
-        <TextArea
-          name="persona-biography"
-          bind:value={biography}
-          autocomplete="off"
-          maxlength={2048}
-        />
-      </label>
+        <BioEditor id="persona-biography" bind:value={biography} />
+      </div>
 
-      <label class="field">
+      <div class="field">
         <span>{i18n.t('settings.banner')}</span>
         {#if banner_url}
-          <div class="profile-card-cover">
+          <div class={['profile-card-cover', { fit: preferences.bannerFit === 'image' }]}>
             <MediaImage
               class={banner_url
                 ? 'profile-card-banner'
@@ -473,7 +471,7 @@
             {i18n.t('common.chooseAPicture')}
           </label>
         </div>
-      </label>
+      </div>
     </fieldset>
 
     <fieldset class="triggers">
@@ -672,6 +670,15 @@
   .profile-card-cover {
     height: 7rem;
     overflow: hidden;
+  }
+
+  .profile-card-cover.fit {
+    height: auto;
+  }
+
+  .profile-card-cover.fit :global(.profile-card-banner) {
+    max-height: 14rem;
+    min-height: 4rem;
   }
 
   .profile-card-cover :global(.profile-card-banner img) {

@@ -40,19 +40,17 @@ export function markConversationRead(
   conversationId: string | null,
   rooms: readonly RoomListItemView[],
   merges: Record<string, Merge>,
-  timeline: Pick<Rpc['timeline'], 'markRead'>,
-  privateReceipt = false
+  timeline: Pick<Rpc['timeline'], 'markRead'>
 ): void {
   if (conversationId === null) return;
 
   const merge = merges[conversationId] as Merge | undefined;
   if (merge !== undefined) {
-    markMergeRead(merge, rooms, timeline, privateReceipt);
+    markMergeRead(merge, rooms, timeline);
     return;
   }
   markRoomsRead(
     rooms.filter((room) => room.room_id === conversationId),
-    timeline,
-    privateReceipt
+    timeline
   );
 }

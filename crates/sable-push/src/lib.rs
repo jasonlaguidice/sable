@@ -6,7 +6,9 @@ use std::ops::ControlFlow;
 use std::path::Path;
 use std::time::Duration;
 
-use sable_core::notifications::{ColdPush, PushImage, PushMedia, PushSession, push_sender_name};
+use sable_core::notifications::{
+    ColdPush, PushImage, PushMedia, PushSession, push_preview, push_sender_name,
+};
 use sable_core::protocol::{PushEventView, PushFetchView};
 use sable_core::session::AccountRegistry;
 use sable_core::store::{FileSessionStore, SessionStore};
@@ -19,10 +21,7 @@ const RENDER_TIMEOUT: Duration = Duration::from_secs(20);
 const OPTIONAL_TIMEOUT: Duration = Duration::from_secs(3);
 const FINISH_RESERVE: Duration = Duration::from_secs(1);
 
-async fn optional_work<T: Default>(
-    deadline: Instant,
-    operation: impl std::future::Future<Output = T>,
-) -> T {
+async fn optional_work<T: Default>(deadline: Instant, operation: impl Future<Output = T>) -> T {
     let now = Instant::now();
     if deadline <= now {
         return T::default();
@@ -179,6 +178,10 @@ struct ContentPushOut {
     user_id: String,
     sounds: bool,
     noisy: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    highlight: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unread: Option<u64>,
     invite: bool,
     active_elsewhere: bool,
     group: bool,
@@ -307,15 +310,25 @@ struct Devices {
     devices: Vec<Device>,
 }
 
-fn rings(notification: &Value) -> bool {
+fn any_tweaks(notification: &Value, test: impl Fn(&Map<String, Value>) -> bool) -> bool {
     Devices::deserialize(notification)
         .unwrap_or_default()
         .devices
         .iter()
         .filter_map(|device| device.tweaks.as_ref())
-        .any(|tweaks| {
-            tweaks.contains_key("sound") || tweaks.get("highlight") == Some(&Value::Bool(true))
-        })
+        .any(test)
+}
+
+fn highlighted(notification: &Value) -> bool {
+    any_tweaks(notification, |tweaks| {
+        tweaks.get("highlight") == Some(&Value::Bool(true))
+    })
+}
+
+fn rings(notification: &Value) -> bool {
+    any_tweaks(notification, |tweaks| {
+        tweaks.contains_key("sound") || tweaks.get("highlight") == Some(&Value::Bool(true))
+    })
 }
 
 #[serde_as]
@@ -358,17 +371,6 @@ struct Counts {
 struct PayloadUser {
     #[serde(default, deserialize_with = "present")]
     user_id: Option<Value>,
-}
-
-#[derive(Deserialize)]
-struct ClearEvent<'a> {
-    #[serde(borrow)]
-    content: ClearContent<'a>,
-}
-
-#[derive(Deserialize)]
-struct ClearContent<'a> {
-    body: &'a str,
 }
 
 #[derive(Deserialize)]
@@ -418,9 +420,8 @@ fn message_text(settings: &Policy, event: Option<&Value>, encrypted: bool) -> St
         return ENCRYPTED_BODY.to_owned();
     }
     event
-        .and_then(|event| ClearEvent::deserialize(event).ok())
-        .map_or(fallback, |event| event.content.body)
-        .to_owned()
+        .and_then(|event| push_preview(event.get("content")?))
+        .unwrap_or_else(|| fallback.to_owned())
 }
 
 async fn signed_in(root: &Path, user: &str) -> Option<(String, String)> {
@@ -629,11 +630,11 @@ struct Alert<'a> {
 }
 
 impl Alert<'_> {
-    async fn sender_name(&self, sender_id: Option<&str>) -> String {
+    async fn sender_name(&self, sender_id: Option<&str>, content: Option<&Value>) -> String {
         let display_name = self.target.sender_display_name.as_deref();
         match &self.session {
-            Some(session) => session.sender_name(sender_id, display_name).await,
-            None => push_sender_name(sender_id, display_name),
+            Some(session) => session.sender_name(sender_id, display_name, content).await,
+            None => push_sender_name(sender_id, display_name, content),
         }
     }
 
@@ -690,7 +691,7 @@ impl Alert<'_> {
             .take()
             .filter(|sender| !sender.is_empty());
         self.stage.set("sender_name");
-        let sender = self.sender_name(sender_id.as_deref()).await;
+        let sender = self.sender_name(sender_id.as_deref(), None).await;
         if let Some(ring) = self.ring_payload(&sender) {
             return finish(Rendered::Ring(RingPushOut {
                 ring,
@@ -705,23 +706,27 @@ impl Alert<'_> {
         if !current.enabled {
             return Flow::Break((None, None));
         }
-        let message = self.message(&current, &sender, &room_name);
         let previews = current.content && (!self.encrypted || current.encrypted_content);
         let content = self
             .event
             .as_ref()
             .and_then(|event| event.get("content"))
             .filter(|_| previews);
+        let sender = match content {
+            Some(_) => self.sender_name(sender_id.as_deref(), content).await,
+            None => sender,
+        };
+        let invite = self.event.as_ref().is_some_and(is_invite);
         let session = self.session.take();
         let active_elsewhere = match &session {
-            Some(session) if !message.invite && current.quiet_when_active_elsewhere => {
+            Some(session) if !invite && current.quiet_when_active_elsewhere => {
                 self.stage.set("active_elsewhere");
                 optional_work(self.optional_deadline, Box::pin(session.active_elsewhere())).await
             }
             _ => false,
         };
         let media = match (sender_id.as_deref(), &session) {
-            (Some(sender), Some(session)) if !message.invite => {
+            (Some(sender), Some(session)) if !invite => {
                 self.stage.set("media");
                 optional_work(
                     self.optional_deadline,
@@ -735,6 +740,8 @@ impl Alert<'_> {
             }
             _ => PushMedia::default(),
         };
+        let room_name = media.room_name.unwrap_or(room_name);
+        let message = self.message(&current, &sender, &room_name);
         let members = session.as_ref().and_then(PushSession::joined_members);
         drop(session);
         let Account {
@@ -765,6 +772,8 @@ impl Alert<'_> {
             user_id: user,
             sounds: current.sounds,
             noisy,
+            highlight: highlighted(self.notification),
+            unread: self.target.counts.as_ref().and_then(|counts| counts.unread),
             invite: message.invite,
             active_elsewhere,
             group: !room_name.is_empty(),
@@ -940,22 +949,32 @@ pub unsafe extern "C" fn sable_push_render(
         })
     });
     let (rendered, issue) = rendered.unwrap_or((None, Some(Issue::Panic)));
-    if let Some(issue) = issue {
-        report(Path::new(root), issue);
-    }
-    let response = rendered
-        .and_then(|rendered| serde_json::to_value(rendered).ok())
-        .or_else(|| {
-            issue.map(|issue| match issue {
-                Issue::Timeout(stage) => {
-                    serde_json::json!({"issue": issue.as_str(), "stage": stage})
-                }
-                issue => serde_json::json!({"issue": issue.as_str()}),
-            })
-        });
+    let reporting = issue.map(|issue| {
+        std::panic::catch_unwind(|| report(Path::new(root), issue)).unwrap_or("failed")
+    });
+    let response = render_response(rendered, issue, reporting);
     response
         .and_then(|response| CString::new(response.to_string()).ok())
         .map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
+fn render_response(
+    rendered: Option<Rendered>,
+    issue: Option<Issue>,
+    reporting: Option<&str>,
+) -> Option<Value> {
+    let mut response = rendered.and_then(|rendered| serde_json::to_value(rendered).ok());
+    if let Some(issue) = issue {
+        let response = response.get_or_insert_with(|| serde_json::json!({}));
+        let object = response.as_object_mut()?;
+        let mut diagnostic = Map::from_iter([("issue".to_owned(), issue.as_str().into())]);
+        diagnostic.insert("reporting".to_owned(), reporting.into());
+        if let Issue::Timeout(stage) = issue {
+            diagnostic.insert("stage".to_owned(), stage.into());
+        }
+        object.insert("diagnostic".to_owned(), diagnostic.into());
+    }
+    response
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1028,21 +1047,21 @@ struct Reporting {
     release: Option<String>,
 }
 
-fn report(root: &Path, issue: Issue) {
+fn report(root: &Path, issue: Issue) -> &'static str {
     let Some(reporting) = std::fs::read(root.join("sentry.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Reporting>(&bytes).ok())
     else {
-        return;
+        return "unavailable";
     };
     let Ok(dsn) = reporting.dsn.parse() else {
-        return;
+        return "unavailable";
     };
     let mut options = sentry::ClientOptions::default();
     options.dsn = Some(dsn);
     options.environment = reporting.environment.map(Into::into);
     options.release = reporting.release.map(Into::into);
-    let _guard = sentry::init(options);
+    let guard = sentry::init(options);
     let stage = if let Issue::Timeout(stage) = issue {
         Some(stage)
     } else {
@@ -1058,6 +1077,11 @@ fn report(root: &Path, issue: Issue) {
         },
         || sentry::capture_message(&format!("iOS push: {issue}"), sentry::Level::Warning),
     );
+    if guard.close(None) {
+        "drained"
+    } else {
+        "incomplete"
+    }
 }
 
 /// # Safety
@@ -1122,7 +1146,24 @@ mod tests {
             serde_json::from_str(unsafe { CStr::from_ptr(response) }.to_str().unwrap()).unwrap();
         // SAFETY: the pointer was returned by sable_push_render and has not been freed.
         unsafe { sable_push_free(response) };
-        assert_eq!(value, json!({"issue": "payload"}));
+        assert_eq!(
+            value,
+            json!({"diagnostic": {"issue": "payload", "reporting": "unavailable"}})
+        );
+    }
+
+    #[test]
+    fn timeout_diagnostic_includes_stage() {
+        let value = render_response(
+            None,
+            Some(Issue::Timeout("decrypt_event")),
+            Some("incomplete"),
+        )
+        .unwrap();
+        assert_eq!(
+            value,
+            json!({"diagnostic": {"issue": "timeout", "stage": "decrypt_event", "reporting": "incomplete"}})
+        );
     }
 
     #[test]
@@ -1243,7 +1284,7 @@ mod tests {
         assert_eq!(
             ring(
                 &event("m.rtc.notification", "ring"),
-                &push_sender_name(Some("@bob:example.org"), Some("\u{200b}\u{2800}"))
+                &push_sender_name(Some("@bob:example.org"), Some("\u{200b}\u{2800}"), None)
             ),
             Some(json!({ "caller_name": "@bob:example.org", "expires_at": 32.0 }))
         );
@@ -1257,6 +1298,16 @@ mod tests {
         assert!(rings(&push(json!({"highlight":true}))));
         assert!(!rings(&push(json!({"highlight":false}))));
         assert!(!rings(&json!({"room_id":"!room:example.org"})));
+    }
+
+    #[test]
+    fn only_a_highlight_tweak_marks_a_push_highlighted() {
+        let push = |tweaks: Value| json!({"devices":[{"pushkey":"k","tweaks":tweaks}]});
+
+        assert!(highlighted(&push(json!({"highlight":true}))));
+        assert!(!highlighted(&push(json!({"highlight":false}))));
+        assert!(!highlighted(&push(json!({"sound":"default"}))));
+        assert!(!highlighted(&json!({"room_id":"!room:example.org"})));
     }
 
     #[test]
@@ -1319,6 +1370,15 @@ mod tests {
                 .and_then(|value| value.get("body").cloned())
         };
         assert_eq!(body(&payload).await, Some(json!("private")));
+        let profiled = json!({"user_id":"@alice:example.org","notification":{
+            "room_id":"!room:example.org","type":"m.room.message","sender":"@bob:example.org",
+            "content":{"body":"Cat: hi","com.beeper.per_message_profile":{
+                "id":"cat","displayname":"Cat","has_fallback":true}}
+        }});
+        let shown = rendered(&root, &profiled).await.unwrap();
+        assert_eq!(shown["sender"], "Cat");
+        assert_eq!(shown["text"], "hi");
+        assert_eq!(shown["body"], "Cat: hi");
         let unfetchable =
             json!({"user_id":"@alice:example.org","room_id":"!room:example.org","event_id":"$e"});
         assert_eq!(body(&unfetchable).await, Some(json!("New message")));
@@ -1385,11 +1445,10 @@ mod tests {
             .await
             .unwrap();
         let (alert, issue) = render(&root, &sygnal_event_id_only, &Cell::new("start")).await;
-        assert_eq!(
-            serde_json::to_value(alert.unwrap()).unwrap()["body"],
-            json!("New message")
-        );
         assert_eq!(issue, Some(Issue::NoSession));
+        let response = render_response(alert, issue, Some("unavailable")).unwrap();
+        assert_eq!(response["body"], json!("New message"));
+        assert_eq!(response["diagnostic"]["issue"], "no_session");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1415,7 +1474,7 @@ mod tests {
     }
 
     fn shape_push(notification: Value) -> Value {
-        Value::Object(serde_json::Map::from_iter([
+        Value::Object(Map::from_iter([
             ("user_id".to_owned(), "@alice:example.org".into()),
             ("notification".to_owned(), notification),
         ]))
@@ -1727,6 +1786,8 @@ mod tests {
                 user_id: "@u".to_owned(),
                 sounds: false,
                 noisy: true,
+                highlight: true,
+                unread: Some(4),
                 invite: false,
                 active_elsewhere: true,
                 group: false,
@@ -1739,7 +1800,7 @@ mod tests {
             json!({
                 "title": "t", "body": "b", "text": "x", "sender": "s", "sender_id": null,
                 "event_id": null, "room_id": "!r", "user_id": "@u", "sounds": false,
-                "noisy": true, "invite": false, "active_elsewhere": true, "group": false,
+                "noisy": true, "highlight": true, "unread": 4, "invite": false, "active_elsewhere": true, "group": false,
                 "sender_avatar": "mxc://a", "room_avatar": null, "image": null, "members": 3,
                 "read_rooms": ["!a:example.org"]
             })

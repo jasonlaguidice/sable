@@ -1,9 +1,12 @@
+use std::collections::BTreeMap;
+
+use crate::now_ms;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use matrix_sdk::Room;
 use matrix_sdk::ruma::events::macros::EventContent;
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedRoomId, OwnedUserId};
+use matrix_sdk::ruma::{OwnedDeviceId, OwnedRoomId, OwnedUserId};
 use matrix_sdk_base::crypto::CollectStrategy;
 use serde::{Deserialize, Serialize};
 
@@ -241,6 +244,8 @@ pub(crate) struct KeyDistributor {
     identity: String,
     outbound: Option<OutboundKey>,
     last_sent_ms: u64,
+    /// Paces the server query for a device that stays unknown across roster refreshes.
+    device_queries: BTreeMap<OwnedUserId, u64>,
     wire: super::membership::RtcWire,
 }
 
@@ -260,6 +265,7 @@ impl KeyDistributor {
             identity,
             outbound: None,
             last_sent_ms: 0,
+            device_queries: BTreeMap::new(),
             wire: super::membership::RtcWire::Deployed,
         }
     }
@@ -293,13 +299,14 @@ impl KeyDistributor {
                 }
                 let first = self.outbound.is_none();
                 let index = OutboundKey::next_index(self.outbound.as_ref());
-                let Ok(key) = OutboundKey::generate(index, now_ms()) else {
+                let Ok(mut key) = OutboundKey::generate(index, now_ms()) else {
                     tracing::error!("no entropy available for a call encryption key");
                     return Rolled::Nothing;
                 };
 
                 let reached = self.send(room, &key, &targets).await;
                 self.last_sent_ms = now_ms();
+                key.created_ts = self.last_sent_ms;
 
                 let announcement = Announcement {
                     identity: self.identity.clone(),
@@ -375,8 +382,19 @@ impl KeyDistributor {
         }
     }
 
+    fn device_query_due(&mut self, user_id: &OwnedUserId, now_ms: u64) -> bool {
+        let due = self
+            .device_queries
+            .get(user_id)
+            .is_none_or(|asked| now_ms.saturating_sub(*asked) >= RESHARE_INTERVAL_MS);
+        if due {
+            self.device_queries.insert(user_id.clone(), now_ms);
+        }
+        due
+    }
+
     async fn send(
-        &self,
+        &mut self,
         room: &Room,
         key: &OutboundKey,
         targets: &[CallMember],
@@ -384,7 +402,7 @@ impl KeyDistributor {
         let encryption = room.client().encryption();
         let mut devices = Vec::new();
         let mut reached = Vec::new();
-        let mut queried = Vec::new();
+        let now = now_ms();
         for target in targets {
             if target.is_own(&self.user_id, &self.device_id) {
                 reached.push(target.clone());
@@ -394,8 +412,7 @@ impl KeyDistributor {
                 continue;
             };
             let mut device = encryption.get_device(&target.user_id, device_id).await;
-            if matches!(device, Ok(None)) && !queried.contains(&target.user_id) {
-                queried.push(target.user_id.clone());
+            if matches!(device, Ok(None)) && self.device_query_due(&target.user_id, now) {
                 if let Err(error) = encryption.request_user_identity(&target.user_id).await {
                     tracing::warn!(?error, "could not query a call member's devices");
                 }
@@ -406,12 +423,29 @@ impl KeyDistributor {
                     devices.push(device);
                     reached.push(target.clone());
                 }
-                Ok(None) => tracing::warn!(
-                    reported = true,
-                    user_id = %target.user_id,
-                    device_id = %device_id,
-                    "call member device is unknown, cannot send it a media key"
-                ),
+                Ok(None) => {
+                    let retried = self.outbound.as_ref().is_some_and(|outbound| {
+                        outbound
+                            .failed
+                            .iter()
+                            .any(|failed| failed.same_generation(target))
+                    });
+                    // Reporting follows the field, not its value.
+                    if retried {
+                        tracing::debug!(
+                            user_id = %target.user_id,
+                            device_id = %device_id,
+                            "call member device is still unknown"
+                        );
+                    } else {
+                        tracing::warn!(
+                            reported = true,
+                            user_id = %target.user_id,
+                            device_id = %device_id,
+                            "call member device is unknown, cannot send it a media key"
+                        );
+                    }
+                }
                 Err(error) => tracing::warn!(?error, "could not look up a call member device"),
             }
         }
@@ -505,10 +539,6 @@ pub(crate) fn decode_key_for_wire(
 ) -> Option<Vec<u8>> {
     decode_key(encoded)
         .filter(|key| wire != super::membership::RtcWire::Stable || key.len() >= KEY_BYTES)
-}
-
-pub(crate) fn now_ms() -> u64 {
-    MilliSecondsSinceUnixEpoch::now().get().into()
 }
 
 #[cfg(test)]
@@ -904,8 +934,8 @@ mod tests {
     }
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
-#[expect(clippy::unwrap_used, reason = "test code")]
+#[cfg(test)]
+#[cfg(not(target_family = "wasm"))]
 mod sdk_tests {
     use matrix_sdk::ruma::{device_id, owned_room_id, owned_user_id, room_id, user_id};
     use matrix_sdk::test_utils::mocks::MatrixMockServer;
@@ -962,12 +992,16 @@ mod sdk_tests {
         );
         Mock::given(method("PUT"))
             .and(path_regex(r"/sendToDevice/m\.room\.encrypted/"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
-            .expect(1)
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_millis(300))
+                    .set_body_json(json!({})),
+            )
+            .expect(2)
             .mount(server.server())
             .await;
 
-        let distributor = KeyDistributor::new(
+        let mut distributor = KeyDistributor::new(
             owned_room_id!("!call:example.org"),
             owned_user_id!("@alice:example.org"),
             "ALICE".into(),
@@ -981,6 +1015,29 @@ mod sdk_tests {
             .await;
 
         assert_eq!(reached, vec![bob_member]);
+        let start = now_ms();
+        assert!(matches!(
+            distributor.roll(&room, &reached).await,
+            Rolled::Rotated { .. }
+        ));
+        assert!(distributor.outbound.as_ref().unwrap().created_ts >= start + 250);
+    }
+
+    #[test]
+    fn a_member_with_an_unknown_device_is_queried_once_per_interval() {
+        let mut distributor = KeyDistributor::new(
+            owned_room_id!("!call:example.org"),
+            owned_user_id!("@alice:example.org"),
+            "ALICE".into(),
+            "@alice:example.org:ALICE".to_owned(),
+            "@alice:example.org:ALICE".to_owned(),
+        );
+        let bob = owned_user_id!("@bob:example.org");
+
+        assert!(distributor.device_query_due(&bob, 1_000));
+        assert!(!distributor.device_query_due(&bob, 1_000 + RESHARE_INTERVAL_MS - 1));
+        assert!(distributor.device_query_due(&owned_user_id!("@carol:example.org"), 2_000));
+        assert!(distributor.device_query_due(&bob, 1_000 + RESHARE_INTERVAL_MS));
     }
 
     #[tokio::test]

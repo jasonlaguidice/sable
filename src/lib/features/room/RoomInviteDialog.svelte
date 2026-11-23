@@ -1,20 +1,20 @@
 <script lang="ts">
   import { onDestroy, untrack } from 'svelte';
-  import type { RoomListItemView } from '#src/generated/protocol';
+  import type { HistoryVisibilityView, RoomListItemView } from '#src/generated/protocol';
 
   import { useCoreClient } from '#lib/core/context.js';
   import { i18n } from '#lib/i18n.js';
   import { isUserId } from '#lib/guards.js';
+  import { showSettingsOver } from '#lib/features/settings/settings-navigation.js';
+  import { SETTINGS_DEVICES_SECTION } from '#lib/settings/registry.js';
   import Alert from '#lib/ui/primitives/Alert.svelte';
-  import Avatar from '#lib/ui/primitives/Avatar.svelte';
   import Button from '#lib/ui/primitives/Button.svelte';
   import DialogActions from '#lib/ui/primitives/DialogActions.svelte';
   import DialogFrame from '#lib/ui/primitives/DialogFrame.svelte';
   import FormField from '#lib/ui/primitives/FormField.svelte';
   import TextInput from '#lib/ui/primitives/TextInput.svelte';
-  import '#lib/ui/primitives/menu.css';
-  import { scrollHint } from '#lib/ui/scroll-hint.js';
   import { UserDirectoryLookup } from './members/user-directory-lookup.svelte.js';
+  import UserSuggestionList from './members/UserSuggestionList.svelte';
 
   interface Props {
     open: boolean;
@@ -35,7 +35,21 @@
   const directory = new UserDirectoryLookup(core);
 
   let roomId = $derived(room?.room_id ?? null);
+  let encrypted = $derived(room?.encrypted === true);
   let isDirect = $derived(room?.is_direct ?? false);
+  let history = $state<HistoryVisibilityView | 'unknown' | null>(null);
+  let historyShared = $derived(history === 'shared' || history === 'world_readable');
+  let noCrossSigning = $state(false);
+  let recipient = $state<{ userId: string; noVerified: boolean; stranger: boolean } | null>(null);
+  let candidate = $derived(isUserId(draft.trim()) ? draft.trim() : null);
+  let sharesHistory = $derived(historyShared && !noCrossSigning);
+  let historyNote = $derived.by(() => {
+    if (history === null) return null;
+    if (history === 'unknown') return i18n.t('room.inviteHistoryUnknown');
+    if (history === 'invited') return i18n.t('room.inviteHistoryFromInvite');
+    if (historyShared && noCrossSigning) return i18n.t('room.inviteHistoryNeedsCrossSigning');
+    return i18n.t(historyShared ? 'room.inviteHistoryShared' : 'room.inviteHistoryHidden');
+  });
   let suggestions = $derived(directory.results.filter((entry) => entry.user_id !== draft.trim()));
 
   $effect(() => {
@@ -49,6 +63,70 @@
       converting = false;
       convertPrompt = isDirect;
     });
+  });
+
+  $effect(() => {
+    const target = roomId;
+    history = null;
+    if (!open || !target || !encrypted) return;
+    let current = true;
+    void core.rpc.room_state
+      .historyVisibility({ room_id: target })
+      .then((visibility) => {
+        if (current) history = visibility;
+      })
+      .catch((error: unknown) => {
+        console.debug('[sable room] history visibility unavailable', error);
+        if (current) history = 'unknown';
+      });
+    return () => {
+      current = false;
+    };
+  });
+
+  $effect(() => {
+    noCrossSigning = false;
+    if (!historyShared) return;
+    let current = true;
+    void core.rpc.encryption
+      .status()
+      .then((status) => {
+        if (current) noCrossSigning = status.verification === 'unknown';
+      })
+      .catch((error: unknown) => {
+        console.debug('[sable room] encryption status unavailable', error);
+      });
+    return () => {
+      current = false;
+    };
+  });
+
+  $effect(() => {
+    const userId = candidate;
+    recipient = null;
+    if (!sharesHistory || !userId) return;
+    let current = true;
+    const timer = setTimeout(() => {
+      void Promise.all([
+        core.rpc.encryption.userSecurity({ user_id: userId }),
+        core.userRelations(userId),
+      ])
+        .then(([security, relations]) => {
+          if (!current) return;
+          recipient = {
+            userId,
+            noVerified: !security.devices.some((device) => device.cross_signed),
+            stranger: relations.mutual_rooms.length === 0,
+          };
+        })
+        .catch((error: unknown) => {
+          console.debug('[sable room] invitee checks unavailable', error);
+        });
+    }, 400);
+    return () => {
+      current = false;
+      clearTimeout(timer);
+    };
   });
 
   function setDraft(next: string): void {
@@ -147,27 +225,13 @@
       </FormField>
 
       {#if suggestions.length > 0}
-        <ul class="suggestions" {@attach scrollHint}>
-          {#each suggestions as entry (entry.user_id)}
-            {@const name = entry.display_name ?? entry.user_id}
-            <li>
-              <button
-                type="button"
-                class="menu-item"
-                onclick={() => {
-                  setDraft(entry.user_id);
-                  document.getElementById('room-invite-user')?.focus();
-                }}
-              >
-                <Avatar size="small" id={entry.user_id} src={entry.avatar_url} {name} />
-                <span class="identity">
-                  <span class="name">{name}</span>
-                  <span class="user-id">{entry.user_id}</span>
-                </span>
-              </button>
-            </li>
-          {/each}
-        </ul>
+        <UserSuggestionList
+          entries={suggestions}
+          onSelect={(userId) => {
+            setDraft(userId);
+            document.getElementById('room-invite-user')?.focus();
+          }}
+        />
       {/if}
 
       {#if invalid}
@@ -176,7 +240,39 @@
         <Alert variant="critical" role="alert">{i18n.t('room.inviteSendFailed')}</Alert>
       {:else if invited}
         <Alert variant="success" role="status">
-          {i18n.t('room.inviteSent', { user: invited })}
+          {i18n.t(
+            sharesHistory && !(recipient?.userId === invited && recipient.noVerified)
+              ? 'room.inviteSentWithHistory'
+              : 'room.inviteSent',
+            {
+              user: invited,
+            }
+          )}
+        </Alert>
+      {/if}
+
+      <p class="explain history-note" aria-live="polite" hidden={!historyNote}>{historyNote}</p>
+      {#if historyShared && noCrossSigning}
+        <Button
+          variant="secondary"
+          size="small"
+          class="history-action"
+          onclick={() => {
+            onOpenChange(false);
+            showSettingsOver(SETTINGS_DEVICES_SECTION);
+          }}
+        >
+          {i18n.t('composer.openSecuritySettings')}
+        </Button>
+      {/if}
+      {#if recipient && recipient.userId === candidate && (recipient.stranger || recipient.noVerified)}
+        <Alert variant="warning" role="status">
+          {#if recipient.stranger}
+            <p>{i18n.t('room.inviteStranger', { user: recipient.userId })}</p>
+          {/if}
+          {#if recipient.noVerified}
+            <p>{i18n.t('room.inviteNoVerifiedSessions', { user: recipient.userId })}</p>
+          {/if}
         </Alert>
       {/if}
 
@@ -220,34 +316,11 @@
     margin: 0;
   }
 
-  .suggestions {
-    display: grid;
-    list-style: none;
-    margin: 0;
-    max-height: 16rem;
-    overflow: auto;
-    padding: 0;
-  }
-
-  .suggestions :global(.menu-item) {
-    --menu-item-height: var(--control-height-500);
-    --menu-item-gap: var(--space-200);
-  }
-
-  .identity {
-    display: grid;
-    min-width: 0;
-  }
-
-  .name,
-  .user-id {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .user-id {
-    color: var(--surface-var-on-container);
+  .history-note {
     font-size: var(--font-size-small);
+  }
+
+  .invite :global(.history-action) {
+    justify-self: start;
   }
 </style>

@@ -74,6 +74,10 @@ pub(super) async fn fetch_push_event_with(
             if let Some(content) = normalized {
                 event.content = content;
             }
+            if let Some(room) = client.get_room(room_id) {
+                let is_direct = room.is_direct().await.unwrap_or(false);
+                apply_direct_name(&room, &mut event.room_name, is_direct).await;
+            }
             if event.sender_display_name.is_none() {
                 event.sender_display_name = Some(sender_name(client, room_id, &event.sender).await);
             }
@@ -92,7 +96,21 @@ pub(super) async fn related_notification(
     room_id: &RoomId,
     event_id: &EventId,
 ) -> Result<NotificationStatus, matrix_sdk_ui::notification_client::Error> {
-    let mut status = notifications.get_notification(room_id, event_id).await;
+    let mut status = match client.get_room(room_id) {
+        // The SDK's sliding sync fetch also downloads all of the account's data, which a
+        // notification process may not have the memory for.
+        Some(room) if room.state() == matrix_sdk::RoomState::Joined => {
+            notifications
+                .get_notification_with_context(room_id, event_id)
+                .await
+        }
+        _ => notifications.get_notification(room_id, event_id).await,
+    };
+    if let Ok(NotificationStatus::Event(item)) = &status
+        && client.is_user_ignored(item.event.sender()).await
+    {
+        status = Ok(NotificationStatus::EventFilteredOut);
+    }
     if let Ok(NotificationStatus::Event(item)) = &mut status
         && let (Some(actions), RawNotificationEvent::Timeline(raw), Some(room)) = (
             item.actions.take(),
@@ -171,7 +189,11 @@ pub async fn notification(
 
     match related_notification(&notifications, client, room_id, event_id).await {
         Ok(NotificationStatus::Event(item)) if item.actions.as_deref().is_some_and(notifies) => {
-            Some(view(client.user_id()?.to_owned(), room_id, event_id, *item))
+            let mut view = view(client.user_id()?.to_owned(), room_id, event_id, *item);
+            if let Some(room) = client.get_room(room_id) {
+                apply_direct(&room, &mut view).await;
+            }
+            Some(view)
         }
         _ => None,
     }
@@ -190,12 +212,14 @@ pub(crate) async fn foreground_notification(
         Ok(NotificationStatus::Event(item))
             if !(discard_undecryptable && still_encrypted(&item.event)) =>
         {
-            Some(view(
+            let mut view = view(
                 room.own_user_id().to_owned(),
                 room.room_id(),
                 event_id,
                 *item,
-            ))
+            );
+            apply_direct(room, &mut view).await;
+            Some(view)
         }
         _ => None,
     }
@@ -213,6 +237,26 @@ pub(crate) fn raw_is_encrypted(raw: &Raw<AnySyncTimelineEvent>) -> bool {
     raw.get_field::<String>("type").ok().flatten().as_deref() == Some("m.room.encrypted")
 }
 
+async fn apply_direct(room: &matrix_sdk::Room, view: &mut NotificationView) {
+    let is_direct = view.is_direct;
+    view.is_direct = is_direct && crate::view::is_one_to_one(room);
+    apply_direct_name(room, &mut view.room_name, is_direct).await;
+}
+
+async fn apply_direct_name(room: &matrix_sdk::Room, name: &mut String, is_direct: bool) {
+    if is_direct && let Some(peer) = direct_name(room).await {
+        *name = peer;
+    }
+}
+
+/// An unnamed direct chat is named after its direct target, as in the room list.
+pub(super) async fn direct_name(room: &matrix_sdk::Room) -> Option<String> {
+    if room.name().is_some() {
+        return None;
+    }
+    crate::view::direct_peer_name(room).await
+}
+
 pub(crate) async fn invite_notification(
     room: &matrix_sdk::Room,
     actions: &[Action],
@@ -224,7 +268,7 @@ pub(crate) async fn invite_notification(
         event_id: None,
         room_name: room.display_name().await.ok()?.to_string(),
         room_avatar_url: room.avatar_url().map(|url| url.to_string()),
-        is_direct: room.is_direct().await.unwrap_or(false),
+        is_direct: room.is_direct().await.unwrap_or(false) && crate::view::is_one_to_one(room),
         encrypted: room.encryption_state().is_encrypted(),
         sender: invite.inviter_id,
         sender_name: invite.inviter.as_ref().and_then(|member| {
@@ -302,7 +346,7 @@ pub(super) async fn prepare_invite(room: &matrix_sdk::Room, event: &mut serde_js
     let Some(invite) = crate::calls::validate_invite(room, event).await else {
         return false;
     };
-    let now = u64::from(MilliSecondsSinceUnixEpoch::now().get());
+    let now = crate::now_ms();
     let remaining = invite.expires_at_ms.saturating_sub(now);
     if remaining == 0 {
         return false;

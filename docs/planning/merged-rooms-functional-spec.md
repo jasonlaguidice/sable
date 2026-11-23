@@ -45,7 +45,9 @@ every other Matrix client the account is logged into).
 - **Zero footprint on other Matrix clients.** A different client on the same account
   must render every room normally, with no visible trace that merging was ever used in
   this client. This is a hard requirement, not a nice-to-have, and it shapes the
-  storage design in §4.
+  storage design in §4. The one deliberate exception is notification settings: the
+  merge's notification mode is a bulk setter for the child rooms' own notification
+  rules, which are ordinary room settings that other clients see (§6.6).
 
 **Explicit non-goals for v1** (see §8 for the full deferred list):
 
@@ -121,7 +123,8 @@ an MSC candidate).
   "merges": {
     // Key = client-generated synthetic id (e.g. a UUIDv4 string), stable for the
     // life of the merge. This is the identifier the frontend uses everywhere a real
-    // room id would normally go (sidebar row key, mute lookup, route param, etc.) —
+    // room id would normally go (sidebar row key, unread-badge/notification-alert
+    // key, route param, etc.) —
     // but it is NEVER a syntactically valid Matrix room id and must never be sent to
     // the homeserver as one.
     "<synthetic-id>": {
@@ -141,8 +144,13 @@ an MSC candidate).
       // tap, or a reply/edit lock (§6.1). Seeded to `primary` at creation.
       // Only an explicit user action ever writes this field; auto-follow's
       // own live computation never does.
-      "notifications": "all", // "all" | "mentions" | "mute" — independent of every child's own
-      // individual notification/mute setting (§6.4).
+      // No notification mode lives in this document. Each child room keeps its
+      // own notification rule — `all` | `mentions` | `mute`, or absent to
+      // follow the account default — and that per-child rule is the single
+      // source of truth for what a merged conversation does with an incoming
+      // message (§6.4, §6.6). A `notifications` key left over from an older
+      // build is legacy: parsing drops it, so it never survives a round trip,
+      // and it feeds nothing.
     },
   },
 }
@@ -161,9 +169,11 @@ an MSC candidate).
   it back into this field; only this document's state when the mode is _not_
   auto-follow reads `lastManualTarget` directly. See §6.1 for the full state machine.
 - A merge document is dropped if it fails to parse (e.g. `primary` not among
-  `children`, fewer than 2 children, an unrecognized `notifications` value) — drop that
-  **one entry**, not the whole document. A client crash or one corrupted entry must
-  never take down every other configured merge.
+  `children`, fewer than 2 children) — drop that **one entry**, not the whole
+  document. A client crash or one corrupted entry must never take down every other
+  configured merge. A legacy `notifications` key is **not** a parse failure: it is
+  ignored (and dropped), and a document with no such key at all is valid — that key
+  simply is not part of the shape any more.
 
 ### 4.4 Validation rules (enforced on write, not just on read)
 
@@ -343,13 +353,28 @@ child, via the identical pick/lock call.
   merged view, aggregated — not just the current send target. Outbound typing (telling
   others you're typing) should target only whichever child the send picker currently
   points at, never broadcast to every child.
-- **Unread badge**: the sum of unread/highlight counts across all (hidden) children.
-- **Mute**: the merge has its **own, independent** mute/notification-mode setting
-  (`notifications`, §4.3), unrelated to any child's individual mute state. A muted
-  merge must be excluded from: the sidebar's unread badge for that row, any rolled-up
-  "total unread" counts elsewhere in the UI (home/overview badges, a unified
-  next-unread jump feature, a window/tab title's mention-count prefix), consistently —
-  not just visually dimmed.
+- **Unread badge**: a **plain sum** over the children's own badge counts — each joined
+  child contributes exactly what its own row would show, taken through the same
+  per-room unread function a single room uses (so the global badge defaults and a
+  per-room "quiet"/mentions-only setting keep applying inside a merge, one child at a
+  time, exactly as they apply outside one). **No merge-level narrowing** is applied on
+  top of that sum: there is no merge-wide mode that a child's contribution is checked
+  against first, because a merged view and its sidebar row are deliberately the same
+  thing and must not disagree. A merge whose joined children all suppress their own
+  badge therefore has nothing to add up and reads as fully read, and a merge with no
+  joined child behaves the same way.
+- **Notification mode / muting**: nothing is muted "at the merge level". What decides
+  what a message gets is each child's **own** notification rule (`all` | `mentions` |
+  `mute`, or no rule at all while it follows the account default) — read per child,
+  exactly as it would be read for that room outside any merge. A merge's _displayed_
+  notification mode is therefore **computed, not stored**: the single mode all of its
+  joined children resolve to, **"Mixed"** when they disagree, and `all` when no child
+  is joined (nothing to add up). Anywhere a merge is displayed alongside real rooms and
+  would carry a mute/bell indicator, that indicator is computed the same way from the
+  children's rules, so a merged row and its own merged view can never disagree. Setting
+  the mode for the merge as a whole, when the user asks for it, is the bulk setter
+  described in §6.6: it writes that mode into the children's own rules and stores
+  nothing about the merge.
 - **Mark read / mark unread**: acting on the merge marks (or unmarks) **every child**
   read at once — a single user action, fanned out, mirroring the read-receipt fan-out
   above (mark-unread does not need a receipt, just local unread-state bookkeeping per
@@ -395,12 +420,15 @@ specific message/child come from") than "what does the merge as a whole look lik
   child room's name/identity in a foreground/in-app notification.
 - **Grouping**: messages arriving from _different_ children of the same merge must
   coalesce into **one** shared in-app notification/preview, not one per child.
-- **Gating**: respect the merge's own `notifications` mode (§4.3) — `mute` suppresses
-  entirely; `mentions` requires the message to actually be a mention (reuse whatever
-  mention-detection the host client already does per-message; do not build new
-  mention-detection logic for this). This gating must happen **before** any other
-  notification bookkeeping, so a filtered message behaves exactly as if it had never
-  arrived, from the merge's notification perspective.
+- **Gating**: what decides whether a message alerts at all is the **child's own**
+  notification rule (`mute` suppresses entirely; `mentions` requires the message to
+  actually be a mention), read per child and resolved by whatever mention-detection and
+  per-room notification plumbing the host client already does for an ordinary room —
+  do not build new mention-detection or a second, merge-specific gate for this. A merge
+  adds **no filter of its own** on top of that: because the per-child rule is applied
+  **before** any merge-aware bookkeeping, a filtered message behaves exactly as if it
+  had never arrived, and one that passes is treated identically to how the same
+  message in an unmerged room with the same rule would be treated.
 - **Retirement/dismissal**: a merge's shared notification/preview must not clear just
   because _one_ child's unread count reaches zero — check every sibling child's own
   unread state before retiring the merge's shared notification, and only retire once
@@ -417,13 +445,17 @@ specific message/child come from") than "what does the merge as a whole look lik
 - **While a merge is actively open**, suppress further in-app notification popups for
   its own children — the same way opening a normal room suppresses popups for that
   room, generalized to "any of this merge's children."
-- **Explicitly do not** write real per-child Matrix push rules to try to mirror a
-  merge's notification mode. That would change a child room's real,
-  other-client-visible notification setting as a side effect of a merge-only UI
-  preference — directly violating the "zero footprint on other clients" requirement
-  (§2). The merge's notification mode is purely a local, client-side gate checked
-  before showing/delivering an in-app notification, never written back to the child
-  room's own settings.
+- **The merge's mode picker is a bulk setter over the children's own rules.** Changing
+  the mode for the merge as a whole writes that mode into **every joined child's own**
+  notification rule in one go — a real per-room setting write, on the user's other
+  devices and visible to their other clients, exactly like setting it on each room
+  separately — and offers an **undo toast** that hands each touched room back the rule
+  it had before (including a room that previously had no rule and followed the account
+  default). Undo is deliberately part of the contract: this is the one place where a
+  merge-side UI choice changes real room settings, so the user must always be able to
+  take it back in one step. Any single child can then be overridden back the other way
+  from the merge's settings, per child, including a "Follow default" option that drops
+  that child's rule again (see §7.2).
 
 ### 6.7 Search
 
@@ -493,7 +525,13 @@ specific message/child come from") than "what does the merge as a whole look lik
   step was deliberately judged unnecessary friction.
 - Defaults, no extra input step required: `primary` = the room the flow was started
   from; `name` = that room's current display name. Both are editable afterward via the
-  management panel (§7.2).
+  management panel (§7.2). The picker also carries a notification-mode Select, labelled
+  "Notifications for the merged rooms", whose hint says plainly what it does: it sets
+  that mode on **every room in the merge**, changing the rooms' own settings on all the
+  user's devices. It defaults to the primary room's current mode (its own rule, or the
+  account default while it has none) and stays editable right there in the dialog,
+  before the user confirms; confirming applies that mode to every joined child's own
+  rule, with an undo toast afterwards (§6.6).
 - Do **not** exclude or flag rooms that are already a member of another merge in this
   picker (§4.4's no-exclusivity rule applies here too).
 - After a successful creation, navigate the user into the newly created merge
@@ -503,9 +541,25 @@ specific message/child come from") than "what does the merge as a whole look lik
 ### 7.2 Managing an existing merge
 
 - A room-info-style panel, reachable from the merged conversation's own header,
-  provides: rename, change primary child, change notification mode, add a child (same
-  picker pattern as creation, filtered to exclude current children), remove a child
-  (no confirmation — consistent with §7.1's reasoning), and dissolve the whole merge.
+  provides: rename, change primary child, the notification-mode controls described in
+  the next two bullets, add a child (same picker pattern as creation, filtered to
+  exclude current children), remove a child (no confirmation — consistent with §7.1's
+  reasoning), and dissolve the whole merge.
+- Its notification-mode control shows the **computed** mode of §6.4/§6.6 — the mode the
+  joined children agree on, or the read-only **"Mixed"** placeholder when they do not,
+  with the three real modes still pickable underneath it — and picking one applies it to
+  every joined child as a bulk write of their own rules, with an undo (§6.6). A child
+  that is currently joined also gets its **own** mode Select on its row in this panel,
+  for overriding it individually: **Follow default** (drops that child's rule, so it
+  follows the account default again), **All**, **Mentions** or **Mute**. A child that
+  is not a joined room has no rule of its own to edit and shows nothing but its remove
+  control.
+- **Adding a room to an existing merge** brings it onto the mode the merge already
+  behaves under, rather than letting it arrive on an unrelated one: if all the other
+  joined children agree on one mode, and the newcomer does not already behave that way,
+  the newcomer's own rule is set to it (with an undo toast). Where the existing
+  children disagree, and where the newcomer would be the merge's only joined child,
+  **nothing** is written — a disagreement is not silently resolved by picking a side.
 - This panel does **not** need the full weight of a normal room's settings UI (which
   typically handles permissions/power-levels/membership for a real room) — a merge has
   no server-side permissions model at all; keep this panel small and flat.
@@ -607,15 +661,23 @@ all of the following hold for an account with at least one 2+-child merge config
       footer reflects all children combined.
 - [ ] Typing indicators from every child show in the merged view; outbound typing
       targets only the current send target.
-- [ ] A muted merge is excluded from every unread total in the app, consistently.
-- [ ] Notifications from any child identify as the merge, coalesce per-merge, gate on
-      the merge's own notification mode, and clicking one opens the merge with the
-      picker locked to the right child.
+- [ ] A child's own notification rule behaves the same inside the merge as outside it:
+      a merged row's badge is the plain sum of what each child's own badge would show
+      (no merge-level narrowing of any kind), a child that suppresses its own badge
+      contributes nothing to that sum, and the same rule reaches every rolled-up
+      "total unread" count in the app — home/overview badges, the next-unread jump, the
+      window/tab title's mention-count prefix — consistently, not just visually.
+- [ ] Notifications from any child identify as the merge, coalesce per-merge, are gated
+      only by the child's own notification rule (never by a mode the merge stores or
+      computes), and clicking one opens the merge with the picker locked to the right
+      child.
 - [ ] Any other hidden-child deep link (permalink, bookmark, search result) redirects
       into the merge the same way — except opening a child directly from its own
       space/folder, which must show it exactly as an unmerged room.
-- [ ] Creating, editing (add/remove child, rename, change primary/notifications), and
-      dissolving (with confirmation) all work with no data loss to any real room.
+- [ ] Creating, editing (add/remove child, rename, change primary, and setting the
+      notification mode — the bulk write to the children's own rules, with its undo,
+      and any per-child override), and dissolving (with confirmation) all work with no
+      data loss to any real room.
 - [ ] A merge auto-dissolves cleanly when edited below 2 children.
 - [ ] Every merge setting syncs correctly to a second logged-in device.
 - [ ] A different, non-merge-aware Matrix client logged into the same account shows

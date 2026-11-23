@@ -7,7 +7,7 @@
   import { i18n } from '#lib/i18n.js';
   import { selectNotificationAccount } from '#lib/features/notifications/native-actions.js';
   import UserLinkCard from '#lib/features/profile/UserLinkCard.svelte';
-  import { permalinkTarget, type PermalinkTarget } from '#lib/rooms/permalink.js';
+  import { matrixLinkPath, permalinkTarget, type PermalinkTarget } from '#lib/rooms/permalink.js';
   import { useRoomList } from '#lib/rooms/room-list.svelte.js';
   import Spinner from '#lib/ui/primitives/Spinner.svelte';
 
@@ -20,19 +20,33 @@
 
   const routePrefix = resolve('/(app)/to/[...permalink]', { permalink: '' });
 
+  // An overlay's history entry hands back an equal `page.url` in a new object,
+  // and resolving again would remount the card and repeat its chat prompt.
+  let href = $derived(page.url.href);
+
   $effect(() => {
+    const url = new URL(href);
+    const uri = url.searchParams.get('uri');
+    if (uri !== null) {
+      const path = matrixLinkPath(uri);
+      if (path === null) unresolved = true;
+      // eslint-disable-next-line svelte/no-navigation-without-resolve -- matrixLinkPath() resolves the route
+      else void goto(path, { replace: true });
+      return;
+    }
+
     // The still-encoded tail, rather than the rest param: the matrix.to parser
     // does its own decoding.
     const via = new URLSearchParams(
-      page.url.searchParams.getAll('via').map((server) => ['via', server])
+      url.searchParams.getAll('via').map((server) => ['via', server])
     );
-    const fragment = `${page.url.pathname.slice(routePrefix.length + 1)}${via.size ? `?${via}` : ''}`;
+    const fragment = `${url.pathname.slice(routePrefix.length + 1)}${via.size ? `?${via}` : ''}`;
     let active = true;
     unresolved = false;
     user = null;
     startChat = false;
 
-    const notifiedUser = page.url.searchParams.get('user');
+    const notifiedUser = url.searchParams.get('user');
 
     const open = async (): Promise<void> => {
       if (notifiedUser !== null) await selectNotificationAccount(core, notifiedUser);
@@ -51,12 +65,12 @@
 
       // A user has no route of its own, so the link opens a card here instead.
       if (target.kind === 'user') {
-        startChat = page.url.searchParams.get('action') === 'chat';
+        startChat = url.searchParams.get('action') === 'chat';
         user = target.userId;
         return;
       }
 
-      const notified = page.url.searchParams.get('notified');
+      const notified = url.searchParams.get('notified');
       // eslint-disable-next-line svelte/no-navigation-without-resolve -- permalinkTarget() resolves the route through roomSectionPath()
       await goto(target.path, { replace: true, state: notified === null ? {} : { notified } });
     };

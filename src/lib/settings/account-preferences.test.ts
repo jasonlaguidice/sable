@@ -59,16 +59,23 @@ test('account locks restore explicit choices and deployment locks take precedenc
 
 test('account policy ignores unsupported and invalid preferences', async () => {
   const settings = await loadWith();
-  const clock = settings.preferences.hour24Clock;
   settings.applyAccountPreferences(
-    { hour24Clock: !clock, theme: 'invalid' },
-    { hour24Clock: !clock, urlPreviews: 'yes', errorReporting: true }
+    { quickCss: 'body { display: none }', theme: 'invalid' },
+    { pushGatewayUrl: 'https://push.example.org', urlPreviews: 'yes', errorReporting: true }
   );
-  expect(settings.preferences.hour24Clock).toBe(clock);
+  expect(settings.preferences.quickCss).toBe('');
   expect(settings.preferences.theme).toBe('system');
-  expect(settings.isLockedPreference('hour24Clock')).toBe(false);
+  expect(settings.preferences.pushGatewayUrl).toBe('');
+  expect(settings.isLockedPreference('pushGatewayUrl')).toBe(false);
   expect(settings.isLockedPreference('urlPreviews')).toBe(false);
   expect(settings.isLockedPreference('errorReporting')).toBe(false);
+});
+
+test('account defaults apply hour24Clock', async () => {
+  const settings = await loadWith();
+  const clock = settings.preferences.hour24Clock;
+  settings.applyAccountPreferences({ hour24Clock: !clock }, {});
+  expect(settings.preferences.hour24Clock).toBe(!clock);
 });
 
 test('account locks and defaults stay out of settings sync and persisted user choices', async () => {
@@ -117,10 +124,68 @@ test('disabling receipts hides indicators and removes controls until the account
   settings.applyAccountPreferences({}, { sendReadReceipts: false });
   expect(settings.preferences.sendReadReceipts).toBe(false);
   expect(settings.preferences.hideReadReceipts).toBe(true);
-  expect(send?.supported?.({ oauth: false })).toBe(false);
-  expect(hide?.supported?.({ oauth: false })).toBe(false);
+  expect(send?.supported?.({ oauth: false, qrGrant: false })).toBe(false);
+  expect(hide?.supported?.({ oauth: false, qrGrant: false })).toBe(false);
   settings.applyAccountPreferences({}, {});
   expect(settings.preferences.sendReadReceipts).toBe(true);
   expect(settings.preferences.hideReadReceipts).toBe(false);
-  expect(send?.supported?.({ oauth: false })).toBe(true);
+  expect(send?.supported?.({ oauth: false, qrGrant: false })).toBe(true);
+});
+
+test('each account keeps its own settings and its online status starts from the shared one', async () => {
+  const settings = await loadWith({ sendPresence: false, theme: 'dark' });
+  settings.selectPreferenceAccount('a');
+  expect(settings.preferences.sendPresence).toBe(false);
+
+  settings.selectPreferenceAccount('b');
+  expect(settings.preferences.sendPresence).toBe(false);
+  settings.setPreference('sendPresence', true);
+  settings.setPreference('theme', 'light');
+
+  settings.selectPreferenceAccount('a');
+  expect(settings.preferences.sendPresence).toBe(false);
+  expect(settings.preferences.theme).toBe('dark');
+
+  vi.resetModules();
+  const restored = await import('./preferences.svelte.js');
+  expect(restored.preferences.theme).toBe('dark');
+  restored.selectPreferenceAccount('b');
+  expect(restored.preferences.sendPresence).toBe(true);
+  expect(restored.preferences.theme).toBe('light');
+  restored.selectPreferenceAccount('c');
+  expect(restored.preferences.sendPresence).toBe(false);
+});
+
+test('link previews and server search stay with the account that turned them on', async () => {
+  const settings = await loadWith();
+  settings.selectPreferenceAccount('trusted');
+  settings.setPreference('urlPreviews', true);
+  settings.setPreference('serverSearch', false);
+
+  settings.selectPreferenceAccount('other');
+
+  expect(settings.preferences.urlPreviews).toBe(false);
+  expect(settings.preferences.serverSearch).toBe(true);
+});
+
+test('settings that stay on the device are shared by every account', async () => {
+  const settings = await loadWith();
+  settings.selectPreferenceAccount('a');
+  settings.setPreference('settingsSync', true);
+
+  settings.selectPreferenceAccount('b');
+
+  expect(settings.preferences.settingsSync).toBe(true);
+});
+
+test('signing out returns to the settings from before any account', async () => {
+  const settings = await loadWith({ theme: 'dark' });
+  settings.selectPreferenceAccount('a');
+  settings.setPreference('theme', 'light');
+
+  settings.selectPreferenceAccount(null);
+  expect(settings.preferences.theme).toBe('dark');
+
+  settings.selectPreferenceAccount('a');
+  expect(settings.preferences.theme).toBe('light');
 });

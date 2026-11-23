@@ -3,7 +3,7 @@
 An almost stable Matrix client, written from scratch in Rust and Svelte.  
 Trying to be feature-complete while enhancing the user experience with quality-of-life features, cosmetics, utilities and sheer usability.
 
-Join the Matrix space at [#sable:sable.moe](https://matrix.to/#/#sable:sable.moe) for project & feature discussions, help with issues, and meowing.
+Join the Matrix space at [#sable:sable.moe](https://link.sable.moe/#/#sable:sable.moe) for project & feature discussions, help with issues, and meowing.
 
 The **web build** is deployed to [app.sable.moe](https://app.sable.moe/) and the nightly beta is at [dev.sable.moe](https://dev.sable.moe/). Read on for installation instructions.
 
@@ -141,15 +141,35 @@ The cask is published to the GitHub tap, which `brew install` taps by default, a
 
 ### App Store
 
-There is a [Testflight](https://testflight.apple.com/join/PT2DSC3f) you can join while the app is under review. It will be available on the App Store soon™.
+<a href="https://apps.apple.com/us/app/sable-chat/id6820482696"><img alt="Download on the App Store" src="https://img.shields.io/badge/App_Store-0D96F6?style=for-the-badge&logo=appstore&logoColor=white"></a>
 
-### AltStore / SideStore
+To try new versions early, join the [TestFlight beta](https://testflight.apple.com/join/PT2DSC3f).
 
-iOS builds are unsigned IPAs distributed through [AltStore](https://altstore.io) and [SideStore](https://sidestore.io). Each release publishes its IPA with an `altstore-source.json` that lists it.
+### AltStore PAL
+
+In the EU, [AltStore PAL](https://altstore.io) installs the same notarized build as the App Store.
+
+<a href="https://intradeus.github.io/http-protocol-redirector?r=altstore-pal://source?url=https://git.sable.moe/SableClient/sable-next/releases/download/latest/altstore-pal-source.json"><img alt="Add to AltStore PAL" src="https://img.shields.io/badge/Add_to_AltStore_PAL-7C3AED?style=for-the-badge"></a>
+&nbsp;
+<a href="https://git.sable.moe/SableClient/sable-next/releases/download/latest/altstore-pal-source.json"><img alt="Direct URL" src="https://img.shields.io/badge/Direct_URL-6B7280?style=for-the-badge"></a>
+
+The [`altstore-pal.yml`](.forgejo/workflows/altstore-pal.yml) workflow publishes each version once Apple approves it and AltStore has processed it.
+
+To add the source manually, paste this URL into AltStore PAL:
+
+```text
+https://git.sable.moe/SableClient/sable-next/releases/download/latest/altstore-pal-source.json
+```
+
+If PAL reports a missing `marketplaceID`, check that you used `altstore-pal-source.json`.
+
+### AltStore Classic / SideStore
+
+iOS builds are unsigned IPAs distributed through [AltStore Classic](https://altstore.io) and [SideStore](https://sidestore.io). Each release publishes its IPA with an `altstore-source.json` that lists it.
 
 #### Stable source
 
-<a href="https://intradeus.github.io/http-protocol-redirector?r=altstore://source?url=https://git.sable.moe/SableClient/sable-next/releases/download/latest/altstore-source.json"><img alt="Add to AltStore" src="https://img.shields.io/badge/Add_to_AltStore-7C3AED?style=for-the-badge"></a>
+<a href="https://intradeus.github.io/http-protocol-redirector?r=altstore://source?url=https://git.sable.moe/SableClient/sable-next/releases/download/latest/altstore-source.json"><img alt="Add to AltStore Classic" src="https://img.shields.io/badge/Add_to_AltStore_Classic-7C3AED?style=for-the-badge"></a>
 &nbsp;
 <a href="https://intradeus.github.io/http-protocol-redirector?r=sidestore://source?url=https://git.sable.moe/SableClient/sable-next/releases/download/latest/altstore-source.json"><img alt="Add to SideStore" src="https://img.shields.io/badge/Add_to_SideStore-2563EB?style=for-the-badge"></a>
 &nbsp;
@@ -157,7 +177,7 @@ iOS builds are unsigned IPAs distributed through [AltStore](https://altstore.io)
 
 #### Nightly source
 
-<a href="https://intradeus.github.io/http-protocol-redirector?r=altstore://source?url=https://git.sable.moe/SableClient/sable-next/releases/download/nightly/altstore-source.json"><img alt="Add to AltStore" src="https://img.shields.io/badge/Add_to_AltStore-7C3AED?style=for-the-badge"></a>
+<a href="https://intradeus.github.io/http-protocol-redirector?r=altstore://source?url=https://git.sable.moe/SableClient/sable-next/releases/download/nightly/altstore-source.json"><img alt="Add to AltStore Classic" src="https://img.shields.io/badge/Add_to_AltStore_Classic-7C3AED?style=for-the-badge"></a>
 &nbsp;
 <a href="https://intradeus.github.io/http-protocol-redirector?r=sidestore://source?url=https://git.sable.moe/SableClient/sable-next/releases/download/nightly/altstore-source.json"><img alt="Add to SideStore" src="https://img.shields.io/badge/Add_to_SideStore-2563EB?style=for-the-badge"></a>
 &nbsp;
@@ -167,7 +187,7 @@ iOS builds are unsigned IPAs distributed through [AltStore](https://altstore.io)
 
 1. Set up [AltStore Classic](https://faq.altstore.io/altstore-classic/altserver) or [SideStore](https://docs.sidestore.io) on your device.
 2. Tap a button above, or add the source manually (swap `latest` for `nightly` in the URL for the nightly channel):
-   - AltStore: `altstore://source?url=https://git.sable.moe/SableClient/sable-next/releases/download/latest/altstore-source.json`
+   - AltStore Classic: `altstore://source?url=https://git.sable.moe/SableClient/sable-next/releases/download/latest/altstore-source.json`
    - SideStore: `sidestore://source?url=https://git.sable.moe/SableClient/sable-next/releases/download/latest/altstore-source.json`
 3. Install Sable v2 from the source. AltStore/SideStore re-sign the unsigned IPA with your personal development certificate at install time, so apps refresh every 7 days on a free account.
 

@@ -5,9 +5,9 @@ import Intents
 import os
 import StoreKit
 import UniformTypeIdentifiers
-import UserNotifications
+@preconcurrency import UserNotifications
 
-final class NotificationService: UNNotificationServiceExtension {
+final class NotificationService: UNNotificationServiceExtension, @unchecked Sendable {
     private let lock = NSLock()
     private var completion: ((UNNotificationContent) -> Void)?
     private var fallback: UNMutableNotificationContent?
@@ -15,10 +15,12 @@ final class NotificationService: UNNotificationServiceExtension {
     private var originalSound: UNNotificationSound?
     private var activeElsewhere = false
     private var communication: INSendMessageIntent?
+    private var important = false
     private static let messageCategory = "sable-message"
     private static let inviteCategory = "sable-invite"
     private static let alertedAtKey = "sable_alerted_at"
     private static let notifyOnceWindow: TimeInterval = 5 * 60
+    private static let expiredReportWait: TimeInterval = 1
     private static let log = Logger(subsystem: "moe.sable.app.notifications", category: "push")
 
     override func didReceive(
@@ -42,11 +44,13 @@ final class NotificationService: UNNotificationServiceExtension {
         originalSound = request.content.sound
         activeElsewhere = false
         communication = nil
+        important = false
         policyRoot = nil
         lock.unlock()
 
         guard let group = Bundle.main.object(forInfoDictionaryKey: "SableAppGroup") as? String,
               let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) else {
+            Self.log.error("shared container unavailable, showing the generic alert")
             finish(content)
             return
         }
@@ -62,6 +66,7 @@ final class NotificationService: UNNotificationServiceExtension {
             )
             guard let data = try? JSONSerialization.data(withJSONObject: userInfo),
                   let payload = String(data: data, encoding: .utf8) else {
+                Self.log.error("invalid notification payload, showing the generic alert")
                 Self.report("payload", root: root.path)
                 self?.finish(content)
                 return
@@ -85,14 +90,15 @@ final class NotificationService: UNNotificationServiceExtension {
                 defer { sable_push_free(result) }
                 let bytes = Data(String(cString: result).utf8)
                 guard let rendered = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any] else {
+                    Self.log.error("invalid render response, showing the generic alert")
                     self?.finish(content)
                     return
                 }
-                if let issue = rendered["issue"] as? String {
-                    let stage = rendered["stage"] as? String ?? "unknown"
-                    Self.log.error("render failed: \(issue, privacy: .public), stage: \(stage, privacy: .public)")
-                    self?.finish(content)
-                    return
+                if let diagnostic = rendered["diagnostic"] as? [String: String],
+                   let issue = diagnostic["issue"] {
+                    let stage = diagnostic["stage"] ?? "unknown"
+                    let reporting = diagnostic["reporting"] ?? "unknown"
+                    Self.log.error("push issue: \(issue, privacy: .public), stage: \(stage, privacy: .public), reporting: \(reporting, privacy: .public)")
                 }
                 if let rooms = rendered["read_rooms"] as? [String],
                    let user = rendered["user_id"] as? String {
@@ -124,6 +130,12 @@ final class NotificationService: UNNotificationServiceExtension {
                 }
                 let invite = rendered["invite"] as? Bool == true
                 updated.categoryIdentifier = invite ? Self.inviteCategory : Self.messageCategory
+                if let unread = rendered["unread"] as? Int { updated.badge = NSNumber(value: unread) }
+                if !invite, rendered["highlight"] as? Bool == true || rendered["group"] as? Bool != true {
+                    self?.lock.lock()
+                    self?.important = true
+                    self?.lock.unlock()
+                }
                 if rendered["active_elsewhere"] as? Bool == true {
                     self?.lock.lock()
                     self?.activeElsewhere = true
@@ -226,7 +238,7 @@ final class NotificationService: UNNotificationServiceExtension {
 
     private func clearRead(_ read: [String: Any], user: String) {
         guard read["clear"] as? Bool == true else {
-            suppress()
+            suppress(badge: 0)
             return
         }
         let room = read["room_id"] as? String
@@ -239,7 +251,7 @@ final class NotificationService: UNNotificationServiceExtension {
             if !identifiers.isEmpty {
                 UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: identifiers)
             }
-            self?.suppress()
+            self?.suppress(badge: 0)
         }
     }
 
@@ -258,12 +270,14 @@ final class NotificationService: UNNotificationServiceExtension {
         }
     }
 
-    private func suppress() {
+    private func suppress(badge: Int? = nil) {
         lock.lock()
         let handler = completion
         completion = nil
         lock.unlock()
-        handler?(UNNotificationContent())
+        let content = UNMutableNotificationContent()
+        content.badge = badge.map { NSNumber(value: $0) }
+        handler?(content)
     }
 
     private func ring(_ ring: [String: Any], room: String, user: String, fallback: UNMutableNotificationContent) {
@@ -410,6 +424,7 @@ final class NotificationService: UNNotificationServiceExtension {
         let sound = originalSound
         let activeElsewhere = self.activeElsewhere
         let intent = communication
+        let important = self.important
         communication = nil
         lock.unlock()
         guard let handler else { return }
@@ -436,6 +451,8 @@ final class NotificationService: UNNotificationServiceExtension {
             || cooling
         // Dropping the alert needs the filtering entitlement. Without it the generic fallback stays visible.
         if activeElsewhere || cooling { updated.interruptionLevel = .passive }
+        else if important && !quiet { updated.interruptionLevel = .timeSensitive }
+        updated.relevanceScore = quiet ? 0.2 : important ? 1 : 0.5
         updated.sound = !quiet && root?.withCString { sable_push_sounds($0) } == true ? sound : nil
         if let stamp = quiet ? alertedAt : Optional(now) {
             updated.userInfo[Self.alertedAtKey] = stamp
@@ -453,7 +470,15 @@ final class NotificationService: UNNotificationServiceExtension {
         let root = policyRoot
         communication = nil
         lock.unlock()
-        if let root { Self.report("expired", root: root) }
+        // iOS may suspend the extension once the handler runs.
+        if let root {
+            let reported = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .userInitiated).async {
+                Self.report("expired", root: root)
+                reported.signal()
+            }
+            _ = reported.wait(timeout: .now() + Self.expiredReportWait)
+        }
         if let content { complete(content) }
     }
 }

@@ -51,8 +51,10 @@ import TooltipProvider from '#lib/ui/primitives/TooltipProvider.svelte';
 import NavigationRail from './NavigationRail.svelte';
 import { LONG_PRESS_MS } from '#lib/ui/long-press.svelte.js';
 import { setPreference } from '#lib/settings/preferences.svelte.js';
+import { setBridgedSpace } from '#lib/rooms/bridged-spaces.svelte.js';
 import { withCounts } from '#lib/rooms/summary-fixtures.js';
 import { savedSpacePaths, spaceNavigationHref } from './space-paths.js';
+import { findOrJoinState } from '#lib/ui/find-or-join-state.svelte.js';
 import { reads as mediaImageReads } from './media-image-reads.test-support.js';
 
 beforeEach(() => {
@@ -111,6 +113,7 @@ function space(roomId = '!space:example.org', name = 'Space'): RoomListItemView 
     supports_restricted: true,
     supports_knock_restricted: true,
     space_children: [],
+    bridge: null,
     unread: 0,
     notifying: 0,
     highlight: 0,
@@ -222,6 +225,7 @@ test('shows unread direct rooms as individual avatars', async () => {
     supports_restricted: true,
     supports_knock_restricted: true,
     space_children: [],
+    bridge: null,
     unread: 2,
     notifying: 2,
     highlight: 0,
@@ -260,6 +264,23 @@ test('badges a space with its mentions and dots one with only unread messages', 
   expect(tab('Beta').querySelector('.unread-badge-dot')).toBeInTheDocument();
   expect(tab('Beta')).toHaveAccessibleDescription('nav.unreadMessages:4');
   expect(tab('nav.unspaced')).toHaveAccessibleDescription('');
+});
+
+test('a space where someone is in voice says so, and one with your call keeps its own mark', async () => {
+  renderRail({
+    props: {
+      spaces: [space('!a:example.org', 'Alpha'), space('!b:example.org', 'Beta')],
+      voiceSpaces: new Set(['!a:example.org', '!b:example.org']),
+      callSpaces: new Set(['!b:example.org']),
+      mobile: true,
+    },
+  });
+  await tick();
+
+  expect(tab('Alpha').querySelector('.call-mark.others')).toBeInTheDocument();
+  expect(tab('Alpha')).toHaveAccessibleDescription('nav.voiceActive');
+  expect(tab('Beta').querySelector('.call-mark.others')).not.toBeInTheDocument();
+  expect(tab('Beta').querySelector('.call-mark')).toBeInTheDocument();
 });
 
 test('a space badge follows unread changes without re-running its avatar', async () => {
@@ -550,7 +571,13 @@ test('shows a collapsed folder as one tab, with the names of the spaces inside',
     props: {
       spaces: [space('!a:example.org', 'Alpha'), space('!b:example.org', 'Beta')],
       layout: [
-        { kind: 'folder', id: 'f', name: null, content: ['!a:example.org', '!b:example.org'] },
+        {
+          kind: 'folder',
+          id: 'f',
+          name: null,
+          icon: null,
+          content: ['!a:example.org', '!b:example.org'],
+        },
       ],
       spaceUnread: new Map([['!b:example.org', { unread: 3, highlight: 0 }]]),
       openFolders: new Set<string>(),
@@ -577,7 +604,13 @@ test('shows the spaces of an open folder, and a way to shut it', async () => {
     props: {
       spaces: [space('!a:example.org', 'Alpha'), space('!b:example.org', 'Beta')],
       layout: [
-        { kind: 'folder', id: 'f', name: 'Work', content: ['!a:example.org', '!b:example.org'] },
+        {
+          kind: 'folder',
+          id: 'f',
+          name: 'Work',
+          icon: null,
+          content: ['!a:example.org', '!b:example.org'],
+        },
       ],
       openFolders: new Set(['f']),
       onToggleFolder: (folderId: string) => toggled.push(folderId),
@@ -602,7 +635,13 @@ test('marks every space in a folder as read even when no badge is shown', async 
     props: {
       spaces: [space('!a:example.org', 'Alpha'), space('!b:example.org', 'Beta')],
       layout: [
-        { kind: 'folder', id: 'f', name: null, content: ['!a:example.org', '!b:example.org'] },
+        {
+          kind: 'folder',
+          id: 'f',
+          name: null,
+          icon: null,
+          content: ['!a:example.org', '!b:example.org'],
+        },
       ],
       onMarkFolderRead: (folder: SidebarFolder) => marked.push(...folder.content),
       mobile: true,
@@ -621,7 +660,13 @@ test('a space that left the room list drops out of its folder', async () => {
     props: {
       spaces: [space('!a:example.org', 'Alpha')],
       layout: [
-        { kind: 'folder', id: 'f', name: null, content: ['!a:example.org', '!gone:example.org'] },
+        {
+          kind: 'folder',
+          id: 'f',
+          name: null,
+          icon: null,
+          content: ['!a:example.org', '!gone:example.org'],
+        },
       ],
       openFolders: new Set(['f']),
       mobile: true,
@@ -637,7 +682,7 @@ test('offers a way out of a folder holding a single space', async () => {
   renderRail({
     props: {
       spaces: [space('!a:example.org', 'Alpha')],
-      layout: [{ kind: 'folder', id: 'f', name: null, content: ['!a:example.org'] }],
+      layout: [{ kind: 'folder', id: 'f', name: null, icon: null, content: ['!a:example.org'] }],
       openFolders: new Set(['f']),
       onRemoveFromFolder: (roomId: string, folderId: string) => removed.push([roomId, folderId]),
       mobile: true,
@@ -663,7 +708,7 @@ test('a folder whose spaces are all unresolved renders nothing', async () => {
     props: {
       spaces: [space('!a:example.org', 'Alpha')],
       layout: [
-        { kind: 'folder', id: 'f', name: null, content: ['!gone:example.org'] },
+        { kind: 'folder', id: 'f', name: null, icon: null, content: ['!gone:example.org'] },
         { kind: 'space', room_id: '!a:example.org' },
       ],
       mobile: true,
@@ -767,6 +812,20 @@ test('restores the home and rooms tabs to their last desktop room', async () => 
   expect(tab('nav.unspaced')).toHaveAttribute('href', '/rooms/!b%3Aexample.org');
 });
 
+test('the home tab leads to its landing page from inside the home section', async () => {
+  localStorage.setItem(
+    'sable-space-paths',
+    JSON.stringify({ home: '/home/!a%3Aexample.org', rooms: '/rooms/!b%3Aexample.org' })
+  );
+  setPreference('showHome', true);
+  visit('/home/!a%3Aexample.org');
+  renderRail({ spaces: [] });
+  await tick();
+
+  expect(tab('nav.home')).toHaveAttribute('href', '/home');
+  expect(tab('nav.unspaced')).toHaveAttribute('href', '/rooms/!b%3Aexample.org');
+});
+
 test('records the active desktop home and rooms routes', async () => {
   renderRail({ spaces: [] });
   await tick();
@@ -828,7 +887,7 @@ test('a space joined by address does not become the rooms tab target', async () 
   expect(savedSpacePaths().rooms).toBe('/rooms');
 });
 
-test('offers join by address from the add button', async () => {
+test('offers find or join from the add button', async () => {
   const visited: string[] = [];
   renderRail({
     spaces: [],
@@ -843,14 +902,16 @@ test('offers join by address from the add button', async () => {
     expect(labels(screen.getAllByRole('menuitem'))).toEqual([
       'common.createRoom',
       'common.createSpace',
-      'nav.joinWithAddress',
+      'nav.findOrJoin',
       'nav.explore',
     ]);
   });
 
-  await user.click(screen.getByRole('menuitem', { name: 'nav.joinWithAddress' }));
+  await user.click(screen.getByRole('menuitem', { name: 'nav.findOrJoin' }));
 
-  expect(visited).toEqual(['/explore#explore-join-by-address']);
+  expect(visited).toEqual([]);
+  expect(findOrJoinState.open).toBe(true);
+  findOrJoinState.open = false;
 });
 
 test('the rail is a navigation landmark holding one tree with a single tab stop', async () => {
@@ -877,7 +938,13 @@ test('arrows walk the rail and an open folder nests its spaces one level down', 
     props: {
       spaces: [space('!a:example.org', 'Alpha'), space('!b:example.org', 'Beta')],
       layout: [
-        { kind: 'folder', id: 'f', name: 'Work', content: ['!a:example.org', '!b:example.org'] },
+        {
+          kind: 'folder',
+          id: 'f',
+          name: 'Work',
+          icon: null,
+          content: ['!a:example.org', '!b:example.org'],
+        },
       ],
       openFolders: new Set(['f']),
       onToggleFolder: (folderId: string) => toggled.push(folderId),
@@ -896,4 +963,33 @@ test('arrows walk the rail and an open folder nests its spaces one level down', 
   expect(collapse).toHaveFocus();
   await user.keyboard('{ArrowLeft}');
   expect(toggled).toEqual(['f']);
+});
+
+test('a space marked as bridged carries the network of its rooms', async () => {
+  const bridged = {
+    ...space('!a:example.org', 'Alpha'),
+    space_children: [
+      {
+        room_id: '!child:example.org',
+        via: [],
+        order: null,
+        origin_server_ts: 0,
+        suggested: false,
+      },
+    ],
+  };
+  listed.push({
+    ...space('!child:example.org', 'Child'),
+    room_kind: null,
+    bridge: { network: 'Discord', avatar_url: 'mxc://example.org/discord' },
+  });
+  setBridgedSpace('!a:example.org', true);
+  onTestFinished(() => {
+    setBridgedSpace('!a:example.org', false);
+  });
+  renderRail({ props: { spaces: [bridged, space('!b:example.org', 'Beta')] } });
+  await tick();
+
+  expect(within(tab('Alpha')).getByRole('img', { name: 'nav.bridgedFrom:Discord' })).toBeVisible();
+  expect(within(tab('Beta')).queryByRole('img', { name: /bridgedFrom/ })).toBeNull();
 });

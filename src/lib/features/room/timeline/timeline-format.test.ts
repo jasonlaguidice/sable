@@ -8,7 +8,7 @@ import type {
 } from '#src/generated/protocol';
 
 import { preferences } from '#lib/settings/preferences.svelte.js';
-import type { TimelinePreferences } from '#lib/settings/preferences.svelte.js';
+import type { TimelinePreferences } from '#lib/settings/definitions.js';
 
 import { rowFields } from './row-fixtures';
 import { stateEventSubject, stateEventText, type Translate } from './state-event-text';
@@ -117,6 +117,7 @@ const defaults: TimelinePreferences = {
   hideProfileChanges: true,
   hideTopicChanges: false,
   hideMemberInReadOnly: true,
+  hideSentBeforeJoined: false,
   showTombstoneEvents: false,
   showHiddenEvents: false,
   hiddenEventEdits: true,
@@ -237,6 +238,15 @@ test('hides profile changes and raw state events by default, keeping joins', () 
   expect(visible.map((entry) => entry.content.kind)).toEqual(['membership', 'message']);
 });
 
+test('a receipt on a join moves to the message before it, which can show it', () => {
+  const before = withEvent(message, '$before');
+  const join = { ...withEvent(joined, '$join'), read_by: ['@bob:example.org'] };
+
+  const visible = visibleTimelineItems([before, join], defaults);
+
+  expect(visible.map((entry) => entry.read_by)).toEqual([['@bob:example.org'], []]);
+});
+
 test('shows an event the SDK left in the timeline twice only once, where it first appears', () => {
   const first = { ...withEvent(message, '$dup'), read_by: ['@bob:example.org'] };
   const later = { ...withEvent(message, '$dup'), id: 'second-copy', read_by: [] };
@@ -277,6 +287,25 @@ test('honours each toggle independently', () => {
     showHiddenEvents: true,
   });
   expect(shown.map((entry) => entry.content.kind)).toEqual(['profile_change', 'state_event']);
+});
+
+test('can hide messages sent before the join', () => {
+  const unreadable = withEvent(
+    item({ kind: 'unable_to_decrypt', reason: 'sent_before_we_joined', session_id: null }),
+    '$old'
+  );
+  const waiting = withEvent(
+    item({ kind: 'unable_to_decrypt', reason: 'unknown', session_id: null }),
+    '$waiting'
+  );
+
+  expect(visibleTimelineItems([unreadable, waiting, message], defaults)).toHaveLength(3);
+  expect(
+    visibleTimelineItems([unreadable, waiting, message], {
+      ...defaults,
+      hideSentBeforeJoined: true,
+    })
+  ).toEqual([waiting, message]);
 });
 
 const removed = item({ kind: 'redacted', reason: null, redacted_by: null });
@@ -432,6 +461,7 @@ test('only a connected reply preview starts a new message group', () => {
       sender_name: 'Bob',
       body: 'Earlier message',
       fallback: null,
+      emotes: [],
     },
   } as TimelineItemView;
   const run = [first, reply];

@@ -453,10 +453,19 @@ fallback if that doesn't pan out.
   is confirmed sufficient. Good news for the timeline-merge subsystem too: N
   concurrent per-room `Timeline` subscriptions where N ≤ ~10 is a very manageable
   scale, not a perf concern worth over-engineering for.
-- **Mute behavior**: independent mute toggle on the merged room itself; child rooms'
-  individual mute states are irrelevant to the merged room's own notification
-  behavior (consistent with notifications already always identifying as the merged
-  room, Round 1).
+- **Mute behavior**: the merge's own mode is a **bulk setter** over its children's
+  notification settings, not a separate overlay. Each child room keeps its own
+  notification rule (`room.notification.room`: `all` | `mentions` | `mute`, or unset
+  to follow the account default) and that per-child rule is the single source of
+  truth for what actually happens to a message. Choosing a mode on the merge writes
+  it to every joined child's own rule at once — a real room-setting write, visible to
+  the user's other devices and clients, with an undo — and any single child can then
+  be overridden back the other way (including "follow the account default", which
+  drops its rule again). A merge with no rule that all its children share reads as
+  **Mixed** in the UI. (Revised 2026-09-15: this round originally asked for an
+  independent, merge-only mute toggle and treated the children's own mute states as
+  irrelevant, which would have meant a merge-level override invented for merges
+  rather than the plain per-room setting everyone already understands.)
 - **Initial picker default**: the designated primary child room, for a merged room
   with no message activity yet through Sable.
 
@@ -502,14 +511,15 @@ the design has grown a fair number of small pieces of state across 8 rounds:
 - Per-child-room icon overrides (stretch goal, deferred — see Round 2).
 - The auto-follow vs. pinned toggle, **per merged room**.
 - The `last_manual_target` field for pinned mode (Round 8, above).
-- Independent mute state for the merged room (Round 6) — **checked**: normal room
-  muting (`RoomNotificationMode`, `notifications.rs:32,42`) is backed by standard
-  Matrix push rules, which are keyed by real `room_id`. A merged room has no real
-  `room_id` (see "Room modeling" above), so it **cannot** reuse that mechanism
-  directly — it needs its own simple boolean/enum field stored alongside the merged
-  room's other account-data fields, checked client-side before showing/delivering a
-  notification for that merged room. Not a design problem, just confirms this field
-  belongs in the same JSON document as everything else, not wired through push rules.
+- Per-child notification settings — **not merge state**: each child keeps its own
+  `room.notification.room` rule (`notifications.rs:32,42`'s `RoomNotificationMode`,
+  backed by ordinary Matrix push rules, keyed by that child's real `room_id`, and
+  already synced account-wide by the core). Nothing is stored about a merge's
+  notification behaviour: the merged view reads each child's own rule (or the
+  account default where a child has none) to decide what a message gets, and the
+  merge-level mode in the UI writes that rule to every joined child rather than
+  reading or remembering a mode of its own. A merge therefore stores no name-,
+  icon- or notification-side field beyond the child list itself.
 
 None of this requires Pattern A (bespoke Rust module) — it's all one JSON document
 under Pattern B (`org.shadowdrake.merged_rooms`, see "Account data" section above),
@@ -751,13 +761,13 @@ expected scale, ≤10 children each, handful of merges total, Round 6).
       // at merge creation. Only an explicit user
       // action overwrites this — auto-follow
       // movement never does.
-      "notifications": "all", // Round 6: independent of children's own
-      // mute state. "all" | "mentions" | "mute"
-      // — matches NotificationModeView
-      // (protocol.rs:2582-2586) for consistency
-      // with normal per-room notification
-      // settings rather than inventing a new
-      // boolean-only shape.
+      // No notification mode lives in this document. Each child room keeps its
+      // own `room.notification.room` rule — `all` | `mentions` | `mute`, or
+      // absent to follow the account default — and that per-child rule is the
+      // single source of truth for what a merged conversation does with an
+      // incoming message. A `notifications` key left over from an older build
+      // is ignored when parsing (parsing drops it, so it never survives a
+      // round trip) and feeds nothing.
     },
   },
 }
@@ -794,7 +804,7 @@ Notes/open items for whoever implements this:
   `workspaceDocument` etc.) for future migrations — bump and add fallback parsing
   the same way `personas.rs` handles its v2→v3 move, don't overwrite the shape
   in place.
-- **Field naming**: illustrative here (`merges`, `children`, `notifications`, etc.) —
+- **Field naming**: illustrative here (`merges`, `children`, `lastManualTarget`, etc.) —
   not yet bikeshedded with the user; fine to adjust for consistency with whatever
   casing/style convention the actual `SyncedDocument` implementation ends up using
   (check sibling documents in `sync-documents.ts` for the prevailing style first).
@@ -824,11 +834,19 @@ mutation to exist.
   `recent_emoji`, straight from `m.recent_emoji`). Since `org.shadowdrake.merged_rooms`
   is a brand-new shape with no existing consumer to match, it follows the prevailing
   in-repo convention instead: `primary`, `children: [{ roomId, icon }]`, `autoFollow`,
-  `lastManualTarget`, `notifications`. Top-level `v`/`merges` keys are unchanged from
-  the draft.
-- `notifications` reuses the generated `NotificationModeView` union
-  (`"all" | "mentions" | "mute"`, `#src/generated/protocol`) directly rather than
-  redeclaring an equivalent local type.
+  `lastManualTarget` — plus, as originally built, a merge-level `notifications` field
+  (see the next bullet for what became of it). Top-level `v`/`merges` keys are
+  unchanged from the draft.
+- **The merge-level `notifications` field no longer exists (removed 2026-09-15).**
+  Phase 1 stored one `NotificationModeView` (`"all" | "mentions" | "mute"`,
+  `#src/generated/protocol`) per merge as a self-contained overlay, and the UI's mode
+  picker wrote that field. It is now neither written nor read: a stored
+  `notifications` key is dropped while parsing, so it silently disappears from the
+  account-data document at the first edit of that merge. Notification behaviour comes
+  from each child's own `room.notification.room` rule instead — the same real
+  per-room setting a non-merged room uses — and `merge-rows.ts`/`MergeInfoDialog`
+  compute the mode to display from those per-child rules (`mergeNotificationMode` in
+  `merge-notifications.ts`, `NotificationModeView | 'mixed'`).
 - Final store API, all on `MergedRoomsStore` (instance methods; `mergedRooms` is the
   exported singleton), matching the task list one-for-one:
   - `get list(): MergedRoom[]` — `{ id, ...merge }[]`, the reactive map's list view.
@@ -852,7 +870,11 @@ mutation to exist.
   - `setAutoFollow(mergeId: string, enabled: boolean): void`
   - `pickManualTarget(mergeId: string, roomId: string): void` — throws if `roomId`
     isn't a current child.
-  - `setNotifications(mergeId: string, mode: NotificationModeView): void`
+  - `setNotifications(mergeId: string, mode: NotificationModeView): void` — gone since
+    2026-09-15, along with the `notifications` field it wrote: the mode picker writes
+    the children's own rules through `setMergeNotificationMode` in
+    `src/lib/features/merge/merge-notifications.ts` instead, so there is no
+    merge-level mode left to store.
   - `setChildIcon(mergeId: string, roomId: string, icon: string | null): void` — throws
     if `roomId` isn't a current child.
   - `replace(merges: Record<string, Merge>): void` and the module-level
@@ -932,31 +954,34 @@ timestamp — not appended/segregated separately.
   the explicitly pre-approved gap (Phase 3b owns the real destination — see below;
   Phase 3 itself turned out to be data-layer only, not the page).
 - **Decision forks surfaced during implementation, both now resolved (2026-09-14)**:
-  1. **Merge mute state now suppresses the sidebar badge — asked the user, they
-     confirmed yes, same as a real room.** Originally shipped with `muted` hardcoded
-     `false` for merge rows (mute-_consumption_ UI was scoped as later work, and
-     Round 6's mute discussion is specifically about push/in-app delivery, Phase 5 —
-     so this was a real, defensible fork, not an oversight). Asked directly rather
-     than picking either way; user chose "mute hides the badge, same as a real room."
-     Fixed: `muted = merge ? merge.notifications === 'mute' : !room || mutedRoomIds.has(...)`,
-     `MergeRow` gained a `notifications: NotificationModeView` field
-     (`merge-rows.ts`) populated from `merge.notifications`, and `mentions`/`unread`/
-     `marked` all now check `muted` first regardless of branch (catching a real bug
-     in the first pass, see below).
+  1. **A mute now hides the badge, same as a real room — asked the user, they
+     confirmed yes.** Originally shipped with `muted` hardcoded `false` for merge rows
+     (mute-_consumption_ UI was scoped as later work, and Round 6's mute discussion is
+     specifically about push/in-app delivery, Phase 5 — so this was a real, defensible
+     fork, not an oversight). Asked directly rather than picking either way; user
+     chose "mute hides the badge, same as a real room." Fixed at the time by reading a
+     merge-level `merge.notifications` overlay off `MergeRow` — **since replaced (2026-
+     09-15)**: the badge now takes each child's own core-resolved badge count and
+     simply adds them, so muting (or a `mentions`-only/quiet setting on) a child
+     hides exactly what it would hide on that child's own row, with no merge-level
+     narrowing step in between. See the next bullet for the current shape.
   2. **`UnreadBadge`'s `dm` prop hardcoded `true` for every merge row — reviewed,
      confirmed correct, not reopened.** This one isn't actually a fork: every merge is
      a merge of DM rooms by construction ("Room scope: DMs/1:1 only for v1," Round 3),
      so `dm={true}` is a direct, sound consequence of an already-made decision, not an
      invented default. Left as-is.
-- **Bug caught while wiring in decision 1's fix**: the first pass's `mentions`/
-  `unread` computation only ever checked `muted` on the _real-room_ branch
-  (`room && !muted ? room.highlight : 0`) — the `merge` branch read `merge.highlight`/
-  `merge.unread` unconditionally, so muting a merge had no effect on its badge even
-  after `muted` itself was fixed to consider `merge.notifications`. Caught by the new
-  test below failing on the first attempt. Fixed by checking `muted` once, before
-  branching on `merge` vs `room`: `muted ? 0 : merge ? merge.highlight : (room?.highlight ?? 0)`
-  (and the equivalent for `unread`/`marked`) — simpler than the original code and
-  correct for both branches.
+- **The merged row's badge is a plain sum, with no merge-level narrowing (2026-09-15)**
+  — the earlier shape (one `unread`/`highlight`/`marked` check gated on a single
+  `merge.notifications` overlay, first `muted ? 0 : …`) meant a merge that contained
+  _any_ muted or mention-only child silently showed a badge those children would each
+  have hidden on their own, and vice versa, because a merged view and its rows are
+  now deliberately the same thing. `mergeUnread(merge, byId, unreadFor)`
+  (`src/lib/rooms/merge-unread.ts`) folds each joined child's own count through the
+  same `RoomUnread` function a single room uses, and `RoomNav.svelte`/
+  `room-jump.ts`/`merge-actions.ts` feed it `roomList.badgeUnreadFor` — the core-
+  resolved per-room badge counts — so the global badge defaults and per-room "quiet"
+  settings apply inside a merge exactly as they do outside one, one child at a time.
+  A merge with no joined child has nothing to add up and reads as fully read.
 - **Tests**: `pnpm exec vitest run` scoped to `src/lib/features/sidebar`,
   `src/lib/rooms`, `src/lib/settings` — 222 tests passed, 0 failed (`merge-rows.test.ts`
   10/10, `RoomNav.svelte.test.ts` 25/25 including 8 merge-row cases: row appears,

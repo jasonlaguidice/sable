@@ -32,7 +32,7 @@ use crate::{
         SubscribeOk, SubscribeParams, SubscribeRoomListOk, SubscribeRoomListParams,
         UnsubscribeParams,
     },
-    protocol::{CoreEvent, IdentityResetStep, RpcError},
+    protocol::{CoreEvent, IdentityResetStep, RpcCode, RpcError},
     session::Session,
     store::MemorySessionStore,
 };
@@ -184,6 +184,48 @@ async fn preview_thumbnail_failures_omit_images() {
             assert!(bundles[0].get("beeper:image:encryption").is_none());
         }
     }
+}
+
+#[tokio::test]
+async fn post_photos_may_exceed_the_thumbnail_cap() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room_id = room_id!("!preview:example.org");
+    server.sync_joined_room(&client, room_id).await;
+    server
+        .mock_authenticated_media_config()
+        .ok_default()
+        .mount()
+        .await;
+    server.mock_room_state_encryption().plain().mount().await;
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/v1/media/download/example.org/photo"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![7; 2 * 1024 * 1024]))
+        .expect(1)
+        .mount(server.server())
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/_matrix/media/v3/upload"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "content_uri": "mxc://example.org/persistent",
+        })))
+        .expect(1)
+        .mount(server.server())
+        .await;
+    let core = core(&server, client).await;
+    let preview = crate::link_previews::url_preview(
+        "https://example.org".to_owned(),
+        &json!({
+            "og:type": "note", "note:content": "hi", "og:image": "mxc://example.org/photo",
+        }),
+    )
+    .unwrap();
+    let previews = [preview];
+    let images = core
+        .prepare_preview_images(&room_id.to_owned(), &previews)
+        .await;
+    let bundles = crate::link_previews::bundled_link_previews(&previews, &images, true).unwrap();
+    assert_eq!(bundles[0]["og:image"], "mxc://example.org/persistent");
 }
 
 async fn core_with_events(
@@ -944,7 +986,7 @@ async fn healthy_space_summary_does_not_fetch_missing_tombstone_state() {
     let summary = crate::view::room_list_item(
         &item,
         &cache,
-        &matrix_sdk::ruma::push::Ruleset::new(),
+        &ruma::push::Ruleset::new(),
         &crate::nicknames::Nicknames::default(),
     );
     assert_eq!(summary.room_kind, Some(RoomKind::Space));
@@ -1009,8 +1051,6 @@ async fn unreadable_space_children_keep_the_last_edges() {
     assert_eq!(cache[room_id].children.len(), 2);
     assert!(cache[room_id].children_stale);
 }
-
-#[expect(clippy::unwrap_used, reason = "test code")]
 async fn space_client(server: &MatrixMockServer, store: &std::path::Path) -> matrix_sdk::Client {
     let client = server
         .client_builder()
@@ -1043,8 +1083,6 @@ async fn space_client(server: &MatrixMockServer, store: &std::path::Path) -> mat
         .await;
     client
 }
-
-#[expect(clippy::unwrap_used, reason = "test code")]
 async fn next_room_list_diff(
     events: &mut tokio::sync::mpsc::UnboundedReceiver<CoreEvent>,
     subscription: crate::protocol::SubscriptionId,
@@ -1067,18 +1105,206 @@ async fn next_room_list_diff(
 }
 
 #[tokio::test]
+async fn room_list_updates_when_a_parent_claim_is_added_and_revoked() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room_id = room_id!("!room:example.org");
+    let space_id = room_id!("!space:example.org");
+    let sender = "@alice:example.org";
+    let state = |kind: &str, key: &str, content: serde_json::Value| {
+        Raw::new(&json!({
+            "type": kind, "state_key": key, "sender": sender,
+            "event_id": format!("${kind}-{key}"), "origin_server_ts": 1, "content": content
+        }))
+        .unwrap()
+        .cast_unchecked()
+    };
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(space_id).add_state_bulk([
+                state(
+                    "m.room.create",
+                    "",
+                    json!({"type": "m.space", "room_version": "12"}),
+                ),
+                state("m.room.member", sender, json!({"membership": "join"})),
+                state("m.room.power_levels", "", json!({"state_default": 50})),
+            ]),
+        )
+        .await;
+    server.sync_joined_room(&client, room_id).await;
+    let (core, mut events) = core_with_events(&server, client.clone()).await;
+    let SubscribeRoomListOk { subscription, .. } =
+        core.run(SubscribeRoomListParams::default()).await.unwrap();
+    let mut rows = Vec::new();
+    loop {
+        for diff in next_room_list_diff(&mut events, subscription).await {
+            crate::view::apply_diff(&mut rows, &diff);
+        }
+        if rows
+            .iter()
+            .any(|row: &crate::protocol::RoomListItemView| row.room_id == room_id)
+            && rows.iter().any(|row| row.room_id == space_id)
+        {
+            break;
+        }
+    }
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id).add_state_event(state(
+                "m.space.parent",
+                space_id.as_str(),
+                json!({"via": ["example.org"]}),
+            )),
+        )
+        .await;
+    loop {
+        for diff in next_room_list_diff(&mut events, subscription).await {
+            crate::view::apply_diff(&mut rows, &diff);
+        }
+        if rows
+            .iter()
+            .find(|row| row.room_id == space_id)
+            .is_some_and(|space| {
+                space
+                    .space_children
+                    .iter()
+                    .any(|edge| edge.room_id == room_id.as_str())
+            })
+        {
+            break;
+        }
+    }
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(space_id).add_state_event(state(
+                "m.room.member",
+                sender,
+                json!({"membership": "leave"}),
+            )),
+        )
+        .await;
+    loop {
+        for diff in next_room_list_diff(&mut events, subscription).await {
+            crate::view::apply_diff(&mut rows, &diff);
+        }
+        if rows
+            .iter()
+            .find(|row| row.room_id == space_id)
+            .is_some_and(|space| {
+                !space
+                    .space_children
+                    .iter()
+                    .any(|edge| edge.room_id == room_id.as_str())
+            })
+        {
+            break;
+        }
+    }
+    core.run(UnsubscribeParams { subscription }).await.unwrap();
+}
+
+#[tokio::test]
+async fn room_list_resolves_missing_parent_state_without_waiting_for_the_network() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room_id = room_id!("!room:example.org");
+    let space_id = room_id!("!space:example.org");
+    let sender = "@alice:example.org";
+    let event = |kind: &str, key: &str, content: serde_json::Value| {
+        json!({
+            "type": kind, "state_key": key, "sender": sender,
+            "event_id": format!("${kind}-{key}"), "origin_server_ts": 1, "content": content
+        })
+    };
+    let create = event(
+        "m.room.create",
+        "",
+        json!({"type": "m.space", "room_version": "12"}),
+    );
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(space_id)
+                .add_state_event(Raw::new(&create).unwrap().cast_unchecked()),
+        )
+        .await;
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id).add_state_event(
+                Raw::new(&event(
+                    "m.space.parent",
+                    space_id.as_str(),
+                    json!({"via": ["example.org"]}),
+                ))
+                .unwrap()
+                .cast_unchecked(),
+            ),
+        )
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/_matrix/client/v3/rooms/{space_id}/state")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_secs(2))
+                .set_body_json(json!([
+                    create,
+                    event("m.room.member", sender, json!({"membership": "join"})),
+                    event("m.room.power_levels", "", json!({"state_default": 50})),
+                ])),
+        )
+        .mount(server.server())
+        .await;
+    let (core, mut events) = core_with_events(&server, client).await;
+    let SubscribeRoomListOk { subscription, .. } =
+        core.run(SubscribeRoomListParams::default()).await.unwrap();
+    let first = tokio::time::timeout(
+        std::time::Duration::from_millis(1500),
+        next_room_list_diff(&mut events, subscription),
+    )
+    .await
+    .expect("room list should not wait for parent state");
+    let mut rows = Vec::new();
+    for diff in first {
+        crate::view::apply_diff(&mut rows, &diff);
+    }
+    loop {
+        if rows
+            .iter()
+            .find(|row: &&crate::protocol::RoomListItemView| row.room_id == space_id)
+            .is_some_and(|space| {
+                space
+                    .space_children
+                    .iter()
+                    .any(|edge| edge.room_id == room_id.as_str())
+            })
+        {
+            break;
+        }
+        for diff in next_room_list_diff(&mut events, subscription).await {
+            crate::view::apply_diff(&mut rows, &diff);
+        }
+    }
+    core.run(UnsubscribeParams { subscription }).await.unwrap();
+}
+
+#[tokio::test]
 async fn local_read_waits_for_open_stores() {
     let server = MatrixMockServer::new().await;
     let store = tempfile::tempdir().unwrap();
     let client = space_client(&server, store.path()).await;
     let core = core(&server, client.clone()).await;
-    core.stores_open.send_replace(false);
+    core.activity.set_stores_open(false);
     client.pause().await.unwrap();
     let ran = std::sync::atomic::AtomicBool::new(false);
 
     let pending = core.with_open_stores(async || {
-        assert!(*core.stores_open.borrow());
-        core.activity_lock.try_lock().unwrap_err();
+        assert!(core.activity.stores_open());
+        assert!(core.activity.reading_stores());
         ran.store(true, std::sync::atomic::Ordering::SeqCst);
         client.state_store().get_custom_value(b"missing").await
     });
@@ -1089,10 +1315,49 @@ async fn local_read_waits_for_open_stores() {
     assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
 
     client.resume().await.unwrap();
-    core.stores_open.send_replace(true);
+    core.activity.set_stores_open(true);
     assert_eq!(pending.await.unwrap(), None);
     assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
-    drop(core.activity_lock.try_lock().unwrap());
+    assert!(!core.activity.reading_stores());
+}
+
+#[tokio::test]
+async fn a_command_sent_while_the_stores_are_closed_waits_for_them() {
+    let server = MatrixMockServer::new().await;
+    let store = tempfile::tempdir().unwrap();
+    let client = space_client(&server, store.path()).await;
+    let core = core(&server, client.clone()).await;
+    core.activity.set_stores_open(false);
+    client.pause().await.unwrap();
+
+    let pending = core.call("members.join_requests", "{}");
+    tokio::pin!(pending);
+    tokio::time::timeout(std::time::Duration::from_millis(200), &mut pending)
+        .await
+        .expect_err("the command waits for reopened stores");
+
+    client.resume().await.unwrap();
+    core.activity.set_stores_open(true);
+    pending.await.unwrap();
+}
+
+#[tokio::test]
+async fn background_work_stops_when_the_stores_close() {
+    let server = MatrixMockServer::new().await;
+    let store = tempfile::tempdir().unwrap();
+    let client = space_client(&server, store.path()).await;
+    let core = core(&server, client).await;
+
+    assert_eq!(core.until_stores_close(async { 1 }).await, Some(1));
+
+    let work = core.until_stores_close(std::future::pending::<()>());
+    tokio::pin!(work);
+    tokio::time::timeout(std::time::Duration::from_millis(100), &mut work)
+        .await
+        .expect_err("the work keeps running while the stores are open");
+
+    core.activity.set_stores_open(false);
+    assert_eq!(work.await, None);
 }
 
 #[tokio::test]
@@ -1110,7 +1375,7 @@ async fn space_sidebar_waits_for_stores_to_reopen() {
         })
         .await;
     let core = core(&server, client.clone()).await;
-    core.stores_open.send_replace(false);
+    core.activity.set_stores_open(false);
     client.pause().await.unwrap();
 
     let pending = core.run(SidebarParams {});
@@ -1120,7 +1385,7 @@ async fn space_sidebar_waits_for_stores_to_reopen() {
         .expect_err("the layout read waits for reopened stores");
 
     client.resume().await.unwrap();
-    core.stores_open.send_replace(true);
+    core.activity.set_stores_open(true);
     let items = pending.await.unwrap();
     assert_eq!(
         items,
@@ -1136,29 +1401,136 @@ async fn space_sidebar_waits_for_stores_to_reopen() {
 }
 
 #[tokio::test]
+async fn a_local_read_does_not_wait_for_sync_to_start_or_stop() {
+    let server = MatrixMockServer::new().await;
+    let store = tempfile::tempdir().unwrap();
+    let client = space_client(&server, store.path()).await;
+    let core = core(&server, client.clone()).await;
+    let _starting_sync = core.activity.transition().await;
+
+    let read =
+        core.with_open_stores(async || client.state_store().get_custom_value(b"missing").await);
+    let read = tokio::time::timeout(std::time::Duration::from_secs(5), read)
+        .await
+        .expect("a store read must not queue behind a sync transition");
+    assert_eq!(read.unwrap(), None);
+}
+
+#[tokio::test]
 async fn space_sidebar_does_not_read_while_stores_are_closing() {
     let server = MatrixMockServer::new().await;
     let store = tempfile::tempdir().unwrap();
     let client = space_client(&server, store.path()).await;
     let core = core(&server, client.clone()).await;
-    let activity = core.activity_lock.lock().await;
+    let closing = core.activity.closing_stores().await;
 
     let pending = core.run(SidebarParams {});
     tokio::pin!(pending);
     tokio::time::timeout(std::time::Duration::from_millis(200), &mut pending)
         .await
-        .expect_err("the layout read waits for the activity transition");
+        .expect_err("the layout read waits for the stores to finish closing");
 
-    core.stores_open.send_replace(false);
+    core.activity.set_stores_open(false);
     client.pause().await.unwrap();
-    drop(activity);
+    drop(closing);
     tokio::time::timeout(std::time::Duration::from_millis(200), &mut pending)
         .await
         .expect_err("the layout read waits for reopened stores");
 
     client.resume().await.unwrap();
-    core.stores_open.send_replace(true);
+    core.activity.set_stores_open(true);
     assert_eq!(pending.await.unwrap(), []);
+}
+
+#[tokio::test]
+async fn voice_room_roster_follows_sticky_members_without_joining() {
+    use crate::test_support::sticky_update;
+    use ruma::{MilliSecondsSinceUnixEpoch, user_id};
+
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    server.mock_room_state_encryption().plain().mount().await;
+    let room_id = room_id!("!voice:example.org");
+    let now = u64::from(MilliSecondsSinceUnixEpoch::now().get());
+    let alice = user_id!("@alice:example.org");
+    let bob = user_id!("@bob:example.org");
+    let create = json!({
+        "type": "m.room.create", "state_key": "", "event_id": "$create",
+        "origin_server_ts": 1, "sender": "@alice:example.org",
+        "content": {"creator": "@alice:example.org", "room_version": "10", "type": "org.matrix.msc3417.call"}
+    });
+    let legacy = json!({
+        "type": "org.matrix.msc3401.call.member", "sender": alice,
+        "state_key": "_@alice:example.org_phone_m.call", "event_id": "$legacy", "origin_server_ts": now - 3,
+        "content": {"application": "m.call", "scope": "m.room", "call_id": "", "device_id": "phone",
+            "created_ts": now - 3, "expires": 60_000, "focus_active": {"type": "livekit", "focus_selection": "oldest_membership"},
+            "foci_preferred": []}
+    });
+    let room = server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_state_event(Raw::new(&create).unwrap().cast_unchecked())
+                .add_state_event(Raw::new(&legacy).unwrap().cast_unchecked()),
+        )
+        .await;
+    assert_eq!(room.active_room_call_participants(), [alice]);
+    let membership = |sender: &ruma::UserId, id: &str, ts: u64, sharing: bool| {
+        json!({
+            "type": "org.matrix.msc4143.rtc.member", "sender": sender, "event_id": id, "origin_server_ts": ts,
+            "msc4354_sticky": {"duration_ms": 60_000},
+            "content": {"msc4354_sticky_key": "member", "slot_id": "m.call#ROOM",
+                "application": {"type": "m.call"}, "member": {"id": "member", "device_id": "phone"},
+                "org.sable.screen_sharing": sharing}
+        })
+    };
+    sticky_update(&room, vec![membership(alice, "$a", now - 2, false)]).await;
+    let (core, mut events) = core_with_events(&server, client).await;
+    let SubscribeRoomListOk { subscription, .. } =
+        core.run(SubscribeRoomListParams::default()).await.unwrap();
+    let mut rows = Vec::new();
+    let mut expect_roster = async |participants: &[&ruma::UserId], sharers: &[&ruma::UserId]| {
+        let observed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(event) = events.recv().await {
+                if let CoreEvent::RoomListDiff {
+                    subscription: current,
+                    diffs,
+                    ..
+                } = event
+                    && current == subscription
+                {
+                    for diff in &diffs {
+                        crate::view::apply_diff(&mut rows, diff);
+                    }
+                    if rows.iter().any(|row| {
+                        row.room_id == room_id
+                            && row.call_participants == participants
+                            && row.screen_sharers == sharers
+                    }) {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+        .await;
+        assert!(
+            matches!(observed, Ok(true)),
+            "expected {participants:?} with sharers {sharers:?}, got {rows:?}"
+        );
+    };
+    expect_roster(&[alice], &[]).await;
+
+    let mut event = membership(bob, "$b", now - 1, true);
+    sticky_update(&room, vec![event.clone()]).await;
+    expect_roster(&[alice, bob], &[bob]).await;
+
+    event["event_id"] = "$leave".into();
+    event["origin_server_ts"] = now.into();
+    event["content"] = json!({"msc4354_sticky_key": "member"});
+    sticky_update(&room, vec![event]).await;
+    expect_roster(&[alice], &[]).await;
+    core.run(UnsubscribeParams { subscription }).await.unwrap();
 }
 
 #[tokio::test]
@@ -1167,7 +1539,7 @@ async fn room_list_waits_for_stores_to_open() {
     let store = tempfile::tempdir().unwrap();
     let client = space_client(&server, store.path()).await;
     let (core, mut events) = core_with_events(&server, client.clone()).await;
-    core.stores_open.send_replace(false);
+    core.activity.set_stores_open(false);
     client.pause().await.unwrap();
 
     let subscribing = tokio::spawn({
@@ -1179,7 +1551,7 @@ async fn room_list_waits_for_stores_to_open() {
     assert!(core.push_rules.lock().await.is_none());
 
     client.resume().await.unwrap();
-    core.stores_open.send_replace(true);
+    core.activity.set_stores_open(true);
     let SubscribeRoomListOk { subscription, .. } = subscribing.await.unwrap().unwrap();
     let diffs = next_room_list_diff(&mut events, subscription).await;
     let [crate::protocol::VectorDiff::Reset { values }] = diffs.as_slice() else {
@@ -1198,7 +1570,7 @@ async fn timeline_waits_for_stores_to_open() {
     server.sync_joined_room(&client, room_id).await;
     server.mock_room_state_encryption().plain().mount().await;
     let core = core(&server, client).await;
-    core.stores_open.send_replace(false);
+    core.activity.set_stores_open(false);
 
     let pending = core.run(SubscribeParams {
         room_id: room_id.to_owned(),
@@ -1211,7 +1583,7 @@ async fn timeline_waits_for_stores_to_open() {
         .expect_err("subscribing waits for the stores");
     assert!(core.timelines.lock().await.is_empty());
 
-    core.stores_open.send_replace(true);
+    core.activity.set_stores_open(true);
     let SubscribeOk { subscription, .. } =
         tokio::time::timeout(std::time::Duration::from_secs(5), pending)
             .await
@@ -1241,19 +1613,19 @@ async fn room_list_retries_stale_spaces_when_stores_reopen() {
     assert_eq!(values.len(), 1);
     assert_eq!(values[0].space_children, Vec::new());
 
-    core.stores_open.send_replace(false);
+    core.activity.set_stores_open(false);
     database
         .execute_batch("ALTER TABLE state_event_gone RENAME TO state_event")
         .unwrap();
-    core.stores_open.send_replace(true);
+    core.activity.set_stores_open(true);
     let diffs = next_room_list_diff(&mut events, subscription).await;
     let [crate::protocol::VectorDiff::Set { index: 0, value }] = diffs.as_slice() else {
         panic!("expected recovered space, got {diffs:?}");
     };
     assert_eq!(value.space_children[0].room_id, "!child:example.org");
 
-    core.stores_open.send_replace(false);
-    core.stores_open.send_replace(true);
+    core.activity.set_stores_open(false);
+    core.activity.set_stores_open(true);
     tokio::time::timeout(
         std::time::Duration::from_millis(200),
         next_room_list_diff(&mut events, subscription),
@@ -1522,6 +1894,105 @@ async fn scheduled_attachments_keep_the_spoiler_on_the_wire() {
 }
 
 #[tokio::test]
+async fn pack_subscriptions_are_not_rewritten_from_the_store_when_the_server_read_fails() {
+    use crate::api::packs::SetSubscriptionsParams;
+
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    server
+        .mock_sync()
+        .ok_and_run(&client, |builder| {
+            builder.add_custom_global_account_data(json!({
+                "type": "im.ponies.emote_rooms",
+                "content": { "rooms": { "!stored:example.org": { "pack": {} } } }
+            }));
+        })
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex("/_matrix/client/v3/user/.*/account_data/.*"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "errcode": "M_FORBIDDEN", "error": "unreachable"
+        })))
+        .mount(server.server())
+        .await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(0)
+        .mount(server.server())
+        .await;
+    let core = core(&server, client).await;
+
+    let params = serde_json::from_value::<SetSubscriptionsParams>(json!({
+        "added": [{ "room_id": "!added:example.org", "state_key": "pack" }],
+        "removed": []
+    }))
+    .unwrap();
+
+    core.run(params).await.unwrap_err();
+}
+
+const TEST_DOCUMENT: &str = "org.example.document";
+
+async fn mount_document(server: &MatrixMockServer, get: ResponseTemplate, puts: u64) {
+    Mock::given(method("GET"))
+        .and(path_regex("/_matrix/client/v3/user/.*/account_data/.*"))
+        .respond_with(get)
+        .mount(server.server())
+        .await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(puts)
+        .mount(server.server())
+        .await;
+}
+
+#[tokio::test]
+async fn updating_account_data_refuses_a_failed_or_malformed_server_read() {
+    for get in [
+        ResponseTemplate::new(403)
+            .set_body_json(json!({ "errcode": "M_FORBIDDEN", "error": "unreachable" })),
+        ResponseTemplate::new(200).set_body_json(json!([1])),
+    ] {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        mount_document(&server, get, 0).await;
+        let core = core(&server, client).await;
+
+        let result = core
+            .update_account_data(&[TEST_DOCUMENT], "test", async |_| {
+                Ok(Some(json!({ "a": 1 })))
+            })
+            .await;
+
+        result.unwrap_err();
+    }
+}
+
+#[tokio::test]
+async fn updating_an_absent_account_document_starts_from_nothing() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    mount_document(
+        &server,
+        ResponseTemplate::new(404)
+            .set_body_json(json!({ "errcode": "M_NOT_FOUND", "error": "absent" })),
+        1,
+    )
+    .await;
+    let core = core(&server, client).await;
+
+    let written = core
+        .update_account_data(&[TEST_DOCUMENT], "test", async |current| {
+            assert!(current.is_none());
+            Ok(Some(json!({ "a": 1 })))
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(written, Some(json!({ "a": 1 })));
+}
+
+#[tokio::test]
 async fn cached_image_packs_return_without_waiting_for_room_state() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
@@ -1692,6 +2163,75 @@ async fn an_unencrypted_dm_request_reuses_an_unencrypted_dm() {
 }
 
 #[tokio::test]
+async fn a_new_dm_makes_the_invitee_a_creator() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    Mock::given(method("POST"))
+        .and(path("/_matrix/client/v3/createRoom"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "creation_content": { "additional_creators": ["@bob:example.org"] }
+        })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"room_id": "!new-dm:example.org"})),
+        )
+        .expect(1)
+        .mount(server.server())
+        .await;
+    Mock::given(method("PUT"))
+        .and(path_regex(r"/account_data/m\.direct$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(server.server())
+        .await;
+    let core = core(&server, client).await;
+    let params: crate::api::rooms::CreateDmParams =
+        serde_json::from_value(json!({"user_id": "@bob:example.org", "encrypt_new": false}))
+            .unwrap();
+    let created = core.run(params).await.unwrap();
+    assert_eq!(created, "!new-dm:example.org");
+}
+
+#[tokio::test]
+async fn a_dm_with_yourself_lists_no_other_creator_and_is_still_a_dm() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let own = client.user_id().unwrap().to_owned();
+    Mock::given(method("POST"))
+        .and(path("/_matrix/client/v3/createRoom"))
+        .respond_with(move |request: &wiremock::Request| {
+            let body: serde_json::Value = request.body_json().unwrap();
+            assert!(body.get("creation_content").is_none(), "{body}");
+            assert!(body.get("invite").is_none(), "{body}");
+            ResponseTemplate::new(200).set_body_json(json!({"room_id": "!notes:example.org"}))
+        })
+        .expect(1)
+        .mount(server.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"/account_data/m\.direct$"))
+        .respond_with(
+            ResponseTemplate::new(404).set_body_json(
+                json!({"errcode": "M_NOT_FOUND", "error": "Account data not found"}),
+            ),
+        )
+        .mount(server.server())
+        .await;
+    Mock::given(method("PUT"))
+        .and(path_regex(r"/account_data/m\.direct$"))
+        .and(wiremock::matchers::body_partial_json(
+            json!({ own.as_str(): ["!notes:example.org"] }),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(1)
+        .mount(server.server())
+        .await;
+    let core = core(&server, client).await;
+    let params: crate::api::rooms::CreateDmParams =
+        serde_json::from_value(json!({"user_id": own, "encrypt_new": false})).unwrap();
+
+    assert_eq!(core.run(params).await.unwrap(), "!notes:example.org");
+}
+
+#[tokio::test]
 async fn memberships_follow_the_server_joined_rooms() {
     use matrix_sdk::RoomState;
     use matrix_sdk_test::{InvitedRoomBuilder, LeftRoomBuilder};
@@ -1752,7 +2292,7 @@ async fn our_own_membership_is_fetched_for_small_rooms_that_lack_it() {
                 .add_joined_room(JoinedRoomBuilder::new(large).set_joined_members_count(500));
         })
         .await;
-    let member: Raw<matrix_sdk::ruma::events::AnyStateEvent> = EventFactory::new()
+    let member: Raw<ruma::events::AnyStateEvent> = EventFactory::new()
         .room(direct)
         .event(RoomMemberEventContent::new(MembershipState::Join))
         .sender(&own)
@@ -1857,11 +2397,11 @@ async fn an_original_streams_with_progress_and_is_cached() {
     let source = "mxc://example.org/original".to_owned();
 
     assert_eq!(
-        core.media_thumbnail(source.clone(), 0, 0).await.unwrap(),
+        core.fetch_media(source.clone(), 0, 0, false).await.unwrap(),
         bytes
     );
     assert_eq!(
-        core.media_thumbnail(source.clone(), 0, 0).await.unwrap(),
+        core.fetch_media(source.clone(), 0, 0, false).await.unwrap(),
         bytes
     );
 
@@ -1897,8 +2437,8 @@ async fn an_encrypted_thumbnail_downloads_the_original() {
     let mut ciphertext = Vec::new();
     encryptor.read_to_end(&mut ciphertext).unwrap();
     let keys = encryptor.finish();
-    let file = matrix_sdk::ruma::events::room::EncryptedFile::new(
-        matrix_sdk::ruma::OwnedMxcUri::from("mxc://example.org/sealed"),
+    let file = ruma::events::room::EncryptedFile::new(
+        ruma::OwnedMxcUri::from("mxc://example.org/sealed"),
         keys.encryption_info,
         keys.hashes,
     );
@@ -1917,18 +2457,19 @@ async fn an_encrypted_thumbnail_downloads_the_original() {
         .mount(server.server())
         .await;
     let core = core(&server, client).await;
-    let source = serde_json::to_string(&matrix_sdk::ruma::events::room::MediaSource::Encrypted(
-        Box::new(file),
-    ))
-    .unwrap();
+    let source =
+        serde_json::to_string(&ruma::events::room::MediaSource::Encrypted(Box::new(file))).unwrap();
 
     assert_eq!(
-        core.media_thumbnail(source.clone(), 800, 600)
+        core.fetch_media(source.clone(), 800, 600, false)
             .await
             .unwrap(),
         plaintext
     );
-    assert_eq!(core.media_thumbnail(source, 0, 0).await.unwrap(), plaintext);
+    assert_eq!(
+        core.fetch_media(source, 0, 0, false).await.unwrap(),
+        plaintext
+    );
 }
 
 fn remote_media_error(status: u16) -> ResponseTemplate {
@@ -1953,7 +2494,7 @@ async fn corrupt_encrypted_media_is_rejected_before_returning_plaintext() {
     encryptor.read_to_end(&mut ciphertext).unwrap();
     let keys = encryptor.finish();
     ciphertext[0] ^= 1;
-    let file = matrix_sdk::ruma::events::room::EncryptedFile::new(
+    let file = ruma::events::room::EncryptedFile::new(
         "mxc://example.org/corrupt".into(),
         keys.encryption_info,
         keys.hashes,
@@ -1967,13 +2508,14 @@ async fn corrupt_encrypted_media_is_rejected_before_returning_plaintext() {
         .mount(server.server())
         .await;
     let core = core(&server, client).await;
-    let source = serde_json::to_string(&matrix_sdk::ruma::events::room::MediaSource::Encrypted(
-        Box::new(file),
-    ))
-    .unwrap();
+    let source =
+        serde_json::to_string(&ruma::events::room::MediaSource::Encrypted(Box::new(file))).unwrap();
     assert!(matches!(
-        core.media_thumbnail(source, 0, 0).await,
-        Err(RpcError::Unavailable)
+        core.fetch_media(source, 0, 0, false).await,
+        Err(RpcError {
+            code: RpcCode::Unavailable,
+            ..
+        })
     ));
 }
 
@@ -2008,7 +2550,7 @@ async fn sticker_previews_reuse_a_cached_original_without_retrying_thumbnails() 
     let source = "mxc://example.org/sticker".to_owned();
     assert_eq!(
         first
-            .media_thumbnail(source.clone(), 144, 144)
+            .fetch_media(source.clone(), 144, 144, false)
             .await
             .unwrap(),
         bytes
@@ -2026,7 +2568,7 @@ async fn sticker_previews_reuse_a_cached_original_without_retrying_thumbnails() 
     for size in [144, 96, 48] {
         assert_eq!(
             restored
-                .media_thumbnail(source.clone(), size, size)
+                .fetch_media(source.clone(), size, size, false)
                 .await
                 .unwrap(),
             bytes
@@ -2066,13 +2608,16 @@ async fn sticker_previews_prefer_the_persisted_thumbnail_over_the_original() {
     let source = "mxc://example.org/preview".to_owned();
     assert_eq!(
         first
-            .media_thumbnail(source.clone(), 144, 144)
+            .fetch_media(source.clone(), 144, 144, false)
             .await
             .unwrap(),
         thumbnail
     );
     assert_eq!(
-        first.media_thumbnail(source.clone(), 0, 0).await.unwrap(),
+        first
+            .fetch_media(source.clone(), 0, 0, false)
+            .await
+            .unwrap(),
         original
     );
     drop(first);
@@ -2086,13 +2631,13 @@ async fn sticker_previews_prefer_the_persisted_thumbnail_over_the_original() {
     let restored = core(&server, client).await;
     assert_eq!(
         restored
-            .media_thumbnail(source.clone(), 144, 144)
+            .fetch_media(source.clone(), 144, 144, false)
             .await
             .unwrap(),
         thumbnail
     );
     assert_eq!(
-        restored.media_thumbnail(source, 48, 48).await.unwrap(),
+        restored.fetch_media(source, 48, 48, false).await.unwrap(),
         original
     );
 }
@@ -2131,7 +2676,7 @@ async fn cached_sticker_reads_bypass_six_stalled_downloads() {
     let core = core(&server, client).await;
     let source = "mxc://example.org/cached-sticker".to_owned();
     assert_eq!(
-        core.media_thumbnail(source.clone(), 0, 0).await.unwrap(),
+        core.fetch_media(source.clone(), 0, 0, false).await.unwrap(),
         bytes
     );
 
@@ -2139,7 +2684,7 @@ async fn cached_sticker_reads_bypass_six_stalled_downloads() {
         .map(|index| {
             let core = core.clone();
             tokio::spawn(async move {
-                core.media_thumbnail(format!("mxc://example.org/stalled-{index}"), 0, 0)
+                core.fetch_media(format!("mxc://example.org/stalled-{index}"), 0, 0, false)
                     .await
             })
         })
@@ -2164,7 +2709,7 @@ async fn cached_sticker_reads_bypass_six_stalled_downloads() {
         assert_eq!(core.media_downloads.available_permits(), 0);
         tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            core.media_thumbnail(source, 144, 144),
+            core.fetch_media(source, 144, 144, false),
         )
         .await
     }
@@ -2208,18 +2753,21 @@ async fn large_cached_photos_do_not_replace_plain_thumbnails() {
     let core = core(&server, client).await;
     let source = "mxc://example.org/photo".to_owned();
     assert_eq!(
-        core.media_thumbnail(source.clone(), 0, 0).await.unwrap(),
+        core.fetch_media(source.clone(), 0, 0, false).await.unwrap(),
         original
     );
     for (width, height) in [(800, 600), (144, 144), (800, 600)] {
         let preview = core
-            .media_thumbnail(source.clone(), width, height)
+            .fetch_media(source.clone(), width, height, false)
             .await
             .unwrap();
         assert_eq!(preview.len(), thumbnail.len());
         assert_eq!(preview, thumbnail);
     }
-    assert_eq!(core.media_thumbnail(source, 0, 0).await.unwrap(), original);
+    assert_eq!(
+        core.fetch_media(source, 0, 0, false).await.unwrap(),
+        original
+    );
 }
 
 #[tokio::test]
@@ -2276,7 +2824,7 @@ async fn bulk_original_downloads_leave_all_preview_slots_available() {
     let slots = core.media_downloads.available_permits();
     let visible = tokio::time::timeout(
         std::time::Duration::from_secs(1),
-        core.media_thumbnail("mxc://example.org/visible".to_owned(), 144, 144),
+        core.fetch_media("mxc://example.org/visible".to_owned(), 144, 144, false),
     )
     .await;
     for download in &downloads {
@@ -2319,7 +2867,7 @@ async fn queued_previews_recheck_the_original_cache() {
         .await
         .unwrap();
     let source = "mxc://example.org/queued".to_owned();
-    let mut preview = Box::pin(core.media_thumbnail(source.clone(), 144, 144));
+    let mut preview = Box::pin(core.fetch_media(source.clone(), 144, 144, false));
     tokio::time::timeout(std::time::Duration::from_millis(50), &mut preview)
         .await
         .unwrap_err();
@@ -2361,7 +2909,7 @@ async fn a_transient_download_failure_is_retried() {
     let core = core(&server, client).await;
 
     assert_eq!(
-        core.media_thumbnail("mxc://example.org/blip".to_owned(), 0, 0)
+        core.fetch_media("mxc://example.org/blip".to_owned(), 0, 0, false)
             .await
             .unwrap(),
         bytes
@@ -2394,7 +2942,7 @@ async fn a_refused_authenticated_download_falls_back_to_the_legacy_endpoint() {
     let core = core(&server, client).await;
 
     assert_eq!(
-        core.media_thumbnail("mxc://example.org/legacy-only".to_owned(), 0, 0)
+        core.fetch_media("mxc://example.org/legacy-only".to_owned(), 0, 0, false)
             .await
             .unwrap(),
         bytes
@@ -2423,10 +2971,10 @@ async fn legacy_original_downloads_can_take_longer_than_thirty_seconds() {
     let core = core(&server, client).await;
     let source = "mxc://example.org/slow".to_owned();
     assert_eq!(
-        core.media_thumbnail(source.clone(), 0, 0).await.unwrap(),
+        core.fetch_media(source.clone(), 0, 0, false).await.unwrap(),
         bytes
     );
-    assert_eq!(core.media_thumbnail(source, 0, 0).await.unwrap(), bytes);
+    assert_eq!(core.fetch_media(source, 0, 0, false).await.unwrap(), bytes);
 }
 
 #[tokio::test]
@@ -2464,10 +3012,10 @@ async fn sdk_original_retry_can_take_longer_than_thirty_seconds() {
     let core = core(&server, client).await;
     let source = "mxc://example.org/slow-retry".to_owned();
     assert_eq!(
-        core.media_thumbnail(source.clone(), 0, 0).await.unwrap(),
+        core.fetch_media(source.clone(), 0, 0, false).await.unwrap(),
         bytes
     );
-    assert_eq!(core.media_thumbnail(source, 0, 0).await.unwrap(), bytes);
+    assert_eq!(core.fetch_media(source, 0, 0, false).await.unwrap(), bytes);
 }
 
 #[tokio::test]
@@ -2498,16 +3046,19 @@ async fn a_server_whose_media_keeps_failing_is_refused_without_a_request() {
 
     for id in ["one", "two", "three"] {
         assert!(matches!(
-            core.media_thumbnail(format!("mxc://dead.example/{id}"), 64, 64)
+            core.fetch_media(format!("mxc://dead.example/{id}"), 64, 64, false)
                 .await,
-            Err(RpcError::Unavailable)
+            Err(RpcError {
+                code: RpcCode::Unavailable,
+                ..
+            })
         ));
     }
 
     assert!(matches!(
-        core.media_thumbnail("mxc://dead.example/four".to_owned(), 64, 64)
+        core.fetch_media("mxc://dead.example/four".to_owned(), 64, 64, false)
             .await,
-        Err(RpcError::MediaServerUnavailable { retry_after_ms }) if retry_after_ms > 0
+        Err(RpcError { code: RpcCode::MediaServerUnavailable { retry_after_ms }, .. }) if retry_after_ms > 0
     ));
 }
 
@@ -2536,17 +3087,17 @@ async fn a_refused_server_still_serves_what_is_cached() {
         .await;
     let core = core(&server, client).await;
 
-    core.media_thumbnail("mxc://dead.example/kept".to_owned(), 0, 0)
+    core.fetch_media("mxc://dead.example/kept".to_owned(), 0, 0, false)
         .await
         .unwrap();
     for id in ["gone1", "gone2", "gone3"] {
-        core.media_thumbnail(format!("mxc://dead.example/{id}"), 0, 0)
+        core.fetch_media(format!("mxc://dead.example/{id}"), 0, 0, false)
             .await
             .unwrap_err();
     }
 
     assert_eq!(
-        core.media_thumbnail("mxc://dead.example/kept".to_owned(), 0, 0)
+        core.fetch_media("mxc://dead.example/kept".to_owned(), 0, 0, false)
             .await
             .unwrap(),
         bytes
@@ -2573,9 +3124,12 @@ async fn forbidden_media_never_opens_the_circuit() {
 
     for id in ["a", "b", "c", "d"] {
         assert!(matches!(
-            core.media_thumbnail(format!("mxc://policy.example/{id}"), 0, 0)
+            core.fetch_media(format!("mxc://policy.example/{id}"), 0, 0, false)
                 .await,
-            Err(RpcError::Unavailable)
+            Err(RpcError {
+                code: RpcCode::Unavailable,
+                ..
+            })
         ));
     }
 }
@@ -2606,12 +3160,15 @@ async fn missing_media_never_opens_the_circuit() {
 
     for id in ["a", "b", "c", "d"] {
         assert!(matches!(
-            core.media_thumbnail(format!("mxc://gone.example/{id}"), 0, 0)
+            core.fetch_media(format!("mxc://gone.example/{id}"), 0, 0, false)
                 .await,
-            Err(RpcError::Unavailable)
+            Err(RpcError {
+                code: RpcCode::MediaNotFound,
+                ..
+            })
         ));
     }
-    core.media_thumbnail("mxc://gone.example/ok".to_owned(), 0, 0)
+    core.fetch_media("mxc://gone.example/ok".to_owned(), 0, 0, false)
         .await
         .unwrap();
 }
@@ -2635,13 +3192,11 @@ async fn forgotten_media_is_fetched_again() {
     let core = core(&server, client).await;
     let source = "mxc://example.org/forgotten".to_owned();
 
-    core.media_thumbnail(source.clone(), 0, 0).await.unwrap();
-    core.media_thumbnail(source.clone(), 0, 0).await.unwrap();
+    core.fetch_media(source.clone(), 0, 0, false).await.unwrap();
+    core.fetch_media(source.clone(), 0, 0, false).await.unwrap();
     core.forget_media(source.clone()).await.unwrap();
-    core.media_thumbnail(source, 0, 0).await.unwrap();
+    core.fetch_media(source, 0, 0, false).await.unwrap();
 }
-
-#[expect(clippy::unwrap_used, reason = "test code")]
 async fn space_child_writes(
     child: Option<serde_json::Value>,
     command: impl Handler,
@@ -2662,7 +3217,7 @@ async fn space_child_writes(
     }
     server.sync_room(&client, space).await;
     Mock::given(method("PUT"))
-        .and(wiremock::matchers::path_regex(
+        .and(path_regex(
             r"^/_matrix/client/v3/rooms/[^/]+/state/m\.space\.child/",
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"event_id": "$written"})))
@@ -2739,6 +3294,7 @@ async fn suggesting_a_child_keeps_its_via_and_order() {
             space_id: room_id!("!space:example.org").to_owned(),
             room_id: room_id!("!child:example.org").to_owned(),
             suggested: true,
+            via: None,
         },
     )
     .await;
@@ -2750,6 +3306,22 @@ async fn suggesting_a_child_keeps_its_via_and_order() {
 }
 
 #[tokio::test]
+async fn suggesting_a_parent_claim_creates_the_child_edge() {
+    let writes = space_child_writes(
+        None,
+        SetChildSuggestedParams {
+            space_id: room_id!("!space:example.org").to_owned(),
+            room_id: room_id!("!child:example.org").to_owned(),
+            suggested: true,
+            via: Some(vec!["other.org".to_owned()]),
+        },
+    )
+    .await;
+
+    assert_eq!(writes, [json!({"via": ["other.org"], "suggested": true})]);
+}
+
+#[tokio::test]
 async fn reordering_a_child_keeps_its_via_and_suggestion() {
     let writes = space_child_writes(
         Some(json!({"via": ["other.org"], "order": "b", "suggested": true})),
@@ -2757,6 +3329,7 @@ async fn reordering_a_child_keeps_its_via_and_suggestion() {
             space_id: room_id!("!space:example.org").to_owned(),
             room_id: room_id!("!child:example.org").to_owned(),
             order: Some("a".to_owned()),
+            via: None,
         },
     )
     .await;
@@ -2768,16 +3341,33 @@ async fn reordering_a_child_keeps_its_via_and_suggestion() {
 }
 
 #[tokio::test]
+async fn reordering_a_parent_claim_creates_the_child_edge() {
+    let writes = space_child_writes(
+        None,
+        SetChildOrderParams {
+            space_id: room_id!("!space:example.org").to_owned(),
+            room_id: room_id!("!child:example.org").to_owned(),
+            order: Some("a".to_owned()),
+            via: Some(vec!["other.org".to_owned()]),
+        },
+    )
+    .await;
+
+    assert_eq!(writes, [json!({"via": ["other.org"], "order": "a"})]);
+}
+
+#[tokio::test]
 async fn forgetting_an_invalid_uri_is_refused() {
     let (core, _events) = Core::new("helpers-test", Box::new(MemorySessionStore::default()));
 
     assert!(matches!(
         core.forget_media("not-a-uri".to_owned()).await,
-        Err(RpcError::InvalidMedia)
+        Err(RpcError {
+            code: RpcCode::InvalidMedia,
+            ..
+        })
     ));
 }
-
-#[expect(clippy::unwrap_used, reason = "test code")]
 async fn sync_secret_storage_key(
     server: &MatrixMockServer,
     client: &matrix_sdk::Client,
@@ -2853,15 +3443,24 @@ async fn recover_identity_accepts_the_passphrase_as_well_as_the_key() {
 
     assert!(matches!(
         recover("wrong horse".to_owned()).await,
-        Err(RpcError::Denied)
+        Err(RpcError {
+            code: RpcCode::Denied,
+            ..
+        })
     ));
     assert!(matches!(
         recover("correct horse".to_owned()).await,
-        Err(RpcError::KeyStorageOutOfSync)
+        Err(RpcError {
+            code: RpcCode::KeyStorageOutOfSync,
+            ..
+        })
     ));
     assert!(matches!(
         recover(key.to_base58()).await,
-        Err(RpcError::KeyStorageOutOfSync)
+        Err(RpcError {
+            code: RpcCode::KeyStorageOutOfSync,
+            ..
+        })
     ));
 }
 
@@ -2978,7 +3577,10 @@ async fn an_identity_reset_retries_a_wrong_password_and_returns_the_new_key() {
             password: Some("wrong".into())
         })
         .await,
-        Err(RpcError::Denied)
+        Err(RpcError {
+            code: RpcCode::Denied,
+            ..
+        })
     ));
     let Ok(recovery_key) = core
         .run(ContinueIdentityResetParams {
@@ -2992,7 +3594,10 @@ async fn an_identity_reset_retries_a_wrong_password_and_returns_the_new_key() {
     assert!(matches!(
         core.run(ContinueIdentityResetParams { password: None })
             .await,
-        Err(RpcError::Unavailable)
+        Err(RpcError {
+            code: RpcCode::Unavailable,
+            ..
+        })
     ));
 }
 
@@ -3020,7 +3625,13 @@ async fn a_cancelled_oauth_identity_reset_hands_back_no_key() {
             core.run(CancelIdentityResetParams {}).await.unwrap();
         }
     );
-    assert!(matches!(waiting, Err(RpcError::Unavailable)));
+    assert!(matches!(
+        waiting,
+        Err(RpcError {
+            code: RpcCode::Unavailable,
+            ..
+        })
+    ));
 }
 
 #[tokio::test]
@@ -3188,8 +3799,6 @@ async fn account_data_types_include_what_the_server_lists_but_sync_never_deliver
             .any(|event_type| event_type == "org.example.legacy")
     );
 }
-
-#[expect(clippy::unwrap_used, reason = "test code")]
 async fn last_put_body(server: &MatrixMockServer, event_type: &str) -> serde_json::Value {
     let requests = server.server().received_requests().await.unwrap();
     let request = requests
@@ -3249,7 +3858,10 @@ async fn recovery_adopts_an_account_data_key_that_seals_our_documents() {
             content: json!({}),
         })
         .await,
-        Err(RpcError::Unsupported)
+        Err(RpcError {
+            code: RpcCode::Unsupported,
+            ..
+        })
     ));
 
     core.adopt_account_data_key(&client, &key.to_base58()).await;
@@ -3310,7 +3922,7 @@ async fn markdown_to_content_needs_no_session() {
     assert_eq!(content.body, "**hi** Ana");
     assert_eq!(
         content.formatted_body.as_deref(),
-        Some("<strong>hi</strong> <a href=\"https://matrix.to/#/@ana:example.org\">Ana</a>")
+        Some("<strong>hi</strong> <a href=\"matrix:u/ana:example.org\">Ana</a>")
     );
     assert_eq!(content.mentions.user_ids, ["@ana:example.org"]);
 }
@@ -3384,12 +3996,19 @@ async fn a_sidebar_naming_something_that_is_not_a_room_is_refused() {
             items: vec![sable_model::sidebar::SidebarItemView::Folder {
                 id: "folder".to_owned(),
                 name: None,
+                icon: None,
                 content: vec!["not a room".to_owned()],
             }],
         })
         .await;
 
-    assert!(matches!(refused, Err(RpcError::UnknownRoom)));
+    assert!(matches!(
+        refused,
+        Err(RpcError {
+            code: RpcCode::UnknownRoom,
+            ..
+        })
+    ));
 }
 
 #[tokio::test]
@@ -3416,6 +4035,301 @@ async fn server_features_lists_only_enabled_unstable_features() {
         unstable_features,
         ["org.matrix.msc4354", "org.matrix.simplified_msc3575"]
     );
+}
+
+#[tokio::test]
+async fn qr_grant_needs_a_rendezvous_server() {
+    for (features, supported) in [
+        (json!({"org.matrix.msc4108": true}), true),
+        (json!({"org.matrix.msc4108": false}), false),
+        (json!({}), false),
+    ] {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().no_server_versions().build().await;
+        Mock::given(method("GET"))
+            .and(path("/_matrix/client/versions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"versions": ["v1.19"], "unstable_features": features})),
+            )
+            .mount(server.server())
+            .await;
+        let core = core(&server, client).await;
+        assert_eq!(
+            core.run(crate::api::session::QrGrantSupportedParams {})
+                .await
+                .ok(),
+            Some(supported),
+            "{features}"
+        );
+    }
+}
+
+async fn ban_redacting_events(server_kept_flag: bool) {
+    use matrix_sdk::ruma::{room_id, user_id};
+    use matrix_sdk_test::event_factory::EventFactory;
+    use wiremock::matchers::body_partial_json;
+
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room_id = room_id!("!moderated:example.org");
+    let spammer = user_id!("@spam:example.org");
+    let joined = EventFactory::new()
+        .room(room_id)
+        .sender(spammer)
+        .member(spammer)
+        .server_ts(5);
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id).add_state_event(joined),
+        )
+        .await;
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/_matrix/client/v3/rooms/.*/ban$"))
+        .and(body_partial_json(json!({
+            "user_id": spammer,
+            "reason": "spam",
+            "org.matrix.msc4293.redact_events": true,
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(1)
+        .mount(server.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(
+            r"^/_matrix/client/v3/rooms/.*/state/m\.room\.member/.*",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "membership": "ban",
+            "reason": "spam",
+            "org.matrix.msc4293.redact_events": server_kept_flag,
+        })))
+        .mount(server.server())
+        .await;
+    let message = |id: &str, sender: &str| {
+        json!({
+            "type": "m.room.message",
+            "event_id": id,
+            "room_id": room_id,
+            "sender": sender,
+            "origin_server_ts": 10,
+            "content": {"msgtype": "m.text", "body": "x"},
+        })
+    };
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/_matrix/client/v3/rooms/.*/messages$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "start": "t0",
+            "chunk": [
+                message("$spam", spammer.as_str()),
+                {
+                    "type": "m.room.member",
+                    "state_key": spammer,
+                    "event_id": "$join",
+                    "room_id": room_id,
+                    "sender": spammer,
+                    "origin_server_ts": 10,
+                    "content": {"membership": "join"},
+                },
+                message("$other", "@ok:example.org"),
+            ],
+        })))
+        .expect(u64::from(!server_kept_flag))
+        .mount(server.server())
+        .await;
+    Mock::given(method("PUT"))
+        .and(path_regex(
+            r"^/_matrix/client/v3/rooms/.*/redact/[^/]*spam/.*",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"event_id": "$r"})))
+        .expect(u64::from(!server_kept_flag))
+        .mount(server.server())
+        .await;
+    let core = core(&server, client).await;
+
+    let banned = core
+        .run(crate::api::members::BanParams {
+            room_id: room_id.to_owned(),
+            user_id: spammer.to_owned(),
+            reason: Some("spam".to_owned()),
+            redact_events: true,
+        })
+        .await;
+    assert!(
+        matches!(banned, Ok(count) if count == u32::from(!server_kept_flag)),
+        "{banned:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_ban_that_redacts_events_relies_on_a_server_that_kept_the_flag() {
+    ban_redacting_events(true).await;
+}
+
+#[tokio::test]
+async fn a_ban_whose_flag_the_server_dropped_redacts_the_messages_itself() {
+    ban_redacting_events(false).await;
+}
+
+async fn read_unredacted(
+    status: u16,
+    body: serde_json::Value,
+) -> Result<crate::protocol::UnredactedEventView, RpcError> {
+    use matrix_sdk::ruma::{event_id, room_id};
+    use wiremock::matchers::query_param;
+
+    let room_id = room_id!("!moderated:example.org");
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().no_server_versions().build().await;
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/versions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "versions": ["v1.19"],
+            "unstable_features": {"fi.mau.msc2815": true},
+        })))
+        .mount(server.server())
+        .await;
+    server.sync_joined_room(&client, room_id).await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/_matrix/client/v3/rooms/.*/event/.*"))
+        .and(query_param(
+            "fi.mau.msc2815.include_unredacted_content",
+            "true",
+        ))
+        .respond_with(ResponseTemplate::new(status).set_body_json(body))
+        .expect(1)
+        .mount(server.server())
+        .await;
+    let core = core(&server, client).await;
+    core.run(crate::api::timeline::UnredactedEventParams {
+        room_id: room_id.to_owned(),
+        event_id: event_id!("$gone").to_owned(),
+    })
+    .await
+}
+
+fn redacted_event(event_type: &str, content: &serde_json::Value) -> serde_json::Value {
+    json!({
+        "type": event_type,
+        "event_id": "$gone",
+        "room_id": "!moderated:example.org",
+        "sender": "@spammer:example.org",
+        "origin_server_ts": 1,
+        "content": content,
+        "unsigned": {"redacted_because": {"type": "m.room.redaction", "sender": "@mod:example.org"}},
+    })
+}
+
+#[tokio::test]
+async fn unredacted_event_reads_what_the_server_still_holds() {
+    use crate::protocol::{TimelineItemContentView, UnredactedEventView};
+
+    let Ok(UnredactedEventView::Content { content }) = read_unredacted(
+        200,
+        redacted_event(
+            "m.room.message",
+            &json!({"msgtype": "m.text", "body": "spam"}),
+        ),
+    )
+    .await
+    else {
+        panic!("the content was not read");
+    };
+    let TimelineItemContentView::Message { body, .. } = *content else {
+        panic!("the content was not read as a message");
+    };
+    assert_eq!(body, "spam");
+
+    assert!(matches!(
+        read_unredacted(200, redacted_event("m.room.message", &json!({}))).await,
+        Ok(UnredactedEventView::NotReceived)
+    ));
+    assert!(matches!(
+        read_unredacted(
+            404,
+            json!({
+                "errcode": "FI.MAU.MSC2815_UNREDACTED_CONTENT_DELETED",
+                "error": "erased",
+                "fi.mau.msc2815.content_keep_ms": 604_800_000,
+            })
+        )
+        .await,
+        Ok(UnredactedEventView::Deleted {
+            content_keep_ms: Some(604_800_000)
+        })
+    ));
+    assert!(matches!(
+        read_unredacted(
+            404,
+            json!({"errcode": "FI.MAU.MSC2815_UNREDACTED_CONTENT_NOT_RECEIVED", "error": "late"})
+        )
+        .await,
+        Ok(UnredactedEventView::NotReceived)
+    ));
+    assert!(matches!(
+        read_unredacted(403, json!({"errcode": "M_FORBIDDEN", "error": "no"})).await,
+        Err(RpcError {
+            code: RpcCode::Denied,
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn unredacted_ciphertext_without_a_key_is_undecryptable() {
+    use crate::protocol::UnredactedEventView;
+
+    assert!(matches!(
+        read_unredacted(
+            200,
+            redacted_event(
+                "m.room.encrypted",
+                &json!({
+                    "algorithm": "m.megolm.v1.aes-sha2",
+                    "ciphertext": "AwgAEnAC",
+                    "device_id": "DEVICE",
+                    "sender_key": "AAAA",
+                    "session_id": "SESSION",
+                }),
+            ),
+        )
+        .await,
+        Ok(UnredactedEventView::Undecryptable)
+    ));
+}
+
+#[tokio::test]
+async fn unredacted_event_needs_the_server_to_advertise_msc2815() {
+    use matrix_sdk::ruma::{event_id, room_id};
+
+    use crate::api::timeline::UnredactedEventParams;
+
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().no_server_versions().build().await;
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/versions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "versions": ["v1.19"],
+            "unstable_features": {"fi.mau.msc2815": false},
+        })))
+        .mount(server.server())
+        .await;
+    let room_id = room_id!("!plain:example.org");
+    server.sync_joined_room(&client, room_id).await;
+    let core = core(&server, client).await;
+
+    assert!(matches!(
+        core.run(UnredactedEventParams {
+            room_id: room_id.to_owned(),
+            event_id: event_id!("$gone").to_owned(),
+        })
+        .await,
+        Err(RpcError {
+            code: RpcCode::Unsupported,
+            ..
+        })
+    ));
 }
 
 #[tokio::test]
@@ -3605,7 +4519,13 @@ async fn a_remote_profile_the_homeserver_rejects_is_unavailable() {
     .run(&core)
     .await;
 
-    assert!(matches!(result, Err(RpcError::Unavailable)));
+    assert!(matches!(
+        result,
+        Err(RpcError {
+            code: RpcCode::Unavailable,
+            ..
+        })
+    ));
 }
 
 #[tokio::test]
@@ -3720,7 +4640,7 @@ async fn joining_a_room_we_are_banned_from_says_so_with_the_reason() {
     let error = core.join_room(room_id.as_str(), &[]).await.unwrap_err();
 
     assert!(
-        matches!(&error, RpcError::Banned { reason: Some(reason) } if reason == "spam"),
+        matches!(&error, RpcError { code: RpcCode::Banned { reason: Some(reason) }, .. } if reason == "spam"),
         "{error:?}"
     );
 }
@@ -3906,7 +4826,13 @@ async fn a_revoked_token_reads_as_logged_out() {
         .fetch_user_profile()
         .await
         .or_failed(&core, "webpusher_support");
-    assert!(matches!(result, Err(RpcError::NotLoggedIn)));
+    assert!(matches!(
+        result,
+        Err(RpcError {
+            code: RpcCode::NotLoggedIn,
+            ..
+        })
+    ));
 }
 
 #[tokio::test]
@@ -3987,7 +4913,7 @@ async fn opening_a_room_returns_its_power_levels() {
         )
         .await;
     Mock::given(method("GET"))
-        .and(wiremock::matchers::path_regex(r"/state(/[^/]+/)?$"))
+        .and(path_regex(r"/state(/[^/]+/)?$"))
         .respond_with(ResponseTemplate::new(404).set_body_json(json!({
             "errcode": "M_NOT_FOUND", "error": "not found"
         })))
@@ -4005,4 +4931,42 @@ async fn opening_a_room_returns_its_power_levels() {
     assert!(opened.permissions.can_invite);
     assert_eq!(opened.power_levels.invite, 75);
     assert_eq!(opened.power_levels.users.get(own.as_str()), Some(&75));
+}
+
+#[tokio::test]
+async fn missing_media_is_reported_apart_from_a_failing_server() {
+    let server = MatrixMockServer::new().await;
+    let client = server
+        .client_builder()
+        .server_versions(vec![MatrixVersion::V1_11])
+        .build()
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/v1/media/download/example.org/gone"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(server.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/v1/media/download/example.org/flaky"))
+        .respond_with(ResponseTemplate::new(502))
+        .mount(server.server())
+        .await;
+    let core = core(&server, client).await;
+
+    assert!(matches!(
+        core.fetch_media("mxc://example.org/gone".to_owned(), 0, 0, true)
+            .await,
+        Err(RpcError {
+            code: RpcCode::MediaNotFound,
+            ..
+        })
+    ));
+    assert!(matches!(
+        core.fetch_media("mxc://example.org/flaky".to_owned(), 0, 0, true)
+            .await,
+        Err(RpcError {
+            code: RpcCode::Unavailable,
+            ..
+        })
+    ));
 }

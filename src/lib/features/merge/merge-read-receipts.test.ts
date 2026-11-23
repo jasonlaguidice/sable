@@ -5,7 +5,12 @@ import type { TimelineItemView } from '#src/generated/protocol';
 import { childCumulativeReadBy, childReadReceipts } from './merge-read-receipts.js';
 import { withRowFields } from '#lib/features/room/timeline/row-fixtures.js';
 
-function item(overrides: Partial<TimelineItemView> = {}): TimelineItemView {
+function item(
+  overrides: Omit<
+    Partial<TimelineItemView>,
+    'row' | 'visibility' | 'forwardable' | 'redactable' | 'shared_by' | 'redacted_on_ban'
+  > = {}
+): TimelineItemView {
   return withRowFields({
     id: 'item',
     event_id: '$item',
@@ -37,6 +42,8 @@ function item(overrides: Partial<TimelineItemView> = {}): TimelineItemView {
     forwarded: null,
     forum_title: null,
     shield: null,
+    shared_by: null,
+    redacted_on_ban: null,
     ...overrides,
   });
 }

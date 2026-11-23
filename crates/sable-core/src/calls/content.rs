@@ -8,7 +8,6 @@ use matrix_sdk::ruma::events::rtc::notification::CallIntent as RumaCallIntent;
 use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedRoomId, OwnedUserId, UInt};
 use serde::Serialize;
 
-use super::keys;
 use super::membership::{self, CallMember};
 use crate::protocol::{CallIntent, CallMode};
 
@@ -17,7 +16,7 @@ pub(super) fn content(
     own: &CallMember,
     intent: Option<CallIntent>,
 ) -> MembershipContent {
-    content_at(room_id, own, intent, keys::now_ms())
+    content_at(room_id, own, intent, crate::now_ms())
 }
 
 #[expect(
@@ -27,7 +26,7 @@ pub(super) fn content(
 fn service_focus(alias: String, service: String) -> Focus {
     let mut focus = RumaLivekitFocus::with_service_url(service);
     focus.alias = Some(alias);
-    Focus::Livekit(focus)
+    Focus::LegacyLivekit(focus)
 }
 
 pub(super) fn content_at(
@@ -146,7 +145,7 @@ struct StableFocus {
     kind: &'static str,
     url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    server_name: Option<matrix_sdk::ruma::OwnedServerName>,
+    server_name: Option<ruma::OwnedServerName>,
 }
 
 #[derive(Serialize)]

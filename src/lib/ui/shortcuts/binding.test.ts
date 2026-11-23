@@ -142,11 +142,11 @@ test('an overlay that only carries the dialog role is detected', () => {
   dialog.remove();
 });
 
-test('identical bindings in the same scope conflict', () => {
+test('identical bindings conflict', () => {
   const conflicts = findShortcutConflicts(
     [
-      { id: 'a', binding: 'mod+shift+n', scope: 'global' },
-      { id: 'b', binding: 'shift+mod+n', scope: 'global' },
+      { id: 'a', binding: 'mod+shift+n' },
+      { id: 'b', binding: 'shift+mod+n' },
     ],
     false
   );
@@ -156,23 +156,11 @@ test('identical bindings in the same scope conflict', () => {
   expect(conflicts[0]?.[1].id).toBe('b');
 });
 
-test('the same binding in different scopes does not conflict', () => {
-  const conflicts = findShortcutConflicts(
-    [
-      { id: 'a', binding: 'mod+f', scope: 'global' },
-      { id: 'b', binding: 'mod+f', scope: 'composer' },
-    ],
-    false
-  );
-
-  expect(conflicts).toHaveLength(0);
-});
-
 test('mod resolves to the platform modifier before comparing', () => {
   const conflicts = findShortcutConflicts(
     [
-      { id: 'a', binding: 'mod+k', scope: 'global' },
-      { id: 'b', binding: 'ctrl+k', scope: 'global' },
+      { id: 'a', binding: 'mod+k' },
+      { id: 'b', binding: 'ctrl+k' },
     ],
     false
   );
@@ -233,4 +221,20 @@ describe('toProseMirrorKey', () => {
   ])('%s -> %s', (binding, expected) => {
     expect(toProseMirrorKey(binding)).toBe(expected);
   });
+});
+
+test('Option on macOS still matches and records the letter it was pressed with', () => {
+  const optionM = event({ key: 'µ', code: 'KeyM', altKey: true });
+  const optionN = event({ key: 'Dead', code: 'KeyN', altKey: true });
+  const optionShiftC = event({ key: 'Ç', code: 'KeyC', altKey: true, shiftKey: true });
+  expect(matchesBinding('alt+m', optionM, true)).toBe(true);
+  expect(matchesBinding('alt+n', optionN, true)).toBe(true);
+  expect(matchesBinding('alt+shift+c', optionShiftC, true)).toBe(true);
+  expect(bindingFromEvent(optionM, true)).toBe('alt+m');
+});
+
+test('Alt keeps the letter the layout types when it differs from the physical key', () => {
+  const azertyA = event({ key: 'a', code: 'KeyQ', altKey: true });
+  expect(matchesBinding('alt+a', azertyA, false)).toBe(true);
+  expect(matchesBinding('alt+q', azertyA, false)).toBe(false);
 });

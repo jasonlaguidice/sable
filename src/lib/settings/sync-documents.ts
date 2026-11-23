@@ -17,8 +17,13 @@ import {
   ungroupedFavourites,
 } from '#lib/rooms/favourite-grouping.svelte.js';
 import { mergedRooms, parseMerges } from '#lib/rooms/merged-rooms.svelte.js';
+import { adoptBridgedSpaces, bridgedSpaces } from '#lib/rooms/bridged-spaces.svelte.js';
 import { adoptQuietRooms, parseQuietRooms, quietRooms } from '#lib/rooms/quiet-rooms.svelte.js';
-import { parseShortcodes, readRecent, writeRecent } from '#lib/emoji/recent-packs.svelte.js';
+import {
+  parseShortcodes,
+  readRecentStickers,
+  writeRecentStickers,
+} from '#lib/emoji/recent-packs.svelte.js';
 import type { SpaceSidebar } from '#lib/spaces/sidebar-layout.svelte.js';
 
 import type { SyncedDocument } from './account-sync.svelte.js';
@@ -42,6 +47,7 @@ let excludedThemeIds: readonly string[] = [];
 
 export const settingsDocument: SyncedDocument = {
   eventType: SETTINGS_ACCOUNT_DATA_TYPE,
+  sealed: true,
   // Gated on the optional "Sync settings across devices" preference.
   enabled: () => preferences.settingsSync,
 
@@ -77,20 +83,21 @@ export const settingsDocument: SyncedDocument = {
 export function workspaceDocument(sidebar: SpaceSidebar): SyncedDocument {
   return {
     eventType: WORKSPACE_ACCOUNT_DATA_TYPE,
+    sealed: true,
     // Gated on the optional "Sync settings across devices" preference.
     enabled: () => preferences.settingsSync,
 
     snapshot: () => ({
       content: {
         v: DOCUMENT_VERSION,
-        recentEmotes: readRecent(),
-        recentStickers: readRecent('sticker'),
+        recentStickers: readRecentStickers(),
         favoriteGifs: favoriteGifs(),
         recentGifs: recentGifs(),
         roomIcons: roomIconOverrides(),
         openFolders: [...sidebar.openFolders],
         ungroupedFavourites: ungroupedFavourites(),
         quietRooms: quietRooms(),
+        bridgedSpaces: bridgedSpaces(),
       },
     }),
 
@@ -98,25 +105,29 @@ export function workspaceDocument(sidebar: SpaceSidebar): SyncedDocument {
       const body = versioned(content);
       if (body === null) {
         return (
-          readRecent().length === 0 &&
-          readRecent('sticker').length === 0 &&
+          readRecentStickers().length === 0 &&
           favoriteGifs().length === 0 &&
           recentGifs().length === 0 &&
           Object.keys(roomIconOverrides()).length === 0 &&
           sidebar.openFolders.size === 0 &&
           ungroupedFavourites().length === 0 &&
-          quietRooms().length === 0
+          quietRooms().length === 0 &&
+          bridgedSpaces().length === 0
         );
       }
 
-      writeRecent(parseShortcodes(body.recentEmotes));
-      writeRecent(parseShortcodes(body.recentStickers), 'sticker');
-      adoptFavorites(parseFavorites(body.favoriteGifs));
-      adoptRecentGifs(parseFavorites(body.recentGifs));
-      adoptRoomIconOverrides(parseRoomIconOverrides(body.roomIcons));
-      sidebar.adoptOpenFolders(stringList(body.openFolders));
-      adoptUngroupedFavourites(parseUngroupedFavourites(body.ungroupedFavourites));
-      adoptQuietRooms(parseQuietRooms(body.quietRooms));
+      // a missing field comes from a build that does not write it, so the local value stays
+      const has = (field: string): boolean => field in body;
+      if (has('recentStickers')) writeRecentStickers(parseShortcodes(body.recentStickers));
+      if (has('favoriteGifs')) adoptFavorites(parseFavorites(body.favoriteGifs));
+      if (has('recentGifs')) adoptRecentGifs(parseFavorites(body.recentGifs));
+      if (has('roomIcons')) adoptRoomIconOverrides(parseRoomIconOverrides(body.roomIcons));
+      if (has('openFolders')) sidebar.adoptOpenFolders(stringList(body.openFolders));
+      if (has('ungroupedFavourites')) {
+        adoptUngroupedFavourites(parseUngroupedFavourites(body.ungroupedFavourites));
+      }
+      if (has('quietRooms')) adoptQuietRooms(parseQuietRooms(body.quietRooms));
+      if (has('bridgedSpaces')) adoptBridgedSpaces(stringList(body.bridgedSpaces));
       return true;
     },
   };

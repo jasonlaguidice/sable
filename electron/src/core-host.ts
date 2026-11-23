@@ -17,6 +17,7 @@ interface NativeCore {
   sendAttachment(request: string, bytes: Uint8Array): Promise<void>;
   sendGallery(request: string, bytes: Uint8Array): Promise<void>;
   uploadMedia(mime: string, bytes: Uint8Array): Promise<string>;
+  rtcData(sessionId: string, frame: Uint8Array): Promise<Buffer>;
   subscribeEvents(onEvents: (json: string) => void): void;
 }
 
@@ -24,6 +25,7 @@ interface NativeModule {
   SableCore: new (dataDir: string, logFilter: string | null) => NativeCore;
   setLogHandler(notify: (line: string) => void): void;
   setLogCapture(enabled: boolean): void;
+  setLogFilter(filter: string | null): void;
   installKeyring(service: string, dataDir: string, logFilter: string | null): void;
   setProxy(url: string): void;
 }
@@ -46,6 +48,8 @@ function keyringFailure(service: string, directory: string): string | null {
   }
 }
 
+const pinnedLogFilter = process.env.SABLE_LOG !== undefined;
+
 function serve(directory: string): void {
   const instance = new native.SableCore(directory, process.env.SABLE_LOG ?? null);
   void instance.restore();
@@ -64,6 +68,7 @@ function serve(directory: string): void {
     sendAttachment: (request, bytes) => unwrap(instance.sendAttachment(request, bytes)),
     sendGallery: (request, items) => unwrap(instance.sendGallery(request, items)),
     uploadMedia: (mime, bytes) => unwrap(instance.uploadMedia(mime, bytes)),
+    rtcData: (sessionId, frame) => unwrap(instance.rtcData(sessionId, frame)),
     setActive: (active) => unwrap(instance.setActive(active)),
   };
 
@@ -74,6 +79,9 @@ function serve(directory: string): void {
     },
     () => {
       process.exit(0);
+    },
+    (filter) => {
+      if (!pinnedLogFilter) native.setLogFilter(filter);
     }
   );
   native.setLogHandler(boundary.handleLog);
@@ -121,6 +129,8 @@ function serve(directory: string): void {
   process.parentPort.on('message', (event) => {
     if (event.ports.length !== 1) return;
     const [port] = event.ports;
+    // A page that left debug logging sends no filter, and this process outlives its reload.
+    if (!pinnedLogFilter) native.setLogFilter(null);
     boundary.connect(wrap(port));
 
     const queued = backlog;

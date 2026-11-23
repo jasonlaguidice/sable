@@ -1,8 +1,9 @@
 import QuickLRU from 'quick-lru';
 
-import { CoreError } from '#src/transport';
+import { CoreError, isCoreError } from '#src/transport';
 import { mediaFailureHold } from '#lib/ui/media-retry.js';
 import { imageMime, mediaMime } from '#lib/media-signatures.js';
+import { imageIsAnimated } from '#lib/model/model.js';
 import type { CoreClient } from '#lib/core/client.svelte.js';
 import type { CoreMedia } from '#lib/core/media.svelte.js';
 
@@ -13,6 +14,7 @@ type CachedMediaUrl = {
   bytes: number;
   ratio: number | undefined;
   type: string;
+  animated: boolean | null;
 };
 
 const objectUrls = new Map<string, CachedMediaUrl>();
@@ -29,7 +31,13 @@ const failures = new QuickLRU<string, { count: number; until: number }>({
   maxAge: MEDIA_FAILURE_MEMORY_MS,
 });
 /* Not cleared by a retry: the core already knows the server is failing. */
-const refused = new QuickLRU<string, true>({ maxSize: MAX_MEDIA_METADATA });
+const refused = new QuickLRU<string, number>({ maxSize: MAX_MEDIA_METADATA });
+const missing = new QuickLRU<string, true>({
+  maxSize: MAX_MEDIA_METADATA,
+  maxAge: MEDIA_FAILURE_MEMORY_MS,
+});
+const displayFailures = new QuickLRU<string, number>({ maxSize: MAX_MEDIA_METADATA });
+const DISPLAY_RECOVERY_STEPS = 2;
 const aspectRatios = new QuickLRU<string, number>({ maxSize: MAX_MEDIA_METADATA });
 let objectUrlBytes = 0;
 let evictQueued = false;
@@ -59,20 +67,44 @@ function cacheKey(
 
 export { imageMime } from '#lib/media-signatures.js';
 
-export function isAnimatedImage(bytes: Uint8Array): boolean {
-  const type = imageMime(bytes);
-  if (type === 'image/gif') return true;
-  const head = new TextDecoder('latin1').decode(bytes);
-  if (type === 'image/png') {
-    const frames = head.indexOf('acTL');
-    return frames !== -1 && (head.indexOf('IDAT') === -1 || frames < head.indexOf('IDAT'));
-  }
-  return type === 'image/webp' && head.startsWith('VP8X', 12) && (bytes[20] & 0x02) !== 0;
+const ANIMATABLE_IMAGES = new Set([
+  'image/gif',
+  'image/png',
+  'image/apng',
+  'image/webp',
+  'image/avif',
+]);
+/* Checking copies the file into the model's memory, which never shrinks. */
+const ANIMATION_CHECK_MAX_BYTES = 16 * 1024 * 1024;
+
+export function mayAnimate(type: string): boolean {
+  return ANIMATABLE_IMAGES.has(type);
+}
+
+/** Null when the type cannot animate or the file is too large to check. */
+export function animatedImage(type: string, bytes: Uint8Array): boolean | null {
+  if (!mayAnimate(type) || bytes.length > ANIMATION_CHECK_MAX_BYTES) return null;
+  return imageIsAnimated(bytes);
 }
 
 function blobType(mime: string | null | undefined, bytes: Uint8Array): string {
   if (mime && mime !== 'application/octet-stream') return mime;
   return mediaMime(bytes) ?? '';
+}
+
+async function decodableHeic(blob: Blob): Promise<Blob> {
+  try {
+    (await createImageBitmap(blob)).close();
+    return blob;
+  } catch {
+    try {
+      const { heicTo } = await import('heic-to/csp');
+      return await heicTo({ blob, type: 'image/jpeg', quality: 0.92 });
+    } catch (error) {
+      console.debug('[sable media] the heic could not be decoded', error);
+      return blob;
+    }
+  }
 }
 
 function measure(key: string, type: string, blob: Blob): Promise<void> | null {
@@ -163,6 +195,15 @@ export function cachedMediaUrl(
   return objectUrls.get(cacheKey(core.session?.account_id, source, width, height))?.url;
 }
 
+export function cachedMediaAnimated(
+  core: Pick<CoreClient, 'session'>,
+  source: string,
+  width: number,
+  height: number
+): boolean | null | undefined {
+  return objectUrls.get(cacheKey(core.session?.account_id, source, width, height))?.animated;
+}
+
 export function cachedMediaType(
   core: Pick<CoreClient, 'session'>,
   source: string,
@@ -180,12 +221,56 @@ export function discardMediaUrl(
   url: string
 ): void {
   const key = cacheKey(core.session?.account_id, source, width, height);
+  if (dropObjectUrl(key, url)) recordFailure(key);
+}
+
+function dropObjectUrl(key: string, url: string): boolean {
   const cached = objectUrls.get(key);
-  if (cached?.url !== url) return;
+  if (cached?.url !== url) return false;
   URL.revokeObjectURL(cached.url);
   objectUrls.delete(key);
   objectUrlBytes -= cached.bytes;
-  recordFailure(key);
+  return true;
+}
+
+export function mediaUrlShown(
+  core: Pick<CoreClient, 'session'>,
+  source: string,
+  width: number,
+  height: number
+): void {
+  displayFailures.delete(cacheKey(core.session?.account_id, source, width, height));
+}
+
+export function recoverMediaUrl(
+  core: MediaFetcher & { media: Pick<CoreMedia, 'forgetMedia'> },
+  source: string,
+  width: number,
+  height: number,
+  url: string,
+  mime?: string | null
+): Promise<string> | null {
+  const key = cacheKey(core.session?.account_id, source, width, height);
+  const current = objectUrls.get(key)?.url;
+  if (current !== undefined && current !== url) return Promise.resolve(current);
+  const joined = pending.get(key);
+  if (joined !== undefined) return joined;
+  const step = displayFailures.get(key) ?? 0;
+  if (step >= DISPLAY_RECOVERY_STEPS) return null;
+  displayFailures.set(key, step + 1);
+  dropObjectUrl(key, url);
+  if (step === 0) return loadMediaUrl(core, source, width, height, mime);
+  const request = core.media
+    .forgetMedia(source)
+    .then(() => {
+      pending.delete(key);
+      return loadMediaUrl(core, source, width, height, mime);
+    })
+    .finally(() => {
+      if (pending.get(key) === request) pending.delete(key);
+    });
+  pending.set(key, request);
+  return request;
 }
 
 /**
@@ -203,16 +288,28 @@ export function loadMediaUrl(
   mime?: string | null
 ): Promise<string> {
   const key = cacheKey(core.session?.account_id, source, width, height);
-  if (isHeld(key) || refused.has(key)) {
-    return Promise.reject(new Error('Media unavailable'));
+  if (missing.has(key)) return Promise.reject(new CoreError({ code: 'media_not_found' }));
+  const refusedUntil = refused.get(key);
+  if (refusedUntil !== undefined) {
+    return Promise.reject(
+      new CoreError({
+        code: 'media_server_unavailable',
+        retry_after_ms: Math.max(0, refusedUntil - Date.now()),
+      })
+    );
   }
+  if (isHeld(key)) return Promise.reject(new Error('Media unavailable'));
   const joined = pending.get(key);
   if (joined !== undefined) return joined;
   const request = core.media
     .fetchMedia(source, width, height)
-    .then((bytes) => {
-      const type = blobType(mime, bytes);
-      const blob = new Blob([bytes], { type });
+    .then(async (bytes) => {
+      const fetched = new Blob([bytes], { type: blobType(mime, bytes) });
+      const heic = imageMime(bytes) === 'image/heic';
+      return { bytes, blob: heic ? await decodableHeic(fetched) : fetched };
+    })
+    .then(({ bytes, blob }) => {
+      const type = blob.type;
       const publish = (): string => {
         const objectUrl = URL.createObjectURL(blob);
         const previous = objectUrls.get(key);
@@ -226,6 +323,7 @@ export function loadMediaUrl(
           bytes: blob.size,
           ratio: aspectRatios.get(key),
           type,
+          animated: animatedImage(type, bytes),
         });
         objectUrlBytes += blob.size;
         failures.delete(key);
@@ -240,8 +338,14 @@ export function loadMediaUrl(
     });
   pending.set(key, request);
   void request.catch((error: unknown) => {
-    if (error instanceof CoreError && error.detail.code === 'media_server_unavailable') {
-      refused.set(key, true, { maxAge: error.detail.retry_after_ms });
+    if (isCoreError(error, 'media_server_unavailable')) {
+      refused.set(key, Date.now() + error.detail.retry_after_ms, {
+        maxAge: error.detail.retry_after_ms,
+      });
+      return;
+    }
+    if (isCoreError(error, 'media_not_found')) {
+      missing.set(key, true);
       return;
     }
     recordFailure(key);
@@ -259,6 +363,12 @@ export function retryMediaUrl(
   const prefix = `${core.session?.account_id ?? ''}:${source}:`;
   for (const key of [...failures.keys()]) {
     if (key.startsWith(prefix)) failures.delete(key);
+  }
+  for (const key of [...missing.keys()]) {
+    if (key.startsWith(prefix)) missing.delete(key);
+  }
+  for (const key of [...displayFailures.keys()]) {
+    if (key.startsWith(prefix)) displayFailures.delete(key);
   }
   return loadMediaUrl(core, source, width, height, mime);
 }

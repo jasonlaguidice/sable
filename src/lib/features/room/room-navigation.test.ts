@@ -15,6 +15,7 @@ vi.mock('$app/paths', () => ({
 }));
 vi.mock('#lib/rooms/room-list.svelte.js', () => ({
   roomPathParamFromId: (roomId: string) => `param:${roomId}`,
+  roomPathParam: (room: RoomListItemView) => `param:${room.room_id}`,
   findRoomByPathId: (rooms: readonly RoomListItemView[], pathId: string | undefined) =>
     rooms.find((room) => room.room_id === pathId),
 }));
@@ -22,6 +23,7 @@ vi.mock('#lib/rooms/room-list.svelte.js', () => ({
 import {
   backToRoomList,
   contextSearchPath,
+  createRoomPath,
   goToPage,
   leaveRoomView,
   scopedSearchPath,
@@ -155,65 +157,134 @@ test('the back arrow on a phone opens the drawer over the room rather than leavi
   });
 });
 
-test.each([
-  ['/rooms/other', true],
-  ['/direct/other', true],
-  ['/space/space/other', true],
-  ['/space/space/lobby', false],
-  ['/rooms', false],
-])('on a phone, opening %s from a room replaces the entry: %s', (href, replaced) => {
+test.each(['/space/space/lobby', '/rooms'])('on a phone, opening %s from a room pushes', (href) => {
   page.url = new URL('https://app.test/rooms/room');
   page.params = { roomId: 'room' };
 
   goToPage(href);
 
-  expect(goto).toHaveBeenLastCalledWith(href, {
-    replace: replaced,
-    state: {},
-    persistState: true,
-  });
+  expect(goto).toHaveBeenLastCalledWith(href, { replace: false, state: {}, persistState: true });
 });
 
-test('on a phone, opening a room from the room list pushes', () => {
-  page.url = new URL('https://app.test/rooms');
-  page.params = {};
+test('on a phone, the first tab pushes over the list and the next ones replace it', () => {
+  visit('/space/space');
 
-  goToPage('/rooms/other');
-
-  expect(goto).toHaveBeenLastCalledWith('/rooms/other', {
+  goToPage('/inbox');
+  expect(goto).toHaveBeenLastCalledWith('/inbox', {
     replace: false,
-    state: { mobileDrawerBack: true },
+    state: { tabBack: true },
+    persistState: true,
+  });
+
+  visit('/inbox');
+  goToPage('/profile');
+  expect(goto).toHaveBeenLastCalledWith('/profile', {
+    replace: true,
+    state: { tabBack: true },
     persistState: true,
   });
 });
 
-test.each(['/home/room', '/rooms/room', '/direct/room', '/space/space/room'])(
-  'opening %s preserves the open drawer in history',
-  (href) => {
-    visit('/space/space/previous', { spaceId: 'space', roomId: 'previous' });
-    page.state.mobileDrawer = 'open';
+test('on a phone, the messages tab pops back to the list the tab was opened over', () => {
+  visit('/inbox');
+  page.state.tabBack = true;
 
-    goToPage(href);
+  goToPage('/rooms');
 
-    expect(goto).toHaveBeenLastCalledWith(href, {
-      replace: false,
-      state: { mobileDrawerBack: true },
-      persistState: true,
-    });
-  }
-);
+  expect(mocks.back).toHaveBeenCalledOnce();
+  expect(goto).not.toHaveBeenCalled();
+});
 
-test('switching rooms preserves the list entry', () => {
-  page.params = { roomId: 'room' };
-  page.state.mobileDrawerBack = true;
+test.each(['/inbox', '/space/space'])('on a phone, opening a list from %s replaces it', (from) => {
+  visit(from);
 
-  goToPage('/rooms/other');
+  goToPage('/rooms');
 
-  expect(goto).toHaveBeenLastCalledWith('/rooms/other', {
-    replace: true,
-    state: { mobileDrawerBack: true },
+  expect(mocks.back).not.toHaveBeenCalled();
+  expect(goto).toHaveBeenLastCalledWith('/rooms', { replace: true, state: {}, persistState: true });
+});
+
+test.each([
+  ['/rooms', {}, '/rooms/room'],
+  ['/direct', {}, '/direct/room'],
+  ['/space/space', {}, '/space/space/room'],
+  ['/space/space/lobby', { mobileDrawer: 'open' as const }, '/space/space/room'],
+])('on a phone, opening a room from %s keeps it behind the drawer', async (from, state, href) => {
+  visit(from);
+  Object.assign(page.state, state);
+  goto.mockImplementationOnce((path, options) => {
+    visit(path, { roomId: 'room' });
+    Object.assign(page.state, options?.state);
+    return Promise.resolve();
+  });
+
+  goToPage(href);
+  await vi.waitFor(() => {
+    expect(goto).toHaveBeenCalledTimes(2);
+  });
+
+  expect(goto).toHaveBeenNthCalledWith(1, href, {
+    replace: false,
+    state: { mobileDrawer: 'open' },
     persistState: true,
   });
+  expect(goto).toHaveBeenNthCalledWith(2, '', {
+    shallow: true,
+    replace: false,
+    state: { mobileDrawer: 'closed', mobileDrawerBack: true },
+    persistState: true,
+  });
+});
+
+test.each([
+  ['the drawer over a room', { mobileDrawer: 'open' as const }, '/home/room'],
+  ['the drawer over a room', { mobileDrawer: 'open' as const }, '/rooms/room'],
+  ['the drawer over a room', { mobileDrawer: 'open' as const }, '/direct/room'],
+  ['the drawer over a room', { mobileDrawer: 'open' as const }, '/space/space/room'],
+  ['a room above the list', { mobileDrawerBack: true }, '/rooms/room'],
+  ['a room with no list behind it', {}, '/direct/room'],
+])('switching rooms from %s points the list entry at %s', async (_from, state, href) => {
+  visit('/space/space/previous', { spaceId: 'space', roomId: 'previous' });
+  Object.assign(page.state, state);
+  goto.mockImplementationOnce((path, options) => {
+    visit(path, { roomId: 'room' });
+    Object.assign(page.state, options?.state);
+    return Promise.resolve();
+  });
+
+  goToPage(href);
+  await vi.waitFor(() => {
+    expect(goto).toHaveBeenCalledTimes(2);
+  });
+
+  expect(goto).toHaveBeenNthCalledWith(1, href, {
+    replace: true,
+    state: { mobileDrawer: 'open' },
+    persistState: true,
+  });
+  expect(goto).toHaveBeenNthCalledWith(2, '', {
+    shallow: true,
+    replace: false,
+    state: { mobileDrawer: 'closed', mobileDrawerBack: true },
+    persistState: true,
+  });
+});
+
+test('a room switch that is superseded leaves the drawer alone', async () => {
+  visit('/rooms/previous', { roomId: 'previous' });
+  page.state.mobileDrawer = 'open';
+  goto.mockImplementationOnce(() => {
+    visit('/rooms/elsewhere', { roomId: 'elsewhere' });
+    return Promise.resolve();
+  });
+
+  goToPage('/rooms/other');
+  await vi.waitFor(() => {
+    expect(goto).toHaveBeenCalledOnce();
+  });
+  await Promise.resolve();
+
+  expect(goto).toHaveBeenCalledOnce();
 });
 
 test('opening the current room preserves the list entry', () => {
@@ -237,4 +308,12 @@ test('the back arrow reuses the list entry', () => {
 
   expect(mocks.back).toHaveBeenCalledOnce();
   expect(goto).not.toHaveBeenCalled();
+});
+
+test('a room is created inside the open space only where you may add its children', () => {
+  const space = { room_id: '!space:example.org' } as RoomListItemView;
+
+  expect(createRoomPath([space], space, true)).toBe('/space/param:!space:example.org/create-room');
+  expect(createRoomPath([space], space, false)).toBe('create-room');
+  expect(createRoomPath([space], null, true)).toBe('create-room');
 });

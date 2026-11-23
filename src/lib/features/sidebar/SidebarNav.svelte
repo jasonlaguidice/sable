@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { clamp } from '#lib/clamp.js';
   import { i18n } from '#lib/i18n.js';
   import { readText, writeText } from '#lib/platform/local-json.js';
   import type { RoomListItemView, RoomSectionView } from '#src/generated/protocol';
@@ -10,7 +11,7 @@
   import { useCallSession } from '#lib/features/call/call-session.svelte.js';
   import { roomSectionPath } from '#lib/rooms/permalink.js';
   import { findRoomByPathId, useRoomList } from '#lib/rooms/room-list.svelte.js';
-  import { addUnread, spacesContainingRoom } from '#lib/rooms/spaces.js';
+  import { addUnread, spacesContaining } from '#lib/rooms/spaces.js';
   import { hasUnread, NO_UNREAD, type UnreadCount } from '#lib/rooms/unread.js';
   import { mergedRooms } from '#lib/rooms/merged-rooms.svelte.js';
   import {
@@ -22,16 +23,18 @@
     rememberSpaceIds,
     removeFromFolder,
     renameFolder,
+    setFolderIcon,
     ungroupFolder,
     withoutSpace,
     type DropInstruction,
     type LayoutRef,
     type SidebarFolder,
   } from '#lib/spaces/sidebar-layout.js';
-  import { preferences, readReceiptIsPrivate } from '#lib/settings/preferences.svelte.js';
+  import { preferences } from '#lib/settings/preferences.svelte.js';
   import { useSpaceSidebar } from '#lib/spaces/sidebar-layout.svelte.js';
   import ResizeHandle from '#lib/ui/primitives/ResizeHandle.svelte';
   import FolderRenameDialog from './FolderRenameDialog.svelte';
+  import SidebarIconDialog, { type IconTarget } from './SidebarIconDialog.svelte';
   import NavigationRail from './NavigationRail.svelte';
   import RoomNav from './RoomNav.svelte';
   import UserQuickTools from './UserQuickTools.svelte';
@@ -43,6 +46,7 @@
     placeMergeRows,
   } from './merge-rows.js';
   import CoreHealthBanner from '#lib/ui/CoreHealthBanner.svelte';
+  import AlertDrawer from './AlertDrawer.svelte';
 
   interface Props {
     mobile?: boolean;
@@ -78,6 +82,7 @@
 
   const spaceSidebar = useSpaceSidebar();
   let renamingFolder = $state<SidebarFolder | null>(null);
+  let iconTarget = $state.raw<IconTarget | null>(null);
   let knownSpaceIds = $state.raw<string[]>([]);
   let collapsed = $derived(roomNavWidth < COLLAPSED_ROOM_NAV_WIDTH);
   let joinedSpaces = $derived(roomList.rooms.filter(isActiveSpace));
@@ -109,6 +114,7 @@
     )
   );
   let callRoom = $derived(roomList.byId(call.roomId));
+  let callParticipants = $derived(call.active ? call.members.map((member) => member.user_id) : []);
   let spaceUnread = $derived(
     new Map(
       spaces.flatMap((space) => {
@@ -118,7 +124,22 @@
     )
   );
   let callSpaces = $derived(
-    call.active ? spacesContainingRoom(spaces, roomList.rooms, call.roomId) : new Set<string>()
+    call.active
+      ? spacesContaining(
+          spaces,
+          roomList.rooms,
+          roomList.roomSpaces,
+          (room) => room.room_id === call.roomId
+        )
+      : new Set<string>()
+  );
+  let voiceSpaces = $derived(
+    spacesContaining(
+      spaces,
+      roomList.rooms,
+      roomList.roomSpaces,
+      (room) => room.state === 'joined' && room.call_participants.length > 0
+    )
   );
   let entries = $derived(mergeSpaces(spaceSidebar.items, orderedSpaceIds));
   let hiddenByMerge = $derived(mergedChildRoomIds(mergedRooms.list));
@@ -190,11 +211,7 @@
   function markSectionRead(key: 'home' | 'unspaced' | 'direct'): void {
     const section = roomList.section(key);
     if (!section) return;
-    markRoomsRead(
-      sectionRooms([...section.favourites, ...section.rooms]),
-      core.rpc.timeline,
-      readReceiptIsPrivate()
-    );
+    markRoomsRead(sectionRooms([...section.favourites, ...section.rooms]), core.rpc.timeline);
   }
 
   function markFolderRead(folder: SidebarFolder): void {
@@ -202,8 +219,7 @@
       sectionRooms(
         folder.content.flatMap((spaceId) => roomList.section(spaceId)?.descendants ?? [])
       ),
-      core.rpc.timeline,
-      readReceiptIsPrivate()
+      core.rpc.timeline
     );
   }
 
@@ -221,7 +237,7 @@
   });
 
   function clampRoomNavWidth(width: number) {
-    const clamped = Math.max(MIN_ROOM_NAV_WIDTH, Math.min(MAX_ROOM_NAV_WIDTH, width));
+    const clamped = clamp(width, MIN_ROOM_NAV_WIDTH, MAX_ROOM_NAV_WIDTH);
 
     if (clamped > MIN_ROOM_NAV_WIDTH && clamped < COLLAPSED_ROOM_NAV_WIDTH) {
       return clamped - MIN_ROOM_NAV_WIDTH < COLLAPSED_ROOM_NAV_WIDTH - clamped
@@ -250,8 +266,37 @@
     onToggleFolder: (folderId: string) => {
       spaceSidebar.toggleFolder(folderId);
     },
+    onCollapseFolders: () => {
+      spaceSidebar.collapseAllFolders();
+    },
     onRenameFolder: (folder: SidebarFolder) => {
       renamingFolder = folder;
+    },
+    onChangeFolderIcon: (folder: SidebarFolder) => {
+      iconTarget = {
+        id: folder.id,
+        name: folderLabel(folder),
+        icon: folder.icon,
+        fallback: null,
+        description: i18n.t('nav.folderIconDescription'),
+        save: (icon) => {
+          spaceSidebar.write(setFolderIcon(entries, folder.id, icon));
+        },
+      };
+    },
+    onChangeSpaceIcon: (roomId: string) => {
+      const space = roomList.byId(roomId);
+      if (space === undefined) return;
+      iconTarget = {
+        id: roomId,
+        name: space.display_name,
+        icon: space.display_avatar_url === space.avatar_url ? null : space.display_avatar_url,
+        fallback: space.avatar_url,
+        description: i18n.t('nav.spaceIconDescription'),
+        save: async (icon) => {
+          await core.rpc.spaces.setAvatarOverride({ room_id: roomId, url: icon });
+        },
+      };
     },
     onUngroupFolder: (folderId: string) => {
       spaceSidebar.write(ungroupFolder(entries, folderId));
@@ -298,6 +343,7 @@
           {spaces}
           {spaceUnread}
           {callSpaces}
+          {voiceSpaces}
           {homeUnread}
           {unspacedUnread}
           {directRooms}
@@ -313,6 +359,7 @@
           {roomId}
           {onNavigate}
           callRoomId={call.active ? call.roomId : null}
+          {callParticipants}
           callVoiceStates={call.voiceStates}
         />
       </div>
@@ -327,6 +374,7 @@
           {spaces}
           {spaceUnread}
           {callSpaces}
+          {voiceSpaces}
           {homeUnread}
           {unspacedUnread}
           {directRooms}
@@ -342,6 +390,7 @@
           width={roomNavWidth}
           {collapsed}
           callRoomId={call.active ? call.roomId : null}
+          {callParticipants}
           callVoiceStates={call.voiceStates}
         />
         <ResizeHandle
@@ -354,6 +403,9 @@
           onResize={(next) => (roomNavWidth = clampRoomNavWidth(next))}
           onCommit={persistRoomNavWidth}
         />
+        {#if !collapsed}
+          <AlertDrawer />
+        {/if}
       </div>
       {@render callBar()}
       {#if !collapsed}
@@ -371,6 +423,12 @@
       spaceSidebar.write(renameFolder(entries, folderId, name));
     }}
   />
+  <SidebarIconDialog
+    target={iconTarget}
+    onOpenChange={(open: boolean) => {
+      if (!open) iconTarget = null;
+    }}
+  />
 </aside>
 
 <style>
@@ -383,6 +441,7 @@
     display: flex;
     flex: 1;
     min-height: 0;
+    position: relative;
   }
 
   .mobile-navigation,
@@ -411,8 +470,8 @@
   @media (--app-layout) {
     .sidebar {
       height: 100dvh;
-      left: 0;
-      padding-left: var(--safe-left);
+      inset-inline-start: 0;
+      padding-inline-start: var(--safe-left);
       padding-top: var(--safe-top);
       position: fixed;
       top: 0;
@@ -425,7 +484,7 @@
     }
 
     .desktop-navigation-main :global(.resize-handle) {
-      right: -0.25rem;
+      inset-inline-end: -0.25rem;
     }
   }
 </style>

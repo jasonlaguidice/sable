@@ -50,8 +50,8 @@ use crate::ResultExt;
 use crate::api::calls::JoinOk;
 use crate::delayed_events::{self, DelayedEvent, DelayedEventsSupport};
 use crate::protocol::{
-    CallCompatibilityView, CallMemberView, CallMode, CallSessionId, CallSupportView, RpcError,
-    RtcTransportSource,
+    CallCompatibilityView, CallMemberView, CallMode, CallSessionId, CallSupportView, RpcCode,
+    RpcError, RtcTransportSource,
 };
 use crate::{CallSession, Core};
 
@@ -115,6 +115,16 @@ pub(crate) struct DelayState {
     active: bool,
     lost: bool,
 }
+
+impl DelayState {
+    fn shared(id: Option<String>) -> Arc<tokio::sync::Mutex<Self>> {
+        Arc::new(tokio::sync::Mutex::new(Self {
+            id,
+            active: true,
+            lost: false,
+        }))
+    }
+}
 const HANGUP_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 const HANGUP_RETRY_BUDGET: Duration = Duration::from_secs(12);
 const USE_KEY_DELAY: Duration = Duration::from_millis(keys::USE_KEY_DELAY_MS);
@@ -150,6 +160,7 @@ fn livekit_service_urls(transports: Vec<RtcTransport>) -> Vec<String> {
         .into_iter()
         .filter_map(|transport| match transport {
             RtcTransport::LiveKit(livekit) => livekit.service_url,
+            RtcTransport::LegacyLiveKit(livekit) => livekit.service_url,
             _ => None,
         })
         .filter(|url| !url.trim().is_empty())
@@ -435,15 +446,34 @@ fn left_membership() -> CallMemberEventContent {
     CallMemberEventContent::new_empty(None)
 }
 
-pub(crate) async fn screen_sharers(room: &Room) -> Vec<OwnedUserId> {
-    let mut members = membership::active_members(room).await;
-    let now = keys::now_ms();
+#[derive(Default, PartialEq, Eq)]
+pub(crate) struct VoiceRoomRoster {
+    pub(crate) participants: Vec<OwnedUserId>,
+    pub(crate) screen_sharers: Vec<OwnedUserId>,
+}
+
+pub(crate) fn affects_voice_roster(update: &matrix_sdk_base::sticky::StickyEventsUpdate) -> bool {
+    update
+        .added
+        .iter()
+        .chain(&update.updated)
+        .map(|event| &event.key)
+        .chain(update.removed.iter().map(|(key, _)| key))
+        .any(|key| membership::is_rtc_member_type(&key.event_type.to_string()))
+}
+
+async fn sticky_room_members(room: &Room) -> Vec<CallMember> {
+    let events = sticky::live_events(room);
+    if events.is_empty() {
+        return Vec::new();
+    }
+    let now = crate::now_ms();
     let encrypted = !matches!(
         room.latest_encryption_state().await,
         Ok(matrix_sdk::EncryptionState::NotEncrypted)
     );
     let mut sticky = membership::StickyMemberships::default();
-    for event in sticky::live_events(room) {
+    for event in events {
         event.apply(&mut sticky, encrypted, now);
     }
     let mut sticky_members = sticky.members(now);
@@ -454,11 +484,8 @@ pub(crate) async fn screen_sharers(room: &Room) -> Vec<OwnedUserId> {
     {
         sticky_members.retain(|member| member.wire != membership::RtcWire::Stable);
     }
-    members.extend(sticky_members);
-    members.retain(|member| member.screen_sharing);
-    members.sort_by_key(|member| member.joined_ts);
-    let mut users = Vec::new();
-    for member in members {
+    let mut verified_sticky = Vec::new();
+    for member in sticky_members {
         if member.wire == membership::RtcWire::Stable
             && !room
                 .get_member(&member.user_id)
@@ -466,17 +493,41 @@ pub(crate) async fn screen_sharers(room: &Room) -> Vec<OwnedUserId> {
                 .ok()
                 .flatten()
                 .is_some_and(|user| {
-                    user.membership()
-                        == &matrix_sdk::ruma::events::room::member::MembershipState::Join
+                    user.membership() == &ruma::events::room::member::MembershipState::Join
                 })
         {
             continue;
         }
-        if !users.contains(&member.user_id) {
-            users.push(member.user_id);
-        }
+        verified_sticky.push(member);
     }
-    users
+    verified_sticky
+}
+
+pub(crate) async fn voice_room_roster(room: &Room) -> VoiceRoomRoster {
+    let mut members = membership::active_members(room).await;
+    let verified_sticky = sticky_room_members(room).await;
+    runtime::merge_sticky(&mut members, verified_sticky);
+    members.sort_by(|a, b| (a.joined_ts, &a.identity).cmp(&(b.joined_ts, &b.identity)));
+    let mut sdk_only = room.active_room_call_participants();
+    let mut roster = VoiceRoomRoster::default();
+    for member in members {
+        if member.screen_sharing && !roster.screen_sharers.contains(&member.user_id) {
+            roster.screen_sharers.push(member.user_id.clone());
+        }
+        // Keep SDK memberships with unsupported foci, without listing devices that
+        // also published a sticky membership twice.
+        if let Some(index) = sdk_only.iter().position(|id| *id == member.user_id)
+            && member
+                .device_id
+                .as_deref()
+                .is_some_and(|device| room.is_device_in_active_room_call(&member.user_id, device))
+        {
+            sdk_only.remove(index);
+        }
+        roster.participants.push(member.user_id);
+    }
+    roster.participants.extend(sdk_only);
+    roster
 }
 
 fn member_views(members: &[CallMember]) -> Vec<CallMemberView> {
@@ -550,7 +601,7 @@ impl Core {
         let user_id = room
             .client()
             .user_id()
-            .ok_or(RpcError::NotLoggedIn)?
+            .ok_or(RpcCode::NotLoggedIn)?
             .to_owned();
 
         let members = membership::active_members(&room).await;
@@ -573,10 +624,10 @@ impl Core {
             if let Ok(events) = sync.sync(&room, Duration::ZERO).await {
                 let mut sticky_members = membership::StickyMemberships::default();
                 for event in events {
-                    event.apply(&mut sticky_members, encrypted, keys::now_ms());
+                    event.apply(&mut sticky_members, encrypted, crate::now_ms());
                 }
                 has_focus =
-                    !membership::advertised_service_urls(&sticky_members.members(keys::now_ms()))
+                    !membership::advertised_service_urls(&sticky_members.members(crate::now_ms()))
                         .is_empty();
             }
         }
@@ -616,6 +667,18 @@ impl Core {
 
     pub(crate) fn watch_incoming_calls(self: &Arc<Self>, client: &Client, generation: u64) {
         invite_service::watch(self, client, generation);
+    }
+
+    /// The well-known fallback in `discovered_service_urls` retries a server name that may serve
+    /// nothing, so it is fetched here rather than on the first room header.
+    pub(crate) fn prefetch_call_well_known(&self, client: &Client) {
+        let client = client.clone();
+        self.track_session_task(
+            spawn(async move {
+                let _ = client.well_known_rtc_transports().await;
+            })
+            .abort_on_drop(),
+        );
     }
 
     async fn retract_membership(
@@ -693,9 +756,9 @@ impl Core {
                     .as_str()
                     .and_then(|user| UserId::parse(user).ok())
                     .is_some_and(|sender| power_levels.user_can_trigger_room_notification(&sender));
-                current.apply(&event, keys::now_ms(), allowed);
+                current.apply(&event, crate::now_ms(), allowed);
             }
-            if current.duplicate(&content, &users, keys::now_ms()) {
+            if current.duplicate(&content, &users, crate::now_ms()) {
                 return;
             }
             if let Err(error) = room
@@ -705,7 +768,7 @@ impl Core {
             {
                 tracing::warn!(?error, "could not invite the room to the call");
             }
-        } else if own.mode == crate::protocol::CallMode::Matrix2 {
+        } else if own.mode == CallMode::Matrix2 {
             tracing::warn!("call invitation not sent: no open call slot or sticky event support");
         } else {
             let kind = if direct {
@@ -821,7 +884,7 @@ impl Core {
             .await
             .ok_or_else(|| self.failed("decline_call", "could not read the invitation"))?;
         if (value["content"].get("slot_id").is_some() || value["type"] == "m.rtc.invite")
-            && invites::Invite::parse(&value, keys::now_ms()).is_none_or(|invite| invite.modern)
+            && invites::Invite::parse(&value, crate::now_ms()).is_none_or(|invite| invite.modern)
         {
             let (invite, _) = invite_service::active_invite(&room, &value)
                 .await
@@ -860,14 +923,15 @@ impl Core {
 
     fn provision_error(&self, service_url: &str, error: &ProvisionError) -> RpcError {
         match error {
-            ProvisionError::NotLoggedIn => RpcError::NotLoggedIn,
+            ProvisionError::NotLoggedIn => RpcCode::NotLoggedIn.into(),
             ProvisionError::Unreachable | ProvisionError::OpenIdUnavailable => {
                 tracing::warn!(service_url, "{error}");
-                RpcError::Unavailable
+                RpcCode::Unavailable.into()
             }
-            ProvisionError::Refused(_) | ProvisionError::MalformedResponse => {
-                self.failed("join_call_provision", format!("{service_url}: {error}"))
-            }
+            ProvisionError::Refused(_) | ProvisionError::MalformedResponse => self.failed_report(
+                "join_call_provision",
+                crate::errors::CoreError::new(error).wrap(service_url),
+            ),
         }
     }
 
@@ -899,11 +963,12 @@ impl Core {
             .lock()
             .await
             .remove(&session)
-            .ok_or(RpcError::UnknownCall)?;
+            .ok_or(RpcCode::UnknownCall)?;
 
         drop(call.updates.take());
         drop(call.postpone.take());
         let result = self.hang_up(&call).await;
+        self.refresh_presence().await;
         // A call kept sync running past `Suspended`; stop it before the audio session ends.
         self.apply_app_activity(false).await;
         result
@@ -913,15 +978,19 @@ impl Core {
         &self,
         SetScreenSharingParams { session, active }: SetScreenSharingParams,
     ) -> Result<(), RpcError> {
-        let (room_id, state) = {
+        let (room_id, state, delay) = {
             let calls = self.call_sessions.lock().await;
-            let call = calls.get(&session).ok_or(RpcError::UnknownCall)?;
-            (call.room_id.clone(), call.state.clone())
+            let call = calls.get(&session).ok_or(RpcCode::UnknownCall)?;
+            (
+                call.room_id.clone(),
+                call.state.clone(),
+                call.delay_id.clone(),
+            )
         };
         let room = self.room(&room_id).await?;
-        runtime::set_screen_sharing(&room, &state, active)
+        runtime::set_screen_sharing(&room, &state, &delay, active)
             .await
-            .map_err(|error| self.room_error("set_call_screen_sharing", error))?;
+            .or_failed(self, "set_call_screen_sharing")?;
         Ok(())
     }
 
@@ -983,14 +1052,14 @@ impl Core {
                 wire,
             )
             .await
-            .map_err(|error| self.room_error("leave_call", error))?;
+            .or_failed(self, "leave_call")?;
             return Ok(());
         }
         self.room(&call.room_id)
             .await?
             .send_state_event_for_key(&call.state_key, left_membership())
             .await
-            .map_err(|error| self.room_error("leave_call", error))?;
+            .or_failed(self, "leave_call")?;
 
         Ok(())
     }
@@ -1110,7 +1179,24 @@ mod tests {
     use matrix_sdk::ruma::{device_id, owned_user_id, user_id};
 
     use super::membership::CallMember;
-    use super::{can_join_call, member_views, membership_state_key, pick_focus};
+    use super::{
+        can_join_call, livekit_service_urls, member_views, membership_state_key, pick_focus,
+    };
+
+    #[test]
+    fn test_both_livekit_transport_types_name_their_jwt_service() {
+        let transports = serde_json::from_value(serde_json::json!([
+            {"type": "livekit", "livekit_service_url": "https://legacy.example"},
+            {"type": "m.livekit", "url": "wss://sfu.example", "livekit_service_url": "https://current.example"},
+            {"type": "m.livekit", "url": "wss://sfu-only.example"},
+        ]))
+        .unwrap();
+
+        assert_eq!(
+            livekit_service_urls(transports),
+            ["https://legacy.example", "https://current.example"]
+        );
+    }
 
     #[test]
     fn test_sticky_membership_can_join_without_legacy_state_permission() {
@@ -1209,7 +1295,7 @@ mod tests {
 
     #[test]
     fn stable_transport_discovery_reads_the_stable_response() {
-        let transport: matrix_sdk::ruma::api::client::rtc::RtcTransport = serde_json::from_value(
+        let transport: ruma::api::client::rtc::RtcTransport = serde_json::from_value(
             serde_json::json!({"type":"m.livekit", "url":"wss://focus.example"}),
         )
         .unwrap();

@@ -16,19 +16,18 @@ export function isActiveSpace(room: RoomListItemView): boolean {
 
 export function markRoomsRead(
   rooms: Iterable<RoomListItemView | null | undefined>,
-  timeline: Pick<Rpc['timeline'], 'markRead'>,
-  privateReceipt = false
+  timeline: Pick<Rpc['timeline'], 'markRead'>
 ): void {
   for (const room of rooms) {
     if (!room) continue;
-    if (room.unread === 0 && room.highlight === 0 && !room.marked_unread) continue;
+    if (room.unread === 0 && room.notifying === 0 && room.highlight === 0 && !room.marked_unread)
+      continue;
     if (!room.latest_event) continue;
 
     void timeline
       .markRead({
         room_id: room.room_id,
         event_id: null,
-        private_receipt: privateReceipt,
         thread_root: null,
         subscription: null,
         fully_read: true,

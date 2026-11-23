@@ -17,17 +17,15 @@ import type {
 } from '#src/generated/protocol';
 
 import {
-  descriptionKey,
   parseSlash,
   runSlash,
   slashCommandNames,
   SlashError,
-  usageKey,
   type SlashContext,
 } from './slash-commands';
 
-import en from '../../../locales/en.json' with { type: 'json' };
 import { testPersona } from '#lib/personas/persona.ts';
+import { memberView } from '#lib/test-support/room-views.js';
 
 function fakeCommands() {
   return {
@@ -77,6 +75,7 @@ function fakeRpc() {
           personas: [],
           account: null,
           rooms: {},
+          account_rooms: [],
           disabled_rooms: [],
         } as PersonaCatalogView)
       ),
@@ -248,7 +247,7 @@ test('a mention pill stands in for the user id a command asks for', async () => 
 
   await runSlash('/headpat @Kris', {
     ...context(commands),
-    formatted: '/headpat <a href="https://matrix.to/#/@kris:example.org">@Kris</a>',
+    formatted: '/headpat <a href="matrix:u/kris:example.org">@Kris</a>',
   });
 
   expect(commands.sendGesture).toHaveBeenCalledWith({
@@ -373,7 +372,10 @@ test('/join takes an address and its routing servers', async () => {
   const commands = fakeCommands();
 
   await expect(
-    runSlash('/join https://matrix.to/#/%23room%3Aexample.org?via=other.org', context(commands))
+    runSlash(
+      '/join https://link.sable.moe/#/%23room%3Aexample.org?via=other.org',
+      context(commands)
+    )
   ).resolves.toEqual({ kind: 'done' });
   expect(commands.joinRoom).toHaveBeenCalledWith({
     address: '#room:example.org',
@@ -387,7 +389,10 @@ test('/join hands a knock room over to the ask to join page', async () => {
   commands.previewRoom.mockResolvedValue({ join_rule: 'knock' } as RoomPreviewView);
 
   await expect(
-    runSlash('/join https://matrix.to/#/%23room%3Aexample.org?via=other.org', context(commands))
+    runSlash(
+      '/join https://link.sable.moe/#/%23room%3Aexample.org?via=other.org',
+      context(commands)
+    )
   ).resolves.toEqual({ kind: 'knock', address: '#room:example.org', via: ['other.org'] });
 });
 
@@ -506,19 +511,6 @@ test.each([
   });
 });
 
-test('every command has a description and a usage line', () => {
-  const slash: Record<string, { description: string; usage: string }> = en.composer.slash;
-
-  for (const name of slashCommandNames()) {
-    const entry = slash[name];
-    expect(entry, `no locale entry for /${name}`).toBeDefined();
-    expect(descriptionKey(name)).toBe(`composer.slash.${name}.description`);
-    expect(usageKey(name)).toBe(`composer.slash.${name}.usage`);
-    expect(entry.description.length, `/${name} description`).toBeGreaterThan(0);
-    expect(entry.usage.startsWith(`/${name}`), `/${name} usage`).toBe(true);
-  }
-});
-
 test('no two commands claim the same name', () => {
   const names = slashCommandNames();
 
@@ -605,14 +597,31 @@ test('/sharehistory shares the room history with one user', async () => {
   });
 });
 
-test('/sharehistory says why nothing was shared', async () => {
+test('/sharehistory confirms when the keys went out', async () => {
   const rpc = fakeRpc();
-  rpc.encryption.shareHistory.mockResolvedValue('no_cross_signing');
 
   await expect(
     runSlash('/sharehistory @bob:example.org', context(fakeCommands(), rpc))
-  ).rejects.toMatchObject({ key: 'composer.slashShareHistory.no_cross_signing' });
+  ).resolves.toEqual({
+    kind: 'done',
+    notice: { key: 'composer.slashShareHistory.shared', values: { user: '@bob:example.org' } },
+  });
 });
+
+test.each(['no_cross_signing', 'not_invited', 'no_verified_devices', 'nothing_to_share'] as const)(
+  '/sharehistory says why nothing was shared: %s',
+  async (outcome) => {
+    const rpc = fakeRpc();
+    rpc.encryption.shareHistory.mockResolvedValue(outcome);
+
+    await expect(
+      runSlash('/sharehistory @bob:example.org', context(fakeCommands(), rpc))
+    ).rejects.toMatchObject({
+      key: `composer.slashShareHistory.${outcome}`,
+      values: { user: '@bob:example.org' },
+    });
+  }
+);
 
 test('/acl hands the flags to the core', async () => {
   const rpc = fakeRpc();
@@ -663,6 +672,7 @@ test('/pmpproxy appends a persona trigger', async () => {
     personas: [persona],
     account: null,
     rooms: {},
+    account_rooms: [],
     disabled_rooms: [],
   });
 
@@ -871,18 +881,7 @@ test('/usepmp latches a profile and resets it', async () => {
 });
 
 function member(userId: string, membership: MemberView['membership'] = 'join'): MemberView {
-  return {
-    user_id: userId,
-    display_name: null,
-    real_name: null,
-    real_avatar_url: null,
-    avatar_url: null,
-    power_level: 0,
-    membership,
-    member_ts: null,
-    kicked: false,
-    service: false,
-  };
+  return memberView({ user_id: userId, membership });
 }
 
 test('/pronoun sets and resets your room pronouns', async () => {

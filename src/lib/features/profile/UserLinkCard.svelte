@@ -29,6 +29,7 @@
   let opening = $state(false);
   let failed = $state(false);
   let confirming = $state(false);
+  let prompted: string | null = null;
 
   let name = $derived(profile?.display_name ?? userId);
   let avatar_url = $derived(profile?.avatar_url ?? null);
@@ -60,7 +61,8 @@
   $effect(() => {
     // Read only the request here: profile loading and room updates must not repeat it.
     const requestedUser = userId;
-    if (!startChat || !roomList.settled) return;
+    if (!startChat || !roomList.settled || prompted === requestedUser) return;
+    prompted = requestedUser;
     untrack(() => {
       const target = existingChatPath(roomList.rooms, requestedUser);
       if (target !== null) {
@@ -99,7 +101,7 @@
   {#if !loaded}
     <div role="status"><Spinner /></div>
   {:else}
-    <Avatar id={userId} src={avatar_url} openable={true} {name} size="large" />
+    <Avatar id={userId} src={avatar_url} openable={true} {name} size="large" autoplay />
     <h1 id="user-link-title">{name}</h1>
     <p class="user-link-id">{userId}</p>
     {#if failed}
@@ -128,12 +130,18 @@
     align-items: center;
     box-sizing: border-box;
     display: flex;
+    flex: 1;
     flex-direction: column;
     gap: var(--space-300);
     justify-content: center;
     min-height: 100%;
     padding: var(--space-700) var(--space-600);
     text-align: center;
+  }
+
+  .user-link > :global(.avatar-button) {
+    height: auto;
+    width: auto;
   }
 
   .user-link h1 {

@@ -2,6 +2,7 @@
   import CheckIcon from 'phosphor-svelte/lib/CheckIcon';
 
   import type { RoomListItemView } from '#src/generated/protocol';
+  import { useRoomList } from '#lib/rooms/room-list.svelte.js';
   import Avatar from '#lib/ui/primitives/Avatar.svelte';
   import '#lib/ui/primitives/menu.css';
   import { scrollHint } from '#lib/ui/scroll-hint.js';
@@ -14,6 +15,7 @@
   }
 
   let { class: className, rooms, selected = $bindable(), label }: Props = $props();
+  const roomList = useRoomList();
 
   function toggle(roomId: string): void {
     selected = selected.includes(roomId)
@@ -25,6 +27,9 @@
 <ul class={className} {@attach scrollHint}>
   {#each rooms as room (room.room_id)}
     {@const checked = selected.includes(room.room_id)}
+    {@const where = [roomList.roomSpaces(room.room_id)?.root_name, room.canonical_alias].filter(
+      Boolean
+    )}
     <li>
       <button
         type="button"
@@ -37,7 +42,7 @@
       >
         <Avatar size="small" id={room.room_id} src={room.display_avatar_url} name={label(room)} />
         <span class="name">{label(room)}</span>
-        {#if room.canonical_alias}<span class="alias">{room.canonical_alias}</span>{/if}
+        {#if where.length}<span class="alias">{where.join(' · ')}</span>{/if}
         <span class="tick" aria-hidden="true">
           {#if checked}<CheckIcon size={14} weight="bold" />{/if}
         </span>
@@ -49,6 +54,7 @@
 <style>
   ul {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     list-style: none;
     margin: 0;
     max-height: 20rem;

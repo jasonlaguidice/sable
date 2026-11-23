@@ -12,10 +12,11 @@ import type { CoreClient } from '#lib/core/client.svelte.js';
 import { timelineItem as item } from '#lib/features/room/timeline/test-items.js';
 import { RoomTimeline } from '#lib/rooms/timeline.svelte.js';
 
-import { TimelineWindow } from '#lib/timeline/timeline-window.js';
+import { TimelineWindow, rememberTimelineView } from '#lib/timeline/timeline-window.js';
 import { setPreference } from '#lib/settings/preferences.svelte.js';
 import { TIMELINE_LAYOUT } from './timeline-layout';
 import { MAX_EMPTY_REFILLS } from './timeline-pagination.svelte.js';
+import { reactiveToggle } from '#lib/test-support/toggle.svelte.js';
 
 vi.mock('$app/state', () => import('#lib/test-support/app-state.js'));
 vi.mock('#lib/core/context.js');
@@ -39,6 +40,7 @@ import { withRowFields } from '#lib/features/room/timeline/row-fixtures.js';
 let animationFrames: FrameRequestCallback[];
 
 beforeEach(() => {
+  rememberTimelineView('!room:example.org:', null);
   resetPage();
   // happy-dom has no Web Animations API.
   Element.prototype.animate = () =>
@@ -143,6 +145,35 @@ function timelineViewport(): HTMLElement {
   if (!(element instanceof HTMLElement)) throw new Error('timeline viewport wrapper not found');
   return element;
 }
+
+test('messages sent before the join fold into one row that does not swallow the next header', async () => {
+  const roomTimeline = timeline();
+  roomTimeline.items = [
+    ...['a', 'b', 'c'].map((id): TimelineItemView => ({
+      ...item(id),
+      content: { kind: 'unable_to_decrypt', reason: 'sent_before_we_joined', session_id: null },
+    })),
+    item('after'),
+  ];
+  roomTimeline.backwardPagination = 'end';
+  render(TimelineListHarness, {
+    props: {
+      list: {
+        timeline: roomTimeline,
+        roomId: '!room:example.org',
+        onRequestHistory: () => Promise.resolve(true),
+        onRequestFuture: async () => {},
+        onRead: async () => {},
+      },
+    },
+  });
+  viewport();
+  await runAnimationFrames();
+
+  expect(screen.getByText('3 messages sent before you joined')).toBeTruthy();
+  expect(document.querySelectorAll('.undecryptable')).toHaveLength(0);
+  expect(document.querySelector('[data-event-id="$after"]')).not.toHaveClass('collapsed');
+});
 
 test('expanding a member group exposes the original event source', async () => {
   const roomTimeline = timeline();
@@ -781,32 +812,36 @@ test('a timeline with an unread marker reveals on it without waiting for history
   expect(jumps.mock.calls.some(([key]) => key?.includes('marker'))).toBe(true);
 });
 
-test('a read room with a lagging read marker opens at the latest message and moves the marker', async () => {
-  const jumps = vi.spyOn(TimelineWindow.prototype, 'jumpTo');
-  const roomTimeline = timeline();
-  roomTimeline.items = [item('yesterday'), readMarker('marker'), item('today'), item('latest')];
-  const read = vi.fn().mockResolvedValue(undefined);
-  render(TimelineListHarness, {
-    props: {
-      list: {
-        timeline: roomTimeline,
-        onRequestHistory: () => Promise.resolve(true),
-        onRequestFuture: async () => {},
-        onRead: read,
+test.each([true, false])(
+  'a read room with a lagging read marker moves it with open-at-unread %s',
+  async (openAtUnread) => {
+    setPreference('openRoomsAtUnread', openAtUnread);
+    const jumps = vi.spyOn(TimelineWindow.prototype, 'jumpTo');
+    const roomTimeline = timeline();
+    roomTimeline.items = [item('yesterday'), readMarker('marker'), item('today'), item('latest')];
+    const read = vi.fn().mockResolvedValue(undefined);
+    render(TimelineListHarness, {
+      props: {
+        list: {
+          timeline: roomTimeline,
+          onRequestHistory: () => Promise.resolve(true),
+          onRequestFuture: async () => {},
+          onRead: read,
+        },
       },
-    },
-  });
+    });
 
-  viewport();
-  await flushed();
-  await runAnimationFrames();
+    viewport();
+    await flushed();
+    await runAnimationFrames();
 
-  expect(jumps).not.toHaveBeenCalledWith(expect.stringContaining('marker'), 'start');
-  expect(screen.queryByRole('button', { name: 'Jump to unread' })).not.toBeInTheDocument();
-  await vi.waitFor(() => {
-    expect(read).toHaveBeenCalledWith('$latest', true);
-  });
-});
+    expect(jumps).not.toHaveBeenCalledWith(expect.stringContaining('marker'), 'start');
+    expect(screen.queryByRole('button', { name: 'Jump to unread' })).not.toBeInTheDocument();
+    await vi.waitFor(() => {
+      expect(read).toHaveBeenCalledWith('$latest', true);
+    });
+  }
+);
 
 test('a notification lands on its event in the live timeline, not on the unread marker', async () => {
   const jumps = vi.spyOn(TimelineWindow.prototype, 'jumpTo');
@@ -1046,6 +1081,37 @@ test('a notification context stays put at its forward end until the reader jumps
 
   await userEvent.click(screen.getByRole('button', { name: 'Jump to latest' }));
   expect(resume).toHaveBeenCalledTimes(1);
+});
+
+test('a notification context loaded up to the newest message marks the room read', async () => {
+  const read = vi.fn().mockResolvedValue(undefined);
+  const roomTimeline = timeline();
+  roomTimeline.items = [readMarker('marker'), item('latest')];
+  render(TimelineListHarness, {
+    props: {
+      list: {
+        timeline: roomTimeline,
+        hasUnread: true,
+        landingEventId: '$elsewhere',
+        onRequestUnread: (eventId: string) => {
+          roomTimeline.mode = { kind: 'unread', eventId };
+          roomTimeline.forwardPagination = 'end';
+          roomTimeline.items = [item('before'), item('elsewhere'), item('after')];
+          return Promise.resolve();
+        },
+        onRequestHistory: () => Promise.resolve(true),
+        onRequestFuture: () => Promise.resolve(),
+        onRead: read,
+      },
+    },
+  });
+
+  viewport();
+  await flushed();
+  await runAnimationFrames();
+  await new Promise((resolve) => setTimeout(resolve, 550));
+
+  expect(read).toHaveBeenCalledWith('$after', true);
 });
 
 test('a notification for an unloaded thread reply lands on its root', async () => {
@@ -1439,12 +1505,22 @@ interface LiveTimeline {
 let currentLiveList: { followingLive: boolean };
 
 /** Every row lays out at `ROW`, so the virtualiser and the stubbed box agree. */
-async function mountLive(roomTimeline: RoomTimeline): Promise<LiveTimeline> {
+async function mountLive(
+  roomTimeline: RoomTimeline,
+  roomId?: string,
+  props: {
+    mentionEventIds?: string[];
+    onJumpToEvent?: (eventId: string) => void;
+    onJumpToLive?: () => void;
+  } = {}
+): Promise<LiveTimeline> {
   layOutRows();
   roomTimeline.mode = { kind: 'live' };
   roomTimeline.backwardPagination = 'end';
   const list = {
+    ...props,
     timeline: roomTimeline,
+    roomId,
     onRequestHistory: () => Promise.resolve(false),
     onRequestFuture: async () => {},
     onRead: async () => {},
@@ -1695,6 +1771,57 @@ test('follows an own message that arrives already sent while the reader is near 
   expect(document.querySelector('.jump-to-latest')).toBeNull();
 });
 
+test('with jump on send turned on, a message sent from this device jumps to it', async () => {
+  setPreference('jumpToLatestOnSend', true);
+  onTestFinished(() => {
+    setPreference('jumpToLatestOnSend', false);
+  });
+  const roomTimeline = timeline();
+  roomTimeline.items = liveItems(20);
+  const { element, end, setScrollHeight } = await mountLive(roomTimeline);
+
+  await dragTo(element, end, end - 900);
+  touch(element, 'touchend', 170);
+  await new Promise((resolve) => setTimeout(resolve, 160));
+  await flushed();
+  expect(followingLive()).toBe(false);
+
+  roomTimeline.items = [
+    ...roomTimeline.items,
+    { ...item('own-sent'), event_id: '$own-sent', transaction_id: 'txn-own-sent', is_own: true },
+  ];
+  setScrollHeight(2_100);
+  await flushed();
+  await runAnimationFrames();
+
+  expect(followingLive()).toBe(true);
+});
+
+test('with jump on send turned on, a message sent from another device keeps the reader in place', async () => {
+  setPreference('jumpToLatestOnSend', true);
+  onTestFinished(() => {
+    setPreference('jumpToLatestOnSend', false);
+  });
+  const roomTimeline = timeline();
+  roomTimeline.items = liveItems(20);
+  const { element, end, setScrollHeight } = await mountLive(roomTimeline);
+
+  await dragTo(element, end, end - 900);
+  touch(element, 'touchend', 170);
+  await new Promise((resolve) => setTimeout(resolve, 160));
+  await flushed();
+
+  roomTimeline.items = [
+    ...roomTimeline.items,
+    { ...item('own-elsewhere'), event_id: '$own-elsewhere', is_own: true },
+  ];
+  setScrollHeight(2_100);
+  await flushed();
+  await runAnimationFrames();
+
+  expect(followingLive()).toBe(false);
+});
+
 function focusComposer(): void {
   const composer = document.querySelector<HTMLTextAreaElement>('.harness-composer textarea');
   if (!composer) throw new Error('composer missing');
@@ -1765,6 +1892,40 @@ test('leaves a reader deep in history where they are when they send', async () =
   await runAnimationFrames();
 
   expect(followingLive()).toBe(false);
+});
+
+test('returning to a room restores how far up the reader was', async () => {
+  const roomTimeline = timeline();
+  roomTimeline.items = liveItems(20);
+  onTestFinished(() => {
+    rememberTimelineView('!returning:example.org:', null);
+  });
+  const { element, end, instance } = await mountLive(roomTimeline, '!returning:example.org');
+  await dragTo(element, end, end - 900);
+  await finishWheelGesture(element);
+  const left = element.scrollTop;
+  (instance as { unmount: () => void }).unmount();
+
+  const reopened = timeline();
+  reopened.items = liveItems(20);
+  const again = await mountLive(reopened, '!returning:example.org');
+
+  expect(followingLive()).toBe(false);
+  expect(again.element.scrollTop).toBeLessThan(end - 500);
+  expect(Math.abs(again.element.scrollTop - left)).toBeLessThanOrEqual(ROW);
+});
+
+test('a room that was left at the latest message reopens following it', async () => {
+  const roomTimeline = timeline();
+  roomTimeline.items = liveItems(20);
+  const { instance } = await mountLive(roomTimeline, '!latest:example.org');
+  (instance as { unmount: () => void }).unmount();
+
+  const reopened = timeline();
+  reopened.items = liveItems(20);
+  await mountLive(reopened, '!latest:example.org');
+
+  expect(followingLive()).toBe(true);
 });
 
 test('scrolling back to the end restores follow mode', async () => {
@@ -3197,7 +3358,7 @@ test('Enter moves into a message and Escape returns to it', async () => {
         onRequestHistory: () => Promise.resolve(true),
         onRequestFuture: async () => {},
         onRead: async () => {},
-        onReply: () => {},
+        callbacks: { onReply: () => {} },
       },
     },
   });
@@ -3214,6 +3375,42 @@ test('Enter moves into a message and Escape returns to it', async () => {
   expect(article.contains(document.activeElement) && document.activeElement !== article).toBe(true);
   await userEvent.keyboard('{Escape}');
   expect(document.activeElement).toBe(article);
+});
+
+test('message actions follow a live change to the host callbacks', async () => {
+  const roomTimeline = timeline();
+  roomTimeline.items = [item('a')];
+  const canReply = reactiveToggle();
+  const onReply = () => {};
+  render(TimelineListHarness, {
+    props: {
+      list: {
+        timeline: roomTimeline,
+        onRequestHistory: () => Promise.resolve(true),
+        onRequestFuture: async () => {},
+        onRead: async () => {},
+        callbacks: {
+          get onReply() {
+            return canReply.on ? onReply : undefined;
+          },
+        },
+      },
+    },
+  });
+  await runAnimationFrames();
+  const article = viewport().querySelector<HTMLElement>('article.message');
+  if (!article) throw new Error('message not rendered');
+  article.focus();
+  await flushed();
+  expect(within(article).queryByRole('button', { name: 'Reply' })).not.toBeNull();
+
+  canReply.on = false;
+  await flushed();
+  expect(within(article).queryByRole('button', { name: 'Reply' })).toBeNull();
+
+  canReply.on = true;
+  await flushed();
+  expect(within(article).queryByRole('button', { name: 'Reply' })).not.toBeNull();
 });
 
 test('Shift+F10 and the ContextMenu key raise the message context menu', async () => {
@@ -3239,4 +3436,129 @@ test('Shift+F10 and the ContextMenu key raise the message context menu', async (
   await userEvent.keyboard('{Shift>}{F10}{/Shift}');
   await userEvent.keyboard('{ContextMenu}');
   expect(raised).toHaveBeenCalledTimes(2);
+});
+
+test('the mention control jumps to the oldest unread mention that has not been on screen, and retries one that has not arrived', async () => {
+  const focused = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  onTestFinished(() => {
+    focused.mockRestore();
+  });
+  const jump = vi.fn();
+  const roomTimeline = timeline();
+  roomTimeline.items = liveItems(20).map((entry, index) =>
+    index === 3 || index === 18 ? { ...entry, mention: 'loud' } : entry
+  );
+  await mountLive(roomTimeline, undefined, {
+    mentionEventIds: ['$3', '$18'],
+    onJumpToEvent: jump,
+  });
+
+  const control = screen.getByRole('button', { name: 'Next unread mention' });
+  await userEvent.click(control);
+  expect(jump).toHaveBeenCalledExactlyOnceWith('$3');
+  expect(control).toBeInTheDocument();
+
+  await userEvent.keyboard('{Alt>}m{/Alt}');
+  expect(jump).toHaveBeenCalledTimes(2);
+  expect(jump).toHaveBeenLastCalledWith('$3');
+});
+
+test('after following a reply the jump control first returns to the message it was followed from', async () => {
+  const jump = vi.fn();
+  const roomTimeline = timeline();
+  roomTimeline.items = liveItems(20).map((entry, index) =>
+    index === 19
+      ? {
+          ...entry,
+          in_reply_to: {
+            event_id: '$2',
+            sender: '@bob:example.org',
+            sender_mentioned: false,
+            sender_name: 'Bob',
+            body: 'original',
+            fallback: null,
+            emotes: [],
+          },
+        }
+      : entry
+  );
+  const { element, end } = await mountLive(roomTimeline, undefined, { onJumpToEvent: jump });
+
+  const reply = document.querySelector<HTMLElement>('[data-event-id="$19"] .reply-preview');
+  if (!reply) throw new Error('no reply preview');
+  await userEvent.click(reply);
+  expect(jump).toHaveBeenLastCalledWith('$2', '$19');
+
+  await dragTo(element, end, 0);
+  expect(screen.getByRole('button', { name: 'Back to where you were' })).toHaveTextContent('Back');
+  await userEvent.keyboard('{Alt>}b{/Alt}');
+  expect(jump).toHaveBeenLastCalledWith('$19');
+  await flushed();
+  expect(screen.getByRole('button', { name: 'Jump to latest' })).toBeInTheDocument();
+});
+
+test('following a reply out of the loaded timeline keeps the way back', async () => {
+  const jump = vi.fn();
+  const roomTimeline = timeline();
+  roomTimeline.items = liveItems(20).map((entry, index) =>
+    index === 19
+      ? {
+          ...entry,
+          in_reply_to: {
+            event_id: '$old',
+            sender: '@bob:example.org',
+            sender_mentioned: false,
+            sender_name: 'Bob',
+            body: 'original',
+            fallback: null,
+            emotes: [],
+          },
+        }
+      : entry
+  );
+  await mountLive(roomTimeline, undefined, { onJumpToEvent: jump, onJumpToLive: () => {} });
+
+  const reply = document.querySelector<HTMLElement>('[data-event-id="$19"] .reply-preview');
+  if (!reply) throw new Error('no reply preview');
+  await userEvent.click(reply);
+  expect(jump).toHaveBeenLastCalledWith('$old', '$19');
+
+  roomTimeline.mode = { kind: 'focused', eventId: '$old' };
+  roomTimeline.backwardPagination = 'idle';
+  roomTimeline.items = [item('older'), item('old'), item('newer')];
+  await flushed();
+  await runAnimationFrames();
+
+  await userEvent.click(screen.getByRole('button', { name: 'Back to where you were' }));
+  expect(jump).toHaveBeenLastCalledWith('$19');
+});
+
+test('a mention outside the loaded timeline shows as loading, then takes focus once it is on screen', async () => {
+  const focused = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  onTestFinished(() => {
+    focused.mockRestore();
+  });
+  const jump = vi.fn();
+  const roomTimeline = timeline();
+  roomTimeline.items = liveItems(20);
+  await mountLive(roomTimeline, undefined, { mentionEventIds: ['$far'], onJumpToEvent: jump });
+
+  const control = screen.getByRole('button', { name: 'Next unread mention' });
+  await userEvent.click(control);
+  expect(jump).toHaveBeenCalledExactlyOnceWith('$far');
+  expect(control).toHaveAttribute('aria-busy', 'true');
+  await userEvent.click(control);
+  expect(jump).toHaveBeenCalledOnce();
+
+  roomTimeline.items = roomTimeline.items.map((entry, index) =>
+    index === 18 ? { ...item('far'), mention: 'loud' } : entry
+  );
+  await flushed();
+  await runAnimationFrames();
+
+  expect(document.querySelector('.jump-to-mention-motion')).toHaveAttribute('inert');
+  expect(document.activeElement?.closest('[data-event-id]')).toHaveAttribute(
+    'data-event-id',
+    '$far'
+  );
 });

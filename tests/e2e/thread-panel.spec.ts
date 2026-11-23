@@ -109,7 +109,9 @@ test.describe('on mobile', () => {
   }) => {
     test.skip(browserName !== 'chromium', 'touch is driven over CDP');
     await installRoomCore('ready');
-    await app.openRoom('!room:example.test');
+    await app.openRooms();
+    await page.locator('a.room-row[href="/rooms/!room%3Aexample.test"]').click();
+    await expect(page).toHaveURL(/\/rooms\/!room%3Aexample\.test$/);
     const subscription = await core.subscription();
     await core.emitTimelineDiff(subscription, [
       {
@@ -148,6 +150,8 @@ test.describe('on mobile', () => {
     await touch('touchEnd', 300);
 
     await expect(panel).toBeHidden();
+    await expect(page.locator('#drawer-toggle')).toHaveAttribute('aria-pressed', 'false');
+    await expect(page).toHaveURL(/\/rooms\/!room%3Aexample\.test$/);
   });
 });
 
@@ -201,10 +205,12 @@ for (const context of ['desktop', 'mobile'] as const) {
       if (surface === 'forum') await page.goto('/rooms/!room%3Aexample.test');
       else await app.openRoom('!room:example.test');
       const parent = page.locator(surface === 'forum' ? '.forum-main' : '.room-view > .timeline');
+      if (surface === 'forum')
+        await parent.getByRole('button', { name: en.forum.newThread }).click();
       const editor = parent.locator('[contenteditable="true"]').first();
       await expect(editor).toBeVisible();
       await page.evaluate(() => document.fonts.ready);
-      if (surface === 'room') await parent.locator('.members-button').click();
+      if (surface === 'room') await page.locator('.room-view .members-button').click();
       await editor.fill('Unsent parent draft');
       const subscription = await core.subscription();
       await core.emitTimelineDiff(subscription, [
@@ -221,9 +227,13 @@ for (const context of ['desktop', 'mobile'] as const) {
         },
       ]);
       const opener = parent
-        .locator(surface === 'forum' ? '.forum-thread-meta' : '.thread-summary')
+        .locator(surface === 'forum' ? '.forum-thread-open' : '.thread-summary')
         .last();
       await opener.scrollIntoViewIfNeeded();
+      if (surface === 'forum') {
+        await expect(parent.locator('.forum-thread-list-more')).toHaveCount(0);
+        await opener.scrollIntoViewIfNeeded();
+      }
       await expect(opener).toBeVisible();
       await opener.focus();
       const positionBefore = await opener.evaluate((node) => node.getBoundingClientRect().top);
@@ -306,7 +316,9 @@ for (const context of ['desktop', 'mobile'] as const) {
       if (surface === 'forum') await page.goto('/rooms/!room%3Aexample.test');
       else await app.openRoom('!room:example.test');
       const parent = page.locator(surface === 'forum' ? '.forum-main' : '.room-view > .timeline');
-      if (surface === 'room') await parent.locator('.members-button').click();
+      if (surface === 'room') await page.locator('.room-view .members-button').click();
+      if (surface === 'forum')
+        await parent.getByRole('button', { name: en.forum.newThread }).click();
       await expect(parent.locator('[contenteditable="true"]').first()).toBeVisible();
       await core.emitTimelineDiff(await core.subscription(), [
         {
@@ -323,7 +335,10 @@ for (const context of ['desktop', 'mobile'] as const) {
           ],
         },
       ]);
-      const opener = parent.locator(surface === 'forum' ? '.forum-thread-meta' : '.thread-summary');
+      const opener =
+        surface === 'forum'
+          ? parent.getByRole('button', { name: /Discussion about the next release/ })
+          : parent.locator('.thread-summary');
       await expect(opener).toHaveCount(1);
       await opener.click();
       const thread = page.getByRole('region', { name: en.timeline.thread, exact: true });

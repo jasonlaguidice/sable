@@ -7,6 +7,7 @@ import { tick } from 'svelte';
 import { afterEach, beforeEach, expect, onTestFinished, test, vi } from 'vitest';
 
 import type {
+  LatestEventView,
   NotificationSettingsView,
   RoomListItemView,
   RoomSectionView,
@@ -54,7 +55,7 @@ import { visit } from '#lib/test-support/app-state.js';
 vi.mock('#lib/core/context.js');
 
 import { core } from '#lib/core/__mocks__/context.js';
-import { withCounts } from '#lib/rooms/summary-fixtures.js';
+import { roomView } from '#lib/test-support/room-views.js';
 const notificationSettings =
   vi.fn<(params: { room_id: string }) => Promise<NotificationSettingsView>>();
 Object.assign(core.rpc.notifications, { settings: notificationSettings });
@@ -92,32 +93,10 @@ import RoomNavHarness from './RoomNavHarness.test.svelte';
 const realObserver = globalThis.IntersectionObserver;
 
 function makeRoom(overrides: Partial<RoomListItemView>): RoomListItemView {
-  return withCounts({
-    room_id: '!room:example.org',
-    canonical_alias: null,
-    name: null,
-    topic: null,
-    topic_html: null,
-    avatar_url: null,
-    is_direct: false,
-    direct_targets: [],
-    join_rule: 'invite',
-    tags: [],
-    state: 'joined',
-    encrypted: null,
-    is_tombstoned: false,
-    call_participants: [],
-    screen_sharers: [],
-    room_kind: 'text',
+  return roomView({
     supports_knock: true,
     supports_restricted: true,
     supports_knock_restricted: true,
-    space_children: [],
-    unread: 0,
-    notifying: 0,
-    highlight: 0,
-    marked_unread: false,
-    latest_event: null,
     ...overrides,
   });
 }
@@ -180,7 +159,9 @@ afterEach(() => {
   setPreference('roomSort', 'recent');
   setPreference('directSort', 'recent');
   setPreference('showRoomIcon', 'always');
+  setPreference('voiceParticipantPlacement', 'both');
   setPreference('showDmTopics', true);
+  setPreference('messagePreviews', 'off');
   globalThis.IntersectionObserver = realObserver;
 });
 
@@ -546,7 +527,8 @@ test('direct page offers starting a chat and searching instead of creating or br
     Array.from(document.querySelectorAll('.room-nav-actions a')).map((node) =>
       node.getAttribute('href')
     )
-  ).toEqual(['/direct', '/search']);
+  ).toEqual(['/search']);
+  expect(screen.getByRole('button', { name: 'nav.newChat' })).toBeInTheDocument();
   expect(document.querySelector('.rooms-heading-label')?.textContent).toBe('nav.chats');
   expect(document.querySelector('.empty-rooms p')?.textContent).toBe('nav.chatsEmpty');
 });
@@ -596,8 +578,8 @@ test('a space you cannot add rooms to does not show a create action', async () =
   visit('/space/!space:example.org', { spaceId: '!space:example.org' });
 
   await mountNav();
-  expect(screen.queryByRole('button', { name: 'nav.createRoomInSpace' })).not.toBeInTheDocument();
-  expect(screen.queryByRole('link', { name: 'nav.joinWithAddress' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'nav.newMenu' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'nav.findOrJoin' })).not.toBeInTheDocument();
 
   core.rpc.members.permissions.mockResolvedValue({
     can_invite: false,
@@ -605,7 +587,7 @@ test('a space you cannot add rooms to does not show a create action', async () =
   } as RoomPermissionsView);
   cleanup();
   await mountNav();
-  expect(await screen.findByRole('button', { name: 'nav.createRoomInSpace' })).toBeInTheDocument();
+  expect(await screen.findByRole('button', { name: 'nav.newMenu' })).toBeInTheDocument();
 });
 
 test('a space list header shows the space banner above it', async () => {
@@ -844,7 +826,7 @@ test('direct messages and unspaced rooms without an avatar show their initial', 
   expect(icon?.querySelector('svg')).toBeNull();
 });
 
-test('an active call in a text room shows the live count without the voice icon', async () => {
+test('an active call in a text room shows its participants and count in the room row', async () => {
   roomsFixture.rooms = [
     makeRoom({
       room_id: '!plain:example.org',
@@ -857,16 +839,18 @@ test('an active call in a text room shows the live count without the voice icon'
   expect(document.querySelector('.room-list .room-avatar-icon')?.classList.contains('voice')).toBe(
     false
   );
+  expect(row('Plain').querySelectorAll('.voice-face')).toHaveLength(1);
   expect(document.querySelector('.voice-live .status-badge')?.textContent).toBe('1');
 });
 
-test('a live voice room lists its call members', async () => {
+test('a live voice room shows each participant avatar once in the list beneath it', async () => {
+  setPreference('voiceParticipantPlacement', 'below');
   observeImmediately();
   core.userProfile.mockImplementation((userId: string) =>
     Promise.resolve({
       user_id: userId,
       display_name: userId === '@alice:example.org' ? 'Alice' : 'Bob',
-      avatar_url: null,
+      avatar_url: `https://example.org/avatars/${userId}.png`,
     })
   );
   roomsFixture.rooms = [
@@ -883,9 +867,49 @@ test('a live voice room lists its call members', async () => {
     expect(document.querySelector('.call-participant-list')?.textContent).toContain('Alice');
   });
 
-  expect(document.querySelectorAll('.call-participant-list .avatar-root')).toHaveLength(2);
-  expect(core.userProfile).toHaveBeenCalledWith('@alice:example.org');
-  expect(core.userProfile).toHaveBeenCalledWith('@bob:example.org');
+  const list = screen.getByRole('list', { name: 'nav.voiceLive:2' });
+  for (const name of ['Alice', 'Bob']) {
+    const avatarUrl = `https://example.org/avatars/@${name.toLowerCase()}:example.org.png`;
+    const avatar = within(list).getByRole('button', { name }).querySelector('img');
+    expect(avatar).toHaveAttribute('src', avatarUrl);
+    expect(document.querySelectorAll(`img[src="${avatarUrl}"]`)).toHaveLength(1);
+  }
+});
+
+test('switching the voice participant layout moves the avatars and keeps the full count', async () => {
+  roomsFixture.rooms = [
+    makeRoom({
+      room_id: '!voice:example.org',
+      name: 'Voice',
+      room_kind: 'voice',
+      call_participants: [
+        '@alice:example.org',
+        '@bob:example.org',
+        '@cam:example.org',
+        '@dee:example.org',
+      ],
+    }),
+  ];
+  await mountNav();
+
+  const defaultList = screen.getByRole('list', { name: 'nav.voiceLive:4' });
+  expect(within(defaultList).getAllByRole('button')).toHaveLength(4);
+  const defaultSummary = within(row('Voice')).getByRole('img', { name: 'nav.voiceLive:4' });
+  expect(defaultSummary.querySelectorAll('.voice-face')).toHaveLength(3);
+  expect(defaultSummary.querySelector('.status-badge')).toHaveTextContent('4');
+
+  setPreference('voiceParticipantPlacement', 'inline');
+  await tick();
+  expect(screen.queryByRole('list', { name: 'nav.voiceLive:4' })).toBeNull();
+  const summary = within(row('Voice')).getByRole('img', { name: 'nav.voiceLive:4' });
+  expect(summary.querySelectorAll('.voice-face')).toHaveLength(3);
+  expect(summary.querySelector('.status-badge')).toHaveTextContent('4');
+
+  setPreference('voiceParticipantPlacement', 'below');
+  await tick();
+  const list = screen.getByRole('list', { name: 'nav.voiceLive:4' });
+  expect(within(list).getAllByRole('button')).toHaveLength(4);
+  expect(row('Voice').querySelector('.voice-face')).toBeNull();
 });
 
 test('a participant sharing their screen is tagged live to people outside the call', async () => {
@@ -918,7 +942,7 @@ test('a participant sharing their screen is tagged live to people outside the ca
   });
 });
 
-test('a collapsed live voice room keeps participant avatars labelled', async () => {
+test('a collapsed live voice room keeps participants visible in all layouts', async () => {
   observeImmediately();
   core.userProfile.mockResolvedValue({ display_name: 'Alice', avatar_url: null });
   roomsFixture.rooms = [
@@ -936,6 +960,18 @@ test('a collapsed live voice room keeps participant avatars labelled', async () 
       document.querySelector('.call-participant-list .avatar-root')?.getAttribute('aria-label')
     ).toBe('Alice');
   });
+  expect(screen.getByRole('treeitem', { name: 'Voice' }).querySelector('.voice-face')).toBeNull();
+
+  setPreference('voiceParticipantPlacement', 'inline');
+  await tick();
+  expect(screen.queryByRole('list', { name: 'nav.voiceLive:1' })).toBeNull();
+  const roomLink = screen.getByRole('treeitem', { name: 'Voice, nav.voiceLive:1' });
+  expect(roomLink.querySelector('.voice-face')).toBeInTheDocument();
+
+  setPreference('voiceParticipantPlacement', 'below');
+  await tick();
+  expect(screen.getByRole('list', { name: 'nav.voiceLive:1' })).toBeInTheDocument();
+  expect(screen.getByRole('treeitem', { name: 'Voice' }).querySelector('.voice-face')).toBeNull();
 });
 
 test('a user in a voice room on two devices is listed once per device', async () => {
@@ -1080,6 +1116,61 @@ test('a DM topic is hidden in favour of the peer status when topics are turned o
   expect(roomTopics()).toEqual(['In a meeting']);
 });
 
+test.each([
+  ['off', []],
+  ['direct', ['See you at noon']],
+  ['rooms', ['Deploy is green']],
+  ['all', ['See you at noon', 'Deploy is green']],
+] as const)(
+  'message previews set to %s show the latest message under the name',
+  async (mode, expected) => {
+    visit('/home');
+    setPreference('showHome', true);
+    setPreference('messagePreviews', mode);
+    roomsFixture.rooms = [
+      makeRoom({
+        room_id: '!dm:example.org',
+        name: 'Bob',
+        is_direct: true,
+        direct_targets: ['@bob:example.org'],
+        latest_event: latest('See you at noon', 2),
+      }),
+      makeRoom({
+        room_id: '!ops:example.org',
+        name: 'Ops',
+        latest_event: latest('Deploy is green', 1),
+      }),
+    ];
+    await mountNav();
+    await tick();
+
+    expect(roomTopics()).toEqual(expected);
+  }
+);
+
+test('a message preview replaces the DM topic', async () => {
+  visit('/direct');
+  setPreference('messagePreviews', 'direct');
+  roomsFixture.rooms = [
+    makeRoom({
+      room_id: '!dm:example.org',
+      name: 'Bob',
+      topic: 'Ship logs',
+      is_direct: true,
+      direct_targets: ['@bob:example.org'],
+      latest_event: latest('See you at noon', 1),
+    }),
+  ];
+  await mountNav();
+  await tick();
+
+  expect(roomTopics()).toEqual(['See you at noon']);
+});
+
+function latest(body: string, timestamp: number): LatestEventView {
+  return { sender: '@bob:example.org', body, timestamp, sending: false, event_id: `$${timestamp}` };
+}
+
 test('hovering a collapsed room row shows its full name in a tooltip', async () => {
   roomsFixture.rooms = [
     makeRoom({ room_id: '!long:example.org', name: 'A very long room name that truncates' }),
@@ -1097,6 +1188,28 @@ test('hovering a collapsed room row shows its full name in a tooltip', async () 
   expect(document.querySelector('.tooltip')?.textContent.trim()).toBe(
     'A very long room name that truncates'
   );
+  vi.useRealTimers();
+});
+
+test('hovering a room row with a published address shows the address in a tooltip', async () => {
+  visit('/rooms');
+  roomsFixture.rooms = [
+    makeRoom({
+      room_id: '!lobby:example.org',
+      name: 'Lobby',
+      canonical_alias: '#lobby:example.org',
+    }),
+  ];
+  await mountNav();
+  await tick();
+
+  vi.useFakeTimers();
+  const hover = userEvent.setup({ advanceTimers: (ms) => vi.advanceTimersByTime(ms) });
+  await hover.hover(row('Lobby'));
+  await vi.advanceTimersByTimeAsync(400);
+  await tick();
+
+  expect(document.querySelector('.tooltip')?.textContent.trim()).toBe('#lobby:example.org');
   vi.useRealTimers();
 });
 
@@ -1152,6 +1265,11 @@ test('a room whose parent space we are not in offers to join it', async () => {
   await mountNav();
 
   await openMenu('Plain');
+  const joinSpace = await screen.findByRole('menuitem', { name: 'room.menuJoinSpace' });
+  await vi.waitFor(() => {
+    expect(joinSpace).not.toHaveAttribute('data-disabled');
+  });
+  await user.click(joinSpace);
   const join = await screen.findByRole('menuitem', {
     name: 'room.menuJoinParentSpace:Parent',
   });
@@ -1274,4 +1392,82 @@ test('the room list is one tree with a single tab stop and the row actions out o
     'aria-expanded',
     'false'
   );
+});
+
+test('a bridged room carries its network on the avatar, a native one does not', async () => {
+  visit('/direct');
+  roomsFixture.rooms = [
+    makeRoom({
+      room_id: '!discord:example.org',
+      name: 'Friend',
+      is_direct: true,
+      bridge: { network: 'Discord', avatar_url: 'mxc://example.org/discord' },
+    }),
+    makeRoom({ room_id: '!native:example.org', name: 'Native', is_direct: true }),
+  ];
+  await mountNav();
+
+  const rowOf = (name: string) => screen.getByText(name).closest<HTMLElement>('[role="treeitem"]');
+  expect(
+    within(rowOf('Friend') as HTMLElement).getByRole('img', { name: 'nav.bridgedFrom:Discord' })
+  ).toBeInTheDocument();
+  expect(rowOf('Native')?.querySelector('.room-bridge')).toBeNull();
+});
+
+test('bridge badges leave the room icons when the preference is off', async () => {
+  visit('/direct');
+  setPreference('showBridgeBadges', false);
+  roomsFixture.rooms = [
+    makeRoom({
+      room_id: '!discord:example.org',
+      name: 'Friend',
+      is_direct: true,
+      bridge: { network: 'Discord', avatar_url: null },
+    }),
+  ];
+  await mountNav();
+
+  expect(screen.getByText('Friend')).toBeInTheDocument();
+  expect(screen.queryByRole('img', { name: 'nav.bridgedFrom:Discord' })).toBeNull();
+  setPreference('showBridgeBadges', true);
+});
+
+test('a space can hide bridge badges on its rooms for every member', async () => {
+  visit('/space/!root%3Aexample.org', { spaceId: '!root:example.org' });
+  core.rpc.room_state.event.mockImplementation(({ room_id, event_type }) =>
+    Promise.resolve(
+      room_id === '!root:example.org' && event_type === 'moe.sable.space.bridge_badges'
+        ? { hidden: true }
+        : null
+    )
+  );
+  roomsFixture.rooms = [
+    makeRoom({
+      room_id: '!root:example.org',
+      name: 'Root',
+      room_kind: 'space',
+      space_children: [
+        {
+          room_id: '!leaf:example.org',
+          via: [],
+          order: null,
+          origin_server_ts: 1,
+          suggested: false,
+        },
+      ],
+    }),
+    makeRoom({
+      room_id: '!leaf:example.org',
+      name: 'Leaf',
+      bridge: { network: 'Discord', avatar_url: null },
+    }),
+  ];
+  listSections(sectionView('!root:example.org', { rooms: ['!leaf:example.org'] }));
+  await mountNav();
+  await tick();
+
+  expect(screen.getByText('Leaf')).toBeInTheDocument();
+  expect(screen.queryByRole('img', { name: 'nav.bridgedFrom:Discord' })).toBeNull();
+  core.rpc.room_state.event.mockReset();
+  core.rpc.room_state.event.mockResolvedValue(null);
 });

@@ -13,7 +13,9 @@ use serde_json::Value;
 
 use crate::Core;
 use crate::profiles::{profile_hex_color, pronoun_sets};
-use crate::protocol::{CoreEvent, PronounView, RoomCosmeticsView, RpcError, SenderCosmeticsView};
+use crate::protocol::{
+    CoreEvent, PronounView, RoomCosmeticsView, RpcCode, RpcError, SenderCosmeticsView,
+};
 
 pub(crate) const MEMBER_EVENT: &str = "m.room.member";
 pub(crate) const MEMBER_COLOR_FIELD: &str = "eu.she-a.color";
@@ -254,37 +256,12 @@ impl CosmeticsCache {
     }
 }
 
-pub(crate) async fn space_parents(
-    core: &Core,
-    room: &matrix_sdk::Room,
-) -> Vec<(OwnedRoomId, Vec<String>)> {
-    let events = core
-        .with_open_stores(async || room.get_state_events(StateEventType::SpaceParent).await)
-        .await
-        .unwrap_or_default();
-    let claims = events
-        .iter()
-        .filter_map(|event| {
-            let raw = match event {
-                RawAnySyncOrStrippedState::Sync(raw) => raw.json(),
-                RawAnySyncOrStrippedState::Stripped(raw) => raw.json(),
-            };
-            serde_json::from_str::<crate::space_parents::ParentClaim>(raw.get()).ok()
-        })
-        .collect::<Vec<_>>();
-    crate::space_parents::validate(core, &room.client(), room.room_id(), &claims, true)
-        .await
-        .into_iter()
-        .filter_map(|parent| parent.room_id().map(|id| (id, parent.content.via)))
-        .collect()
-}
-
 pub(crate) async fn unjoined_space_parents(
     core: &Core,
     client: &matrix_sdk::Client,
     room: &matrix_sdk::Room,
 ) -> Vec<crate::protocol::SpaceParentView> {
-    space_parents(core, room)
+    crate::space_parents::parents(core, room)
         .await
         .into_iter()
         .filter(|(parent, _)| {
@@ -308,7 +285,7 @@ pub(crate) async fn first_space_parent(
     {
         return Some(space);
     }
-    space_parents(core, room)
+    crate::space_parents::parents(core, room)
         .await
         .into_iter()
         .next()
@@ -339,7 +316,7 @@ impl Core {
         space_id: Option<OwnedRoomId>,
     ) -> Result<RoomCosmeticsView, RpcError> {
         let client = self.client().await?;
-        let room = client.get_room(room_id).ok_or(RpcError::UnknownRoom)?;
+        let room = client.get_room(room_id).ok_or(RpcCode::UnknownRoom)?;
         Ok(self.cosmetics_for(&client, &room, space_id).await)
     }
 
@@ -660,10 +637,7 @@ mod tests {
             (COLOR_EVENT, ALICE, json!({ "color": "red" })),
         ]);
 
-        assert_eq!(
-            resolve(&room, None),
-            [] as [crate::protocol::SenderCosmeticsView; 0]
-        );
+        assert_eq!(resolve(&room, None), Vec::<SenderCosmeticsView>::new());
     }
 
     #[test]
@@ -681,10 +655,7 @@ mod tests {
         assert!(room.apply(MEMBER_EVENT, ALICE, &renamed));
         assert!(!room.apply(MEMBER_EVENT, ALICE, &renamed));
         assert!(room.apply(MEMBER_EVENT, ALICE, &json!({ "membership": "leave" })));
-        assert_eq!(
-            resolve(&room, None),
-            [] as [crate::protocol::SenderCosmeticsView; 0]
-        );
+        assert_eq!(resolve(&room, None), Vec::<SenderCosmeticsView>::new());
     }
 
     #[test]
@@ -695,16 +666,13 @@ mod tests {
             ALICE,
             &json!({ "font": "Georgia" })
         ));
-        assert_eq!(
-            resolve(&room, None),
-            [] as [crate::protocol::SenderCosmeticsView; 0]
-        );
+        assert_eq!(resolve(&room, None), Vec::<SenderCosmeticsView>::new());
     }
 
     async fn joined(server: &MatrixMockServer, rooms: &[&RoomId]) -> matrix_sdk::Client {
         let client = server.client_builder().build().await;
         for room_id in rooms {
-            server.sync_joined_room(&client, room_id).await;
+            server.sync_joined_room(&client, *room_id).await;
         }
         client
     }
@@ -972,7 +940,7 @@ mod tests {
         let room = client.get_room(room_id).unwrap();
         assert_eq!(
             core.cosmetics_for(&client, &room, None).await.users,
-            [] as [crate::protocol::SenderCosmeticsView; 0]
+            Vec::<SenderCosmeticsView>::new()
         );
 
         server
@@ -1027,7 +995,7 @@ mod tests {
             core.cosmetics_for(&client, &room, Some(space_id.to_owned()))
                 .await
                 .users,
-            [] as [crate::protocol::SenderCosmeticsView; 0]
+            Vec::<SenderCosmeticsView>::new()
         );
 
         rename(&server, &client, room_id, &old, &new).await;

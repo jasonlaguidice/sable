@@ -43,6 +43,7 @@ import {
 } from './timeline-item-fixtures';
 import { senderColor } from './timeline-format';
 import { withRowFields } from './row-fixtures.js';
+import { hideContent, setRevealState } from '../messages/revealed-redactions.svelte.js';
 
 afterEach(resetTimelineItemTest);
 
@@ -555,6 +556,68 @@ test('a deleted message keeps its sender, its time and its menu', async () => {
   expect(document.querySelector('.message-actions')).not.toBeNull();
 });
 
+test('a moderator sees revealed content under the tombstone until it is hidden', async () => {
+  const deleted = withRowFields({
+    ...item(false),
+    content: { kind: 'redacted', reason: null, redacted_by: null },
+    shared_by: null,
+    redacted_on_ban: true,
+  });
+  render(TimelineItemHarness, {
+    props: {
+      core,
+      item: { item: deleted, collapsed: false, roomId: '!room:example.org', canRedactOthers: true },
+    },
+  });
+  const eventId = deleted.event_id ?? '';
+  setRevealState('!room:example.org', eventId, {
+    kind: 'shown',
+    content: {
+      kind: 'message',
+      body: 'spam',
+      html: 'spam',
+      msgtype: 'text',
+      edited: false,
+      jumbo: null,
+    },
+  });
+  await tick();
+
+  expect(document.querySelector('.redacted')?.textContent.trim()).toBe('Message deleted');
+  expect(screen.getByRole('button', { name: 'Hide content' })).toBeInTheDocument();
+  expect(
+    screen.getByRole('region', { name: 'Deleted content, shown only to you' })
+  ).toHaveTextContent('spam');
+
+  hideContent('!room:example.org', eventId);
+  await tick();
+  expect(document.querySelector('.revealed')).toBeNull();
+});
+
+test('a deleted message that cannot be shown says why next to its toggle', async () => {
+  const deleted = withRowFields({
+    ...item(false),
+    content: { kind: 'redacted', reason: null, redacted_by: null },
+    shared_by: null,
+    redacted_on_ban: true,
+  });
+  render(TimelineItemHarness, {
+    props: {
+      core,
+      item: { item: deleted, collapsed: false, roomId: '!room:example.org', canRedactOthers: true },
+    },
+  });
+  setRevealState('!room:example.org', deleted.event_id ?? '', {
+    kind: 'failed',
+    message: 'Your homeserver has already erased this message.',
+  });
+  await tick();
+
+  expect(screen.getByRole('status')).toHaveTextContent('already erased');
+  expect(screen.getByRole('button', { name: 'View content' })).toBeInTheDocument();
+  hideContent('!room:example.org', deleted.event_id ?? '');
+});
+
 test('a message the core sized as jumbo reads at that size', async () => {
   const html = '<img alt="rotate" height="32" src="mxc://example.org/rotate" title="rotate"> ';
   const emoteItem = withRowFields({
@@ -655,9 +718,12 @@ test('a message whose embeds were removed renders none, bundled or found', async
         theme_color: null,
         card: null,
         author_name: null,
+        post: null,
       },
     ],
     link_previews_removed: true,
+    shared_by: null,
+    redacted_on_ban: null,
   });
   const instance = render(TimelineItemHarness, {
     props: { core, item: { item: message, collapsed: false, encrypted: false } },
@@ -938,4 +1004,20 @@ test('shows the pin action for a merged-view item', async () => {
   expect(labels.some((label) => label.includes('Pin message'))).toBe(true);
 
   instance.unmount();
+});
+
+test('names who shared the key to a message from before the join', async () => {
+  render(TimelineItemHarness, {
+    props: {
+      core,
+      item: {
+        item: { ...item(false), shared_by: { user_id: '@alice:example.org', name: 'Alice' } },
+        collapsed: false,
+      },
+    },
+  });
+  await tick();
+
+  await user.click(screen.getByRole('button', { name: 'Shared by Alice' }));
+  expect(await screen.findByText(/Alice shared keys with you to unlock this message/)).toBeTruthy();
 });

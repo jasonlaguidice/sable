@@ -10,6 +10,7 @@ import { runtimeConfig } from '#lib/config/runtime-config.js';
 import { DEFAULT_APP_NAME } from '#lib/deployment/default-app-name.js';
 import favicon from '#lib/assets/favicon.png';
 import { alertCooling } from '#lib/features/notifications/alert-cooldown.js';
+import { isRingingCall, type PresentedAlertData } from '#lib/features/notifications/call-alert.js';
 import { notificationPermalink } from '#lib/features/notifications/notification-link.js';
 import {
   activeElsewhere,
@@ -46,6 +47,7 @@ import {
   settlePushActivation,
 } from '#lib/notifications/room-names.js';
 import { loadModel } from '#lib/model/model.js';
+import type { WorkerMessage } from '#lib/notifications/worker-message.js';
 import modelWasm from '#src/generated/wasm/sable_model_bg.wasm?url';
 import type { PushFetchView } from '#src/generated/protocol';
 import { reportWorkerError, watchWorkerOperation } from './telemetry.js';
@@ -188,7 +190,7 @@ async function acknowledge(validation: WebPushValidation): Promise<void> {
       type: 'sable:webpush-ack',
       appId: validation.app_id,
       ackToken: validation.ack_token,
-    });
+    } satisfies WorkerMessage);
   }
 }
 
@@ -276,7 +278,7 @@ async function handShares(): Promise<void> {
       serverUserId: share.serverUserId,
       text: share.text,
       files: share.files,
-    });
+    } satisfies WorkerMessage);
   }
 }
 
@@ -348,6 +350,10 @@ async function present(
     await record('ACTIVE_ELSEWHERE', trace);
     return;
   }
+  if (policy.inAppBanners && !showing.ring && !showing.invite && (await appVisible())) {
+    await record('IN_APP', trace);
+    return;
+  }
 
   const alertedAt = await alertedAtFor(showing.room_id, payload.user_id ?? undefined);
   const now = Date.now();
@@ -396,8 +402,21 @@ async function present(
     await showFallback();
     return;
   }
+  if (
+    'getNotifications' in worker.registration &&
+    (await worker.registration.getNotifications({ tag })).length > 0
+  ) {
+    await record('ALREADY_SHOWN', trace);
+    return;
+  }
   await worker.registration.showNotification(showing.title, options);
   await record('POSTED', trace);
+}
+
+/** A visible tab is syncing and alerts on its own, with a banner or a notification. */
+async function appVisible(): Promise<boolean> {
+  const windows = await worker.clients.matchAll({ type: 'window', includeUncontrolled: true });
+  return windows.some((client) => client.visibilityState === 'visible');
 }
 
 async function inUseElsewhere(userId: string | undefined): Promise<boolean> {
@@ -457,9 +476,10 @@ async function decryptInTab(
         clearTimeout(timer);
         settle(readPushFetch(event.data));
       };
-      client.postMessage({ type: 'sable:push-event', roomId, eventId, userId, serverUserId }, [
-        channel.port2,
-      ]);
+      client.postMessage(
+        { type: 'sable:push-event', roomId, eventId, userId, serverUserId } satisfies WorkerMessage,
+        [channel.port2]
+      );
     });
     if (answer !== null) return answer;
   }
@@ -470,10 +490,8 @@ async function closeRead(pushed: PushNotification): Promise<void> {
   if (!('getNotifications' in worker.registration)) return;
   const userId = pushed.user_id;
   for (const notification of await worker.registration.getNotifications()) {
-    const data = notification.data as
-      | { roomId?: unknown; userId?: unknown; call?: boolean; callExpiresAtMs?: number }
-      | undefined;
-    if (data?.call && (data.callExpiresAtMs ?? 0) > Date.now()) continue;
+    const data = notification.data as PresentedAlertData | undefined;
+    if (isRingingCall(data)) continue;
     if (pushed.room_id !== null && data?.roomId !== pushed.room_id) continue;
     if (userId !== null && typeof data?.userId === 'string' && data.userId !== userId) {
       continue;
@@ -494,10 +512,8 @@ async function reconcileRead(pushed: PushNotification): Promise<boolean> {
   const readRooms = new Set(read);
   let closed = false;
   for (const notification of notifications) {
-    const data = notification.data as
-      | { roomId?: unknown; userId?: unknown; call?: boolean; callExpiresAtMs?: number }
-      | undefined;
-    if (data?.call && (data.callExpiresAtMs ?? 0) > Date.now()) continue;
+    const data = notification.data as PresentedAlertData | undefined;
+    if (isRingingCall(data)) continue;
     if (data?.userId !== userId || typeof data.roomId !== 'string' || !readRooms.has(data.roomId)) {
       continue;
     }
@@ -572,7 +588,13 @@ async function callAction(
   const clients = await worker.clients.matchAll({ type: 'window', includeUncontrolled: true });
   const client = clients.at(0);
   if (client) {
-    client.postMessage({ type: 'sable:call-action', outcome, roomId, userId, eventId });
+    client.postMessage({
+      type: 'sable:call-action',
+      outcome,
+      roomId,
+      userId,
+      eventId,
+    } satisfies WorkerMessage);
     if (outcome === 'answer') await client.focus();
     return;
   }
@@ -590,7 +612,12 @@ async function inviteAction(
   const clients = await worker.clients.matchAll({ type: 'window', includeUncontrolled: true });
   const client = clients.at(0);
   if (client) {
-    client.postMessage({ type: 'sable:invite-action', outcome, roomId, userId });
+    client.postMessage({
+      type: 'sable:invite-action',
+      outcome,
+      roomId,
+      userId,
+    } satisfies WorkerMessage);
     if (outcome === 'accept') await client.focus();
     return;
   }
@@ -601,7 +628,10 @@ async function openInvites(userId: string | undefined): Promise<void> {
   const clients = await worker.clients.matchAll({ type: 'window', includeUncontrolled: true });
   const client = clients.at(0);
   if (client) {
-    client.postMessage({ type: 'sable:open-invites', userId });
+    client.postMessage({
+      type: 'sable:open-invites',
+      userId: userId ?? null,
+    } satisfies WorkerMessage);
     await client.focus();
     return;
   }
@@ -620,7 +650,14 @@ async function open(
 
   const client = clients.at(0);
   if (client) {
-    client.postMessage({ type: 'sable:open-room', roomId, userId, eventId });
+    if (roomId !== undefined) {
+      client.postMessage({
+        type: 'sable:open-room',
+        roomId,
+        userId: userId ?? null,
+        eventId: eventId ?? null,
+      } satisfies WorkerMessage);
+    }
     await client.focus();
     return;
   }
@@ -636,7 +673,8 @@ worker.addEventListener('pushsubscriptionchange', (event) => {
     watchWorkerOperation(
       'pushsubscriptionchange',
       worker.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
-        for (const client of clients) client.postMessage({ type: 'sable:push-resubscribe' });
+        for (const client of clients)
+          client.postMessage({ type: 'sable:push-resubscribe' } satisfies WorkerMessage);
       })
     )
   );

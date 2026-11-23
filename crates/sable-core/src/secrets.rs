@@ -67,6 +67,11 @@ fn read_id(id_file: &Path) -> Result<Option<String>, StoreError> {
     }
 }
 
+/// Forgetting one of two references to the same key loses it for the other.
+pub(crate) fn same_reference(first: &Path, second: &Path) -> Result<bool, StoreError> {
+    Ok(read_id(first)? == read_id(second)?)
+}
+
 /// The key's name lives in `id_file`, beside the data it protects, so two data directories never
 /// share a key. [`StoreError::KeyMissing`] means the reference outlived its key, as after a
 /// restore onto another device.
@@ -215,6 +220,8 @@ mod keyring {
     pub(super) struct Keyring {
         store: Arc<CredentialStore>,
         service: String,
+        #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "windows")))]
+        collection: Option<String>,
     }
 
     /// oo7 can lose a race and never answer, which would hang whatever waits on the key.
@@ -238,6 +245,18 @@ mod keyring {
     #[cfg(any(target_os = "ios", target_os = "macos", target_os = "windows"))]
     fn answered<T>(work: impl FnOnce() -> Result<T, StoreError>) -> Result<T, StoreError> {
         work()
+    }
+
+    /// `KWallet` serves its wallets without a `default` alias, where the store would write.
+    #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "windows")))]
+    fn collection_without_default_alias() -> Option<String> {
+        use secret_service::{EncryptionType, blocking::SecretService};
+
+        let service = SecretService::connect(EncryptionType::Plain).ok()?;
+        if service.get_default_collection().is_ok() {
+            return None;
+        }
+        service.get_any_collection().ok()?.get_label().ok()
     }
 
     fn unavailable(error: &Error) -> StoreError {
@@ -283,7 +302,11 @@ mod keyring {
                     let store: Arc<CredentialStore> =
                         zbus_secret_service_keyring_store::Store::new()
                             .map_err(|error| unavailable(&error))?;
-                    let keyring = Self { store, service };
+                    let keyring = Self {
+                        store,
+                        service,
+                        collection: collection_without_default_alias(),
+                    };
                     keyring.probe()?;
                     Ok(keyring)
                 })
@@ -312,8 +335,15 @@ mod keyring {
             // The notification service extension reads while the device is locked.
             #[cfg(target_os = "ios")]
             let modifiers = HashMap::from([("access-policy", "AfterFirstUnlockThisDeviceOnly")]);
-            #[cfg(not(target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             let modifiers = HashMap::new();
+            #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "windows")))]
+            let modifiers: HashMap<&str, &str> = self
+                .collection
+                .as_deref()
+                .map(|label| ("target", label))
+                .into_iter()
+                .collect();
             self.store
                 .build(&self.service, name, Some(&modifiers))
                 .map_err(failure)
@@ -387,6 +417,12 @@ impl SecretBackend for FileSecrets {
             Err(error) => Err(error.into()),
         }
     }
+}
+
+/// Stores keys in owner-only files under `directory/secrets`.
+#[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]
+pub fn install_file_secrets(directory: &Path) {
+    install(Box::new(FileSecrets(directory.join("secrets"))));
 }
 
 /// Falls back to owner-only files under `directory` when the OS has no usable keyring. The first

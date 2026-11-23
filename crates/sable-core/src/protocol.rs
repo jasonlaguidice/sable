@@ -8,6 +8,7 @@ pub use sable_model::emote_picker::{
     ImageSourcePackView, ImageUsageView, PackImageInfoView, PackImageView,
 };
 pub use sable_model::event_preview::ReplyFallbackView;
+pub use sable_model::html::PreviewEmote;
 pub use sable_model::markdown::{ComposerContent, ComposerMentions, ComposerPill};
 pub use sable_model::member_look::{FieldEdit, PronounView};
 pub use sable_model::notifications::NotificationModeView;
@@ -15,6 +16,7 @@ pub use sable_model::power_levels::{PowerLevelAction, PowerLevelLocation, RoomPo
 pub use sable_model::search_filter::{SearchAttachment, SearchFilter};
 pub use sable_model::sidebar::SidebarItemView;
 pub use sable_model::slash::{GestureView, MessageKind};
+pub use sable_model::space_graph::RoomSpacesView;
 pub use sable_model::spaces::{RoomJoinRuleView, SpaceChildEdge};
 use serde::{Deserialize, Serialize};
 
@@ -84,14 +86,12 @@ pub struct GalleryAttachmentView {
     pub spoiler: bool,
 }
 
-/// Stable serialized codes. Source chains, inputs and bodies stay native-side
-/// and are logged there, so nothing leaks across the wire. The last four words
-/// match the platform ports, so a core failure and a capability failure read
-/// alike.
-#[derive(Debug, Serialize)]
+/// Stable serialized codes. The last four words match the platform ports, so a
+/// core failure and a capability failure read alike.
+#[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "typegen", derive(specta::Type))]
 #[serde(tag = "code", rename_all = "snake_case")]
-pub enum RpcError {
+pub enum RpcCode {
     NotLoggedIn,
     UnknownSubscription,
     UnknownCall,
@@ -143,6 +143,10 @@ pub enum RpcError {
     Unsupported,
     /// Retryable: keep UI.
     Unavailable,
+    /// The server answered 404: asking again will not find it.
+    MediaNotFound,
+    /// The homeserver answered 404: asking again will not find it.
+    NotFound,
     /// The media's server keeps failing; asking again before this is pointless.
     MediaServerUnavailable {
         #[cfg_attr(feature = "typegen", specta(type = specta_typescript::Number))]
@@ -169,10 +173,58 @@ pub enum RpcError {
     },
     /// The homeserver advertises OAuth endpoints that cannot be reached.
     AuthProviderUnreachable,
-    /// Detail is in the core's log under `log_id`.
+    /// Also in the core's log under `log_id`.
     Failed {
         log_id: String,
     },
+}
+
+/// What a command rejects with. The UI acts on the code, the report is the
+/// detail of the error the code came from, for the console and Sentry.
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+pub struct RpcError {
+    #[serde(flatten)]
+    pub code: RpcCode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typegen", specta(optional))]
+    pub report: Option<Box<ErrorReportView>>,
+}
+
+impl From<RpcCode> for RpcError {
+    fn from(code: RpcCode) -> Self {
+        Self { code, report: None }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+pub struct ErrorReportView {
+    pub frames: Vec<ErrorFrameView>,
+    pub http: Option<HttpFailureView>,
+    /// The `tracing` spans the failure happened in, innermost first.
+    pub span_trace: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+pub struct ErrorFrameView {
+    pub message: String,
+    pub location: Option<String>,
+    /// The error's `Debug` output, which names the variant and its fields.
+    pub debug: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+pub struct HttpFailureView {
+    pub status: Option<u16>,
+    pub errcode: Option<String>,
+    pub message: Option<String>,
+    /// A body that was not a standard Matrix error.
+    pub body: Option<String>,
+    /// Without its query, which can carry tokens.
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
@@ -225,6 +277,18 @@ pub enum RegistrationResultView {
 #[cfg_attr(feature = "typegen", derive(specta::Type))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CoreEvent {
+    /// A failure the core logged under `log_id`, for whoever reports errors.
+    Failure {
+        log_id: String,
+        context: String,
+        report: Box<ErrorReportView>,
+    },
+    Rtc {
+        session_id: String,
+        purpose: RtcPurpose,
+        sender: bool,
+        signal: RtcSignal,
+    },
     AccountLockChanged {
         account_id: String,
         locked: bool,
@@ -291,6 +355,10 @@ pub enum CoreEvent {
         coverage: SearchCoverageView,
     },
 
+    SearchSharing {
+        sharing: SearchSharingView,
+    },
+
     Notification {
         notification: NotificationView,
     },
@@ -333,6 +401,11 @@ pub enum CoreEvent {
         room_id: OwnedRoomId,
     },
 
+    RoomRulesChanged {
+        #[cfg_attr(feature = "typegen", specta(type = String))]
+        room_id: OwnedRoomId,
+    },
+
     NicknamesChanged {
         #[cfg_attr(feature = "typegen", specta(type = Vec<String>))]
         user_ids: Vec<OwnedUserId>,
@@ -351,6 +424,8 @@ pub enum CoreEvent {
     MembersChanged {
         #[cfg_attr(feature = "typegen", specta(type = String))]
         room_id: OwnedRoomId,
+        /// The member as of this event. `None` asks for a full reload.
+        member: Option<MemberView>,
     },
 
     BotCommandsChanged {
@@ -441,13 +516,92 @@ pub enum CoreEvent {
     },
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "typegen", derive(specta::Type))]
 #[serde(rename_all = "snake_case")]
 pub enum PresenceView {
     Online,
     Offline,
     Unavailable,
+    Busy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+pub struct PresenceOverrideView {
+    pub state: Option<PresenceView>,
+    pub status_message: Option<String>,
+}
+
+/// A missing or unknown value is `forbid`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum PresenceHintView {
+    Suggest,
+    Forbid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum PresenceUserSharingView {
+    Allow,
+    Deny,
+}
+
+/// Without `m.presence.sharing` a supporting server shares with nobody.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+pub struct PresenceSharingView {
+    pub hint_event_type: String,
+    pub configured: bool,
+    pub share_locally: bool,
+    pub allowed_users: Vec<String>,
+    pub denied_users: Vec<String>,
+    pub allowed_rooms: Vec<String>,
+    pub denied_servers: Vec<String>,
+    pub prompted_users: Vec<String>,
+    pub prompted_rooms: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PresenceSharingEdit {
+    ShareLocally {
+        enabled: bool,
+    },
+    /// `None` drops the user from the map.
+    User {
+        #[cfg_attr(feature = "typegen", specta(type = String))]
+        user_id: OwnedUserId,
+        sharing: Option<PresenceUserSharingView>,
+    },
+    Room {
+        #[cfg_attr(feature = "typegen", specta(type = String))]
+        room_id: OwnedRoomId,
+        allowed: bool,
+    },
+    Server {
+        #[cfg_attr(feature = "typegen", specta(type = String))]
+        server: OwnedServerName,
+        denied: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PresencePromptView {
+    User {
+        #[cfg_attr(feature = "typegen", specta(type = String))]
+        user_id: OwnedUserId,
+    },
+    Room {
+        #[cfg_attr(feature = "typegen", specta(type = String))]
+        room_id: OwnedRoomId,
+    },
 }
 
 /// Mirrors `eyeball_im::VectorDiff`, which is not `Type` and whose `Vector<T>`
@@ -581,70 +735,125 @@ pub struct SearchMetricsView {
     pub average_request_ms: Option<u64>,
     #[cfg_attr(feature = "typegen", specta(type = Option<specta_typescript::Number>))]
     pub running_ms: Option<u64>,
-    pub backup: SearchBackupView,
+    pub sharing: SearchSharingView,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "typegen", derive(specta::Type))]
-#[serde(rename_all = "snake_case")]
-pub enum SearchBackupState {
-    #[default]
-    Off,
-    Scheduled,
-    WaitingForWifi,
-    Locked,
-    Working,
-    Idle,
-    LimitReached,
-    Refused,
-    Failed,
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RtcSignal {
+    Open,
+    Negotiate {
+        description: sable_frostbite::Description,
+    },
+    Candidate {
+        candidate: sable_frostbite::IceCandidate,
+    },
+    Close,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "typegen", derive(specta::Type))]
 #[serde(rename_all = "snake_case")]
-pub enum SearchBackupActivity {
-    Checking,
-    Preparing,
-    Downloading,
-    Importing,
-    Uploading,
-    Publishing,
-    Cleaning,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "typegen", derive(specta::Type))]
-pub struct SearchBackupProgress {
-    pub activity: SearchBackupActivity,
-    pub room: Option<String>,
-    #[cfg_attr(feature = "typegen", specta(type = specta_typescript::Number))]
-    pub parts_done: usize,
-    #[cfg_attr(feature = "typegen", specta(type = specta_typescript::Number))]
-    pub parts_total: usize,
-    #[cfg_attr(feature = "typegen", specta(type = specta_typescript::Number))]
-    pub transferred_bytes: u64,
-    #[cfg_attr(feature = "typegen", specta(type = Option<specta_typescript::Number>))]
-    pub total_bytes: Option<u64>,
+pub enum RtcPurpose {
+    SearchSharing,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "typegen", derive(specta::Type))]
-pub struct SearchBackupView {
-    pub state: SearchBackupState,
-    pub progress: Option<SearchBackupProgress>,
-    #[cfg_attr(feature = "typegen", specta(type = Option<specta_typescript::Number>))]
-    pub next_run_ms: Option<u64>,
+pub struct SearchSharingView {
+    pub state: SearchPeerState,
+    pub pause: Option<SearchPeerPause>,
+    pub outcome: Option<SearchPeerOutcome>,
+    pub peer: Option<SearchPeerDeviceView>,
+    /// Rooms copied by the current or last receiving attempt.
     #[cfg_attr(feature = "typegen", specta(type = specta_typescript::Number))]
-    pub failures: usize,
+    pub transferred_rooms: usize,
+    /// Total rooms to transfer during the current or last receiving attempt.
     #[cfg_attr(feature = "typegen", specta(type = specta_typescript::Number))]
-    pub published_bytes: u64,
+    pub total_rooms: usize,
+    pub last_copy: Option<SearchPeerCopyView>,
+    pub automatic: bool,
     #[cfg_attr(feature = "typegen", specta(type = specta_typescript::Number))]
-    pub limit_bytes: u64,
+    pub asked: usize,
+    pub candidates: Vec<SearchPeerCandidateView>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum SearchPeerState {
+    #[default]
+    Off,
+    Idle,
+    Discovering,
+    /// The device with the most history is busy with another copy.
+    Waiting,
+    Connecting,
+    Receiving,
+    Sending,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum SearchPeerPause {
+    Offline,
+    Metered,
+    Background,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum SearchPeerOutcome {
+    Completed,
+    NoDevices,
+    NoAnswer,
+    NothingToCopy,
+    Failed,
+    Interrupted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+pub struct SearchPeerDeviceView {
+    pub device_id: String,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+pub struct SearchPeerCopyView {
+    pub device_id: String,
+    pub name: Option<String>,
     #[cfg_attr(feature = "typegen", specta(type = specta_typescript::Number))]
-    pub rooms_published: usize,
+    pub at_ms: u64,
     #[cfg_attr(feature = "typegen", specta(type = specta_typescript::Number))]
-    pub rooms_imported: usize,
+    pub rooms: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+pub struct SearchPeerCandidateView {
+    pub device_id: String,
+    pub name: Option<String>,
+    #[cfg_attr(feature = "typegen", specta(type = specta_typescript::Number))]
+    pub documents: u64,
+    #[cfg_attr(feature = "typegen", specta(type = specta_typescript::Number))]
+    pub complete_rooms: u64,
+    pub status: SearchPeerCandidateStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum SearchPeerCandidateStatus {
+    Waiting,
+    Busy,
+    Trying,
+    Failed,
+    Done,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -780,6 +989,8 @@ pub struct RoomListItemView {
     pub supports_knock_restricted: bool,
     /// Already sorted by `order`, then the child event's age.
     pub space_children: Vec<SpaceChildEdge>,
+    /// The network a bridge relays this room from, per its `m.bridge` state.
+    pub bridge: Option<BridgeView>,
     pub unread: u32,
     pub notifying: u32,
     pub highlight: u32,
@@ -788,6 +999,14 @@ pub struct RoomListItemView {
     /// The counts above under the room's mode.
     pub counts: RoomUnreadView,
     pub latest_event: Option<LatestEventView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+pub struct BridgeView {
+    /// `protocol.displayname`, or `protocol.id` when the bridge gives no name.
+    pub network: String,
+    pub avatar_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -906,7 +1125,7 @@ pub struct RoomBadgeView {
     pub counts: RoomUnreadView,
 }
 
-/// Changed sections only. `badges` and `quiet_rooms` are whole when present.
+/// Changed sections only. `badges`, `quiet_rooms` and `room_spaces` are whole when present.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "typegen", derive(specta::Type))]
 pub struct RoomSectionsUpdate {
@@ -915,6 +1134,8 @@ pub struct RoomSectionsUpdate {
     pub badges: Option<Vec<RoomBadgeView>>,
     #[cfg_attr(feature = "typegen", specta(type = Option<Vec<String>>))]
     pub quiet_rooms: Option<Vec<OwnedRoomId>>,
+    pub app_badge: Option<u32>,
+    pub room_spaces: Option<Vec<RoomSpacesView>>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -1344,6 +1565,19 @@ pub struct TimelineItemView {
     pub forwarded: Option<ForwardedView>,
     pub forum_title: Option<String>,
     pub shield: Option<MessageShieldView>,
+    /// MSC4268: who sent the key bundle this message was decrypted with.
+    pub shared_by: Option<SharedByView>,
+    /// MSC4293: shown as deleted because its sender was banned or kicked with
+    /// `redact_events`. The content is still held locally.
+    pub redacted_on_ban: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+pub struct SharedByView {
+    #[cfg_attr(feature = "typegen", specta(type = String))]
+    pub user_id: OwnedUserId,
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -1471,6 +1705,76 @@ pub struct UrlPreviewView {
     pub theme_color: Option<String>,
     pub card: Option<String>,
     pub author_name: Option<String>,
+    #[serde(default)]
+    pub post: Option<PostView>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+pub struct PostView {
+    pub url: Option<String>,
+    pub author: PostAuthorView,
+    pub text: Option<String>,
+    #[cfg_attr(feature = "typegen", specta(type = Option<specta_typescript::Number>))]
+    pub created_at: Option<u64>,
+    pub media: Vec<PostMediaView>,
+    pub stats: Option<PostStatsView>,
+    pub sensitivity: Option<PostSensitivityView>,
+    pub sensitivity_reason: Option<String>,
+    pub quote: Option<Box<PostView>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum PostSensitivityView {
+    Graphic,
+    Inappropriate,
+    Spoiler,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+pub struct PostAuthorView {
+    pub name: Option<String>,
+    pub handle: Option<String>,
+    pub avatar: Option<String>,
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum PostMediaKindView {
+    Image,
+    Video,
+    Gif,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+pub struct PostMediaView {
+    pub kind: PostMediaKindView,
+    /// `None` for a bundled video, which plays by fetching the link again.
+    pub source: Option<String>,
+    pub poster: Option<String>,
+    pub mime: Option<String>,
+    #[cfg_attr(feature = "typegen", specta(type = Option<specta_typescript::Number>))]
+    pub width: Option<u64>,
+    #[cfg_attr(feature = "typegen", specta(type = Option<specta_typescript::Number>))]
+    pub height: Option<u64>,
+    pub alt: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+pub struct PostStatsView {
+    #[cfg_attr(feature = "typegen", specta(type = Option<specta_typescript::Number>))]
+    pub replies: Option<u64>,
+    #[cfg_attr(feature = "typegen", specta(type = Option<specta_typescript::Number>))]
+    pub reposts: Option<u64>,
+    #[cfg_attr(feature = "typegen", specta(type = Option<specta_typescript::Number>))]
+    pub likes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1482,6 +1786,8 @@ pub struct UrlPreviewVideoView {
     pub width: Option<u64>,
     #[cfg_attr(feature = "typegen", specta(type = Option<specta_typescript::Number>))]
     pub height: Option<u64>,
+    #[serde(default)]
+    pub gif: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1631,6 +1937,8 @@ pub struct AttachmentInfoView {
     #[serde(default)]
     pub voice: bool,
     pub audio_metadata: Option<AudioMetadataView>,
+    /// The sender's choice to play a video as a GIF. Unset, the core decides from the file.
+    pub gif: Option<bool>,
 }
 
 /// MSC4144 per-message profile, letting one account send under several
@@ -1734,6 +2042,7 @@ pub struct PersonaCatalogView {
     pub personas: Vec<PersonaView>,
     pub account: Option<PersonaSelectionView>,
     pub rooms: std::collections::BTreeMap<String, PersonaSelectionView>,
+    pub account_rooms: Vec<String>,
     pub disabled_rooms: Vec<String>,
 }
 
@@ -1751,6 +2060,28 @@ pub struct ReplyView {
     pub body: Option<String>,
     /// Set instead of `body` when the replied-to event has none to show.
     pub fallback: Option<ReplyFallbackView>,
+    pub emotes: Vec<PreviewEmote>,
+}
+
+/// What the homeserver still holds of a redacted event (MSC2815).
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UnredactedEventView {
+    Content {
+        #[cfg_attr(feature = "typegen", specta(type = TimelineItemContentView))]
+        content: Box<TimelineItemContentView>,
+    },
+    /// Encrypted, and this device has no key for it.
+    Undecryptable,
+    /// Erased from the server's database. `content_keep_ms` is how long that
+    /// server keeps redacted content, when it says.
+    Deleted {
+        #[cfg_attr(feature = "typegen", specta(type = Option<specta_typescript::Number>))]
+        content_keep_ms: Option<u64>,
+    },
+    /// The server only ever saw the event already redacted.
+    NotReceived,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2090,6 +2421,9 @@ pub enum StateChangeView {
     CallMembership {
         joined: bool,
     },
+    RoomRules {
+        removed: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2337,6 +2671,9 @@ pub enum ShareHistoryView {
     Unencrypted,
     NoCrossSigning,
     HistoryNotShared,
+    NotInvited,
+    NoVerifiedDevices,
+    NothingToShare,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2451,6 +2788,13 @@ pub struct NotificationView {
     pub body: String,
     pub mention: bool,
     pub noisy: Option<bool>,
+}
+
+impl NotificationView {
+    #[must_use]
+    pub const fn wants_banner(&self) -> bool {
+        self.event_id.is_some() && (self.mention || self.is_direct)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2804,6 +3148,29 @@ pub struct AbbreviationView {
     pub definition: String,
     #[serde(default)]
     pub cased: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+pub struct RoomRulesView {
+    /// The room whose rules these are, which differs from the room asked
+    /// about when it delegates. Acceptance is recorded there.
+    #[cfg_attr(feature = "typegen", specta(type = String))]
+    pub source_room_id: OwnedRoomId,
+    pub html: String,
+    #[cfg_attr(feature = "typegen", specta(type = specta_typescript::Number))]
+    pub version: i64,
+    pub require_acceptance: bool,
+    pub accepted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+pub struct RoomRulesSettingsView {
+    pub html: String,
+    pub require_acceptance: bool,
+    #[cfg_attr(feature = "typegen", specta(type = Option<String>))]
+    pub delegate_to: Option<OwnedRoomId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

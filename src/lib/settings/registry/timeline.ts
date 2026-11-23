@@ -10,10 +10,13 @@ import GlobeIcon from 'phosphor-svelte/lib/GlobeIcon';
 import HandSwipeLeftIcon from 'phosphor-svelte/lib/HandSwipeLeftIcon';
 import HeartIcon from 'phosphor-svelte/lib/HeartIcon';
 import LayoutIcon from 'phosphor-svelte/lib/LayoutIcon';
+import LockSimpleIcon from 'phosphor-svelte/lib/LockSimpleIcon';
 import DatabaseIcon from 'phosphor-svelte/lib/DatabaseIcon';
 import MagnifyingGlassIcon from 'phosphor-svelte/lib/MagnifyingGlassIcon';
 import MegaphoneIcon from 'phosphor-svelte/lib/MegaphoneIcon';
+import PaperPlaneTiltIcon from 'phosphor-svelte/lib/PaperPlaneTiltIcon';
 import QuotesIcon from 'phosphor-svelte/lib/QuotesIcon';
+import ShieldIcon from 'phosphor-svelte/lib/ShieldIcon';
 import SmileyIcon from 'phosphor-svelte/lib/SmileyIcon';
 import TextAaIcon from 'phosphor-svelte/lib/TextAaIcon';
 import TextAlignLeftIcon from 'phosphor-svelte/lib/TextAlignLeftIcon';
@@ -29,11 +32,10 @@ import {
   SEARCH_BATCH_SIZES,
   SEARCH_CRAWL_PAUSES,
   SEARCH_FLUSH_INTERVALS,
-  SEARCH_BACKUP_LIMITS,
   SEARCH_INDEX_LIMITS,
   SEARCH_MAX_EVENTS,
   SEARCH_TRICKLE_PAUSES,
-} from '../preferences.svelte';
+} from '../definitions';
 import type { SettingsCategory } from '../registry';
 
 export const timelineCategory: SettingsCategory = {
@@ -132,30 +134,17 @@ export const timelineCategory: SettingsCategory = {
       section: 'message-search',
       icon: DatabaseIcon,
       name: 'settings.searchUnmeteredOnly',
+      description: 'settings.searchUnmeteredOnlyHint',
       type: 'boolean',
-      gatedBy: 'searchCrawler',
       supported: isNativeMobile,
     },
     {
-      key: 'searchBackup',
+      key: 'searchSharing',
       section: 'message-search',
       icon: DatabaseIcon,
-      name: 'settings.searchBackup',
-      description: 'settings.searchBackupHint',
+      name: 'settings.searchSharing',
+      description: 'settings.searchSharingHint',
       type: 'boolean',
-    },
-    {
-      key: 'searchBackupLimit',
-      section: 'message-search',
-      icon: DatabaseIcon,
-      name: 'settings.searchBackupLimit',
-      type: 'select',
-      gatedBy: 'searchBackup',
-      options: SEARCH_BACKUP_LIMITS.map((limit) => ({
-        value: limit,
-        label: `${limit} MiB`,
-        literal: true,
-      })),
     },
     {
       key: 'serverSearch',
@@ -270,6 +259,14 @@ export const timelineCategory: SettingsCategory = {
       type: 'boolean',
     },
     {
+      key: 'jumpToLatestOnSend',
+      section: 'messages',
+      icon: PaperPlaneTiltIcon,
+      name: 'settings.jumpToLatestOnSend',
+      description: 'settings.jumpToLatestOnSendHint',
+      type: 'boolean',
+    },
+    {
       key: 'timelineEmoteSize',
       section: 'messages',
       icon: SmileyIcon,
@@ -355,6 +352,14 @@ export const timelineCategory: SettingsCategory = {
       type: 'boolean',
     },
     {
+      key: 'hideMessageShields',
+      section: 'messages',
+      icon: ShieldIcon,
+      name: 'settings.hideMessageShields',
+      description: 'settings.hideMessageShieldsHint',
+      type: 'boolean',
+    },
+    {
       key: 'hour24Clock',
       section: 'time-date',
       icon: ClockIcon,
@@ -421,6 +426,14 @@ export const timelineCategory: SettingsCategory = {
       section: 'room-events',
       icon: TextAlignLeftIcon,
       name: 'settings.hideTopicChanges',
+      type: 'boolean',
+    },
+    {
+      key: 'hideSentBeforeJoined',
+      section: 'room-events',
+      icon: LockSimpleIcon,
+      name: 'settings.hideSentBeforeJoined',
+      description: 'settings.hideSentBeforeJoinedHint',
       type: 'boolean',
     },
     {

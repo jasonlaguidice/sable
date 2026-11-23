@@ -5,10 +5,15 @@ on:
     - cron: '0 8 * * *'
   push:
     tags: ['v*']
+  # Dispatches name the tag or commit a build is made from.
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build and attach bundles to (e.g. v1.2.3). Empty builds a nightly from HEAD.'
+        description: 'Release tag to build and attach bundles to (e.g. v1.2.3). Empty builds a nightly.'
+        required: false
+        type: string
+      sha:
+        description: 'main commit a nightly builds. Empty builds HEAD.'
         required: false
         type: string
       only:
@@ -32,7 +37,7 @@ jobs:
   # GitHub, so setup-release creates the release that carries the bundles.
   setup-release:
     name: Resolve release target
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     permissions:
       contents: write
@@ -42,18 +47,34 @@ jobs:
       ref: ${{ steps.meta.outputs.ref }}
       nightly: ${{ steps.meta.outputs.nightly }}
       skip: ${{ steps.gate.outputs.skip }}
+      sha: ${{ steps.meta.outputs.sha }}
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
+      # The push mirror from Forgejo can trail the dispatch.
+      - name: Wait for the commit to reach GitHub
+        if: ${{ inputs.sha != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          for _ in $(seq 40); do
+            gh api "repos/$GITHUB_REPOSITORY/commits/$SHA" --silent && exit 0
+            sleep 15
+          done
+          echo "::error::$SHA never reached GitHub." >&2
+          exit 1
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.sha }}
           persist-credentials: false
       - name: Resolve release meta
         id: meta
         uses: ./.github/actions/resolve-release-meta
         with:
           input-tag: ${{ inputs.tag }}
+          git-sha: ${{ inputs.sha }}
       # A scheduled run with nothing new since the last nightly would rebuild
       # the same commit, so skip once the newest nightly release already
       # targets this commit. The release list is paginated in descending
@@ -100,7 +121,7 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
           VERSION: ${{ steps.meta.outputs.version }}
           NIGHTLY: ${{ steps.meta.outputs.nightly }}
-          SHA: ${{ github.sha }}
+          SHA: ${{ steps.meta.outputs.sha }}
         run: |
           if [ "$NIGHTLY" != 'true' ]; then
             node scripts/ci/github-release.mjs ensure \
@@ -120,7 +141,7 @@ jobs:
     name: Build web assets
     needs: setup-release
     if: ${{ needs.setup-release.outputs.skip != 'true' }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     permissions:
       contents: write
@@ -333,7 +354,7 @@ jobs:
     env:
       VERSION: ${{ needs.setup-release.outputs.version }}
       TAG: ${{ needs.setup-release.outputs.tag }}
-      SHA: ${{ github.sha }}
+      SHA: ${{ needs.setup-release.outputs.sha }}
       # The update feed baked into the app, and where the installers and
       # manifests are published.
       VITE_SABLE_UPDATE_BASE_URL: ${{ vars.B2_PUBLIC_URL }}
@@ -369,17 +390,28 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y build-essential libclang-dev libpipewire-0.3-dev pkg-config rpm
+          # The Electron binary links these even under ELECTRON_RUN_AS_NODE.
+          sudo apt-get install --no-install-recommends -y libnss3 libgtk-3-0 libgbm1 libasound2t64
       - name: Set up app
         uses: ./.github/actions/setup
         with:
           rust: 'true'
-          rust-cache-key: electron-${{ runner.os }}
+          rust-cache-key: electron-${{ runner.os }}-${{ runner.arch }}
           install-mise-tools: 'false'
       - name: Package
         shell: bash
         env:
           PLATFORM: ${{ matrix.platform }}
         run: pnpm --dir electron package "$PLATFORM"
+      - name: Upload native addon symbols
+        if: ${{ runner.os == 'Linux' }}
+        run: node scripts/ci/upload-sentry-symbols.mjs electron/dist
+      - name: Verify native core shutdown
+        if: ${{ runner.os == 'Linux' }}
+        run: SABLE_NODE_ADDON="$PWD/electron/dist/sable_node.node" node --test crates/sable-node/tests/native-lifecycle.mjs
+      - name: Verify native core shutdown in Electron
+        if: ${{ runner.os == 'Linux' }}
+        run: ELECTRON_RUN_AS_NODE=1 SABLE_NODE_ADDON="$PWD/electron/dist/sable_node.node" pnpm --dir electron exec electron --test "$PWD/crates/sable-node/tests/native-lifecycle.mjs"
       - name: Publish Electron bundles and update metadata
         shell: bash
         run: node electron/publish-updates.mjs

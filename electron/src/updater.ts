@@ -1,9 +1,20 @@
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
 import { app, ipcMain, type WebFrameMain } from 'electron';
 import { autoUpdater, type UpdateInfo } from 'electron-updater';
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+
+import { installMethod } from './install-method';
 
 type IsAppFrame = (frame: WebFrameMain | null | undefined) => boolean;
+type WatchFlatpakUpdates = (notify: () => void) => void;
+
+const watchFlatpakUpdates: WatchFlatpakUpdates = (notify) => {
+  const native = createRequire(join(__dirname, 'main.cjs'))(join(__dirname, 'sable_node.node')) as {
+    watchFlatpakUpdates(notify: (commit: string) => void): void;
+  };
+  native.watchFlatpakUpdates(notify);
+};
 
 function notesOf({ releaseNotes }: UpdateInfo): string | undefined {
   if (typeof releaseNotes === 'string') return releaseNotes;
@@ -29,15 +40,18 @@ function feedManifest(channel: keyof typeof FEEDS): string {
   return `${FEEDS[channel]}/${feedChannel(channel)}-linux.yml`;
 }
 
+const { autoUpdate } = JSON.parse(readFileSync(join(app.getAppPath(), 'package.json'), 'utf8')) as {
+  autoUpdate?: boolean;
+};
+
 export function supportsAutoUpdate(): boolean {
   return (
     app.isPackaged &&
     __SABLE_UPDATE_BASE_URL__ !== '' &&
+    autoUpdate !== false &&
     !process.mas &&
-    !process.env.FLATPAK_ID &&
-    (process.platform !== 'linux' ||
-      Boolean(process.env.APPIMAGE) ||
-      existsSync(join(process.resourcesPath, 'app-update.yml')))
+    installMethod() !== 'flatpak' &&
+    (process.platform !== 'linux' || installMethod() === 'appimage')
   );
 }
 
@@ -54,8 +68,20 @@ export function setUpdateChannel(channel: keyof typeof FEEDS): void {
   autoUpdater.allowDowngrade = channel !== builtChannel;
 }
 
-export function registerUpdater(isAppFrame: IsAppFrame): void {
+export function registerUpdater(
+  isAppFrame: IsAppFrame,
+  watchFlatpak: WatchFlatpakUpdates = watchFlatpakUpdates
+): void {
   const enabled = supportsAutoUpdate();
+  // Flathub and the nightly Flatpak repo publish after the release feed.
+  let flatpakUpdate = installMethod() !== 'flatpak';
+  // A distribution's repository publishes after the release feed too.
+  const distribution = installMethod() === 'distribution';
+  if (!flatpakUpdate && app.isPackaged) {
+    watchFlatpak(() => {
+      flatpakUpdate = true;
+    });
+  }
   autoUpdater.autoDownload = false;
   autoUpdater.autoInstallOnAppQuit = false;
 
@@ -67,7 +93,8 @@ export function registerUpdater(isAppFrame: IsAppFrame): void {
   });
 
   ipcMain.handle('sable-update-latest-version', async (event) => {
-    if (enabled || !app.isPackaged || !isAppFrame(event.senderFrame)) return null;
+    if (enabled || !app.isPackaged || !flatpakUpdate || distribution) return null;
+    if (!isAppFrame(event.senderFrame)) return null;
     const feed = `${bucket()}/${feedManifest(builtChannel)}`;
     const response = await fetch(feed, { cache: 'no-store' });
     if (!response.ok) throw new Error(`Update feed request failed: ${String(response.status)}`);
@@ -89,6 +116,6 @@ export function registerUpdater(isAppFrame: IsAppFrame): void {
   });
 
   ipcMain.handle('sable-update-install', (event) => {
-    if (enabled && isAppFrame(event.senderFrame)) autoUpdater.quitAndInstall();
+    if (enabled && isAppFrame(event.senderFrame)) autoUpdater.quitAndInstall(true, true);
   });
 }

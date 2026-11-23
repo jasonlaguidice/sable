@@ -2,23 +2,14 @@ import { afterEach, expect, test, vi } from 'vitest';
 
 import type { MemberView } from '#src/generated/protocol';
 
+import { memberView } from '#lib/test-support/room-views.js';
+
 import { MEMBER_RETRY_DELAYS_MS, RoomMemberLoader } from './room-members.svelte';
 
 afterEach(() => vi.useRealTimers());
 
 function member(userId: string, displayName: string | null = null): MemberView {
-  return {
-    user_id: userId,
-    display_name: displayName,
-    real_name: displayName,
-    real_avatar_url: null,
-    avatar_url: null,
-    power_level: 0,
-    membership: 'join',
-    member_ts: null,
-    kicked: false,
-    service: false,
-  };
+  return memberView({ user_id: userId, display_name: displayName, real_name: displayName });
 }
 
 function deferred<T>() {
@@ -155,4 +146,19 @@ test('a power level change patches the loaded members', async () => {
 
   loader.setPowerLevel('!room:example.org', '@a:b', 50);
   expect(loader.members.map((entry) => entry.power_level)).toEqual([50, 0]);
+});
+
+test('an upsert replaces a known member and appends a new one', async () => {
+  const loader = new RoomMemberLoader();
+  await loader.load('!room:example.org', () => Promise.resolve([member('@a:b'), member('@c:d')]));
+  loader.upsert('!other:example.org', member('@a:b', 'Elsewhere'));
+  expect(loader.members.map((entry) => entry.display_name)).toEqual([null, null]);
+
+  loader.upsert('!room:example.org', member('@a:b', 'Renamed'));
+  loader.upsert('!room:example.org', member('@e:f', 'Joined'));
+  expect(loader.members.map((entry) => [entry.user_id, entry.display_name])).toEqual([
+    ['@a:b', 'Renamed'],
+    ['@c:d', null],
+    ['@e:f', 'Joined'],
+  ]);
 });

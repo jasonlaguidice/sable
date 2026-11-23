@@ -30,6 +30,7 @@ Object.assign(core.rpc.messages, {
       theme_color: null,
       card: null,
       author_name: null,
+      post: null,
     })
   ),
 });
@@ -93,6 +94,8 @@ export function item(emote: boolean): TimelineItemView {
     per_message_profile: null,
     bundled_link_previews: [],
     link_previews_removed: null,
+    shared_by: null,
+    redacted_on_ban: null,
     mention: 'none',
     forwarded: null,
     forum_title: null,
@@ -153,6 +156,7 @@ export function replyItem(
       sender_name: 'Bob',
       body,
       fallback: null,
+      emotes: [],
     },
   };
 }

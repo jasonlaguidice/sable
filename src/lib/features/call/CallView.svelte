@@ -13,6 +13,8 @@
   import UsersIcon from 'phosphor-svelte/lib/UsersIcon';
   import WarningCircleIcon from 'phosphor-svelte/lib/WarningCircleIcon';
   import { onDestroy, onMount } from 'svelte';
+  import { goto } from '$app/navigation';
+  import { resolve } from '$app/paths';
   import type { MemberView } from '#src/generated/protocol';
 
   import { memberIdentity, type MemberIdentity } from '#lib/features/room/members/members.js';
@@ -42,6 +44,7 @@
     type CallTile,
   } from './call-layout';
   import type { CallSession } from './call-session.svelte.js';
+  import { collectCallSnapshot, holdCallSnapshot } from './call-snapshot';
   import { callFailureKey, callStatusKey } from './call-status';
   import { callFullscreen } from './call-fullscreen.svelte.js';
 
@@ -65,6 +68,8 @@
       })
     )
   );
+
+  let backendUnreachable = $derived((session.transport.unreachableBackends?.length ?? 0) > 0);
 
   let byIdentity = $derived(
     new Map(session.members.map((member) => [member.identity, member.user_id]))
@@ -133,6 +138,7 @@
   );
 
   let noticeHeight = $state(0);
+  let dockHeight = $state(0);
   let mediaWidth = $state(0);
   let mediaHeight = $state(0);
   let aspect = $derived(mediaWidth > 0 && mediaWidth < NARROW_STAGE_PX ? 1 : 16 / 9);
@@ -207,6 +213,12 @@
   function openCallSettings(event: MouseEvent): void {
     fullscreen.exit();
     onOpenSettings?.(event);
+  }
+
+  async function reportProblem(): Promise<void> {
+    holdCallSnapshot(await collectCallSnapshot(session));
+    fullscreen.exit();
+    await goto(resolve('bugreport'));
   }
 
   onDestroy(() => clearTimeout(idleTimer));
@@ -314,7 +326,7 @@
   </header>
 
   {#if !failed}
-    <div class="dock chrome">
+    <div class="dock chrome" bind:clientHeight={dockHeight}>
       <CallControls
         microphoneEnabled={session.microphoneEnabled && !session.deafened}
         pushToTalk={session.inputMode === 'push-to-talk'}
@@ -336,6 +348,7 @@
         audioRoutes={session.audioRoutes}
         audioInputs={session.audioInputs}
         onOpenSettings={onOpenSettings ? openCallSettings : undefined}
+        onReportProblem={() => void reportProblem()}
       />
       {#if busy}
         <p class="securing">{i18n.t('call.controlsLocked')}</p>
@@ -347,11 +360,21 @@
     {#if session.desktopShortcutStatus === 'error'}
       <Alert variant="warning" class="notice">
         <p>{i18n.t('call.desktopShortcutsUnavailable')}</p>
+        <div class="notice-actions">
+          <Button variant="ghost" onclick={() => (session.desktopShortcutStatus = 'inactive')}>
+            {i18n.t('common.dismiss')}
+          </Button>
+        </div>
       </Alert>
     {/if}
     {#if session.listenOnly}
       <Alert variant="warning" class="notice">
         <p>{i18n.t('call.listenOnly')}</p>
+      </Alert>
+    {/if}
+    {#if backendUnreachable}
+      <Alert variant="warning" class="notice">
+        <p>{i18n.t('call.backendUnreachable')}</p>
       </Alert>
     {/if}
     {#if session.deviceError}
@@ -386,16 +409,27 @@
   <div
     class={[
       'media',
-      { 'with-notice': session.deviceError !== null || session.listenOnly, locked: busy },
+      {
+        'with-notice':
+          session.deviceError !== null ||
+          session.desktopShortcutStatus === 'error' ||
+          session.listenOnly ||
+          backendUnreachable,
+        locked: busy,
+      },
     ]}
     style:--tile-aspect={aspect}
     style:--notice-height="{noticeHeight}px"
+    style:--dock-height="{dockHeight}px"
   >
     {#if session.failure}
       {@const failure = session.failure}
       <div class="failed" role="alert">
         <EmptyState title={i18n.t('call.failed')} description={i18n.t(callFailureKey(failure))}>
           {#snippet actions()}
+            <Button variant="ghost" onclick={() => void reportProblem()}>
+              {i18n.t('call.reportProblem')}
+            </Button>
             <Button variant="secondary" onclick={() => session.clearFailure()}>
               {i18n.t('call.leave')}
             </Button>
@@ -662,9 +696,12 @@
     flex: 1;
     min-height: 0;
     padding: calc(var(--space-200) + var(--control-height-300) + var(--space-200)) var(--space-300)
-      calc(
-        var(--control-height-500) + var(--space-150) * 2 + var(--border-width) * 2 +
-          var(--space-300) * 2
+      max(
+        var(--dock-height),
+        calc(
+          var(--control-height-500) + var(--space-150) * 2 + var(--border-width) * 2 +
+            var(--space-300) * 2
+        )
       );
   }
 
@@ -675,10 +712,21 @@
   }
 
   .media.locked {
-    padding-block-end: calc(
-      var(--control-height-500) + var(--space-150) * 3 + var(--border-width) * 2 +
-        var(--space-300) * 2 + var(--space-500)
+    padding-block-end: max(
+      var(--dock-height),
+      calc(
+        var(--control-height-500) + var(--space-150) * 3 + var(--border-width) * 2 +
+          var(--space-300) * 2 + var(--space-500)
+      )
     );
+  }
+
+  .resting .media {
+    padding-block-end: var(--space-300);
+  }
+
+  .resting .media:not(.with-notice) {
+    padding-block-start: var(--space-300);
   }
 
   .failed {

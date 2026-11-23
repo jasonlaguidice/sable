@@ -15,28 +15,39 @@ import type {
   CallTransportCapabilities,
   CallTransportState,
 } from './call-transport';
-import { decodeCallKey, idleTransportState, ignoreError, ScreenAudioError } from './call-transport';
+import {
+  decodeCallKey,
+  idleTransportState,
+  ignoreError,
+  ScreenAudioError,
+  NativeCallFailure,
+  TransportDisconnectError,
+} from './call-transport';
 import { acquireCallOwner, type CallOwnerLease } from './call-owner';
 import type { LivekitTransport } from './livekit-transport';
 import { createNativeTransport } from './native-transport';
-import { hasNativeCalls } from '#lib/platform/calls.js';
+import { hasNativeCalls, nativeCallOwnsAudio, setNativeCallAudio } from '#lib/platform/calls.js';
+import { LocalNetworkBlockedError, withLocalNetworkAccess } from '#lib/platform/local-network.js';
 import { commandErrorCode } from './command-error';
 import { CallTelemetry } from './call-telemetry';
-import { recordCallDebug } from './call-debug.svelte.js';
+import { recordCallDebug, type CallDebug } from './call-debug.svelte.js';
 import { cameraVisible, screenShareVisible, type CallPin } from './call-layout';
 import { participantKeys } from './participant-keys';
-import {
-  preferences,
-  setPreference,
-  type CallInputMode,
-} from '#lib/settings/preferences.svelte.js';
+import { preferences, setPreference } from '#lib/settings/preferences.svelte.js';
+import { type CallInputMode } from '#lib/settings/definitions.js';
 import { DEVICE_PREFERENCE } from './devices';
 import type { CallBackendGrant, CallRemoteVideoOverlay, CallVideoOverlay } from './call-transport';
-import { playSound } from '../notifications/sound';
+import { playSound, releaseNotificationAudio } from '../notifications/sound';
 
 export type CallLifecycle = 'idle' | 'joining' | 'connecting' | 'active' | 'leaving' | 'failed';
 
-export type CallFailure = 'busy' | 'no-focus' | 'e2ee-unsupported' | 'e2ee-failed' | 'setup-failed';
+export type CallFailure =
+  | 'busy'
+  | 'no-focus'
+  | 'e2ee-unsupported'
+  | 'e2ee-failed'
+  | 'local-network-blocked'
+  | 'setup-failed';
 
 export type CallMedia = { microphone: boolean; camera: boolean };
 
@@ -165,6 +176,7 @@ export class CallSession {
     | { revision: number; publisherId: string; backends: CallBackendGrant[] }
     | undefined;
   #transportConnection: CallTransportState['connection'] | undefined;
+  #transportErrorCode: string | undefined;
   #teardownPromise: Promise<void> | undefined;
   #attemptGeneration = 0;
   #backendEnded = false;
@@ -261,6 +273,7 @@ export class CallSession {
     const telemetry = new CallTelemetry({
       'call.microphone_requested': media.microphone,
       'call.camera_requested': media.camera,
+      'call.native_expected': hasNativeCalls(),
     });
     this.#telemetry = telemetry;
     this.roomId = roomId;
@@ -298,33 +311,49 @@ export class CallSession {
         this.#deps.e2eeSupported ?? (await import('./key-provider')).isCallE2eeSupported;
       if (attempt !== this.#attemptGeneration) return;
       if (grant.encrypt_media && !supported()) {
-        telemetry.failure('call.encryption.unsupported', new Error('OperationError'));
+        telemetry.terminal('call.encryption.unsupported', new Error('e2ee-unsupported'));
         await this.#teardown();
         this.#fail('e2ee-unsupported');
         telemetry.finish('failed');
         return;
       }
 
-      const transport = await telemetry.step(
+      const { transport, kind: transportKind } = await telemetry.step(
         'call.transport.create',
-        async () =>
-          this.#deps.createTransport?.(grant.encrypt_media) ??
-          (grant.mode === 'legacy'
-            ? await createNativeTransport(
-                String(grant.session),
-                grant.identity,
-                this.#deps.roomName?.(roomId) ?? roomId
-              )
-            : null) ??
-          (grant.backends.length
-            ? (await import('./multi-sfu-transport')).createMultiSfuTransport(
-                grant.encrypt_media,
-                telemetry
-              )
-            : (await import('./livekit-transport')).createLivekitTransport({
-                encryptMedia: grant.encrypt_media,
-                telemetry,
-              }))
+        async (): Promise<{ transport: CallTransport; kind: CallDebug['transport'] }> => {
+          const injected = this.#deps.createTransport?.(grant.encrypt_media);
+          if (injected) {
+            const kind = isLivekit(injected)
+              ? 'livekit-web'
+              : grant.backends.length
+                ? 'livekit-multi'
+                : 'native';
+            return { transport: injected, kind };
+          }
+          if (grant.mode === 'legacy') {
+            const native = await createNativeTransport(
+              String(grant.session),
+              grant.identity,
+              this.#deps.roomName?.(roomId) ?? roomId
+            );
+            if (native) return { transport: native, kind: 'native' };
+          }
+          if (grant.backends.length) {
+            const multi = await import('./multi-sfu-transport');
+            return {
+              transport: multi.createMultiSfuTransport(grant.encrypt_media, telemetry),
+              kind: 'livekit-multi',
+            };
+          }
+          const web = await import('./livekit-transport');
+          return {
+            transport: web.createLivekitTransport({
+              encryptMedia: grant.encrypt_media,
+              telemetry,
+            }),
+            kind: 'livekit-web',
+          };
+        }
       );
       if (attempt !== this.#attemptGeneration) {
         await transport.disconnect().catch(ignoreError);
@@ -332,11 +361,14 @@ export class CallSession {
       }
       this.#media = transport;
       this.#livekit = isLivekit(transport) ? transport : undefined;
-      const transportKind = this.#livekit
-        ? 'livekit-web'
-        : grant.backends.length
-          ? 'livekit-multi'
-          : 'native';
+      setNativeCallAudio(transportKind === 'native');
+      if (nativeCallOwnsAudio()) releaseNotificationAudio();
+      if (hasNativeCalls() && transportKind !== 'native') {
+        telemetry.degraded('call.native.skipped', new Error('native-transport-skipped'), {
+          'call.mode': grant.mode,
+          'call.transport': transportKind,
+        });
+      }
       recordCallDebug({
         requested: preferences.callMode,
         nativeForced: hasNativeCalls(),
@@ -370,8 +402,20 @@ export class CallSession {
           this.#transportConnection = state.connection;
           telemetry.event('call.transport.state', { 'call.connection': state.connection });
         }
+        if (state.errorCode !== this.#transportErrorCode) {
+          this.#transportErrorCode = state.errorCode;
+          if (state.errorCode !== undefined) {
+            telemetry.degraded('call.native.error', new NativeCallFailure(state.errorCode), {
+              'call.connection': state.connection,
+              'call.microphone_effective': state.microphoneEnabled,
+            });
+          }
+        }
         if (state.connection === 'disconnected' && this.lifecycle === 'active') {
-          telemetry.failure('call.transport.disconnected', new Error('OperationError'));
+          telemetry.terminal(
+            'call.transport.disconnected',
+            new TransportDisconnectError(state.disconnectReason ?? 'UNKNOWN')
+          );
           this.lifecycle = 'leaving';
           void this.#teardown().then(() => {
             if (this.lifecycle === 'leaving') {
@@ -388,7 +432,7 @@ export class CallSession {
           telemetry.event('call.encryption.key_import', {
             'call.key_import_failure': keyState.lastFailure,
           });
-          telemetry.failure('call.encryption.key_import', new Error('OperationError'));
+          telemetry.failure('call.encryption.key_import', new Error('key-import-failed'));
           this.#ownKey?.reject(new Error('own-key-failed'));
           this.#ownKey = undefined;
           return;
@@ -414,17 +458,19 @@ export class CallSession {
       const connectPublisherId = this.#latestBackends?.publisherId ?? grant.publisher_id;
       this.#keysAccepted = true;
       await telemetry.step('call.transport.connect', async () => {
-        await transport.connect({
-          url: grant.url,
-          token: grant.jwt,
-          microphoneEnabled: this.#canTransmit(),
-          microphoneStandby:
-            this.microphoneEnabled && !this.listenOnly && this.inputMode === 'push-to-talk',
-          cameraEnabled: media.camera && !this.listenOnly,
-          encryptionKeys: encryptionKeys.map(({ key }) => key),
-          publisherId: connectPublisherId,
-          backends: connectBackends,
-        });
+        await withLocalNetworkAccess(grant.url, () =>
+          transport.connect({
+            url: grant.url,
+            token: grant.jwt,
+            microphoneEnabled: this.#canTransmit(),
+            microphoneStandby:
+              this.microphoneEnabled && !this.listenOnly && this.inputMode === 'push-to-talk',
+            cameraEnabled: media.camera && !this.listenOnly,
+            encryptionKeys: encryptionKeys.map(({ key }) => key),
+            publisherId: connectPublisherId,
+            backends: connectBackends,
+          })
+        );
         if (transport.getState().connection !== 'connected') {
           throw new Error('transport-not-connected');
         }
@@ -450,11 +496,11 @@ export class CallSession {
         if (attempt !== this.#attemptGeneration) return;
       }
       this.connectedAt = Date.now();
-      void playSound('call_join');
+      this.#cue('call_join');
       telemetry.finish('connected');
     } catch (error) {
       if (attempt !== this.#attemptGeneration) return;
-      telemetry.failure('call.join', error);
+      telemetry.terminal('call.join', error);
       await this.#teardown();
       this.#fail(this.#classify(error));
       telemetry.finish('failed');
@@ -472,7 +518,7 @@ export class CallSession {
     this.roomId = null;
     this.connectedAt = null;
     this.clearDeviceError();
-    void playSound('call_leave');
+    this.#cue('call_leave');
   }
 
   clearFailure(): void {
@@ -494,21 +540,29 @@ export class CallSession {
     this.deviceError = null;
   }
 
-  async #device(kind: CallDeviceError, action: () => Promise<void> | undefined): Promise<void> {
-    if (this.listenOnly) return;
+  async #device(kind: CallDeviceError, action: () => Promise<void> | undefined): Promise<boolean> {
+    if (this.listenOnly) return false;
     const attempt = this.#attemptGeneration;
     try {
       await action();
       if (this.deviceError === kind) this.clearDeviceError();
+      return true;
     } catch (error) {
       if (attempt !== this.#attemptGeneration || !this.active || this.lifecycle === 'leaving')
-        return;
-      if (kind === 'screen' && error instanceof Error && error.name === 'NotAllowedError') return;
+        return false;
+      // A cancelled screen picker: WebView2 and browsers reject with NotAllowedError, Electron with AbortError.
+      if (
+        kind === 'screen' &&
+        error instanceof Error &&
+        (error.name === 'NotAllowedError' || error.name === 'AbortError')
+      )
+        return false;
       this.clearDeviceError();
       this.deviceError = error instanceof ScreenAudioError ? 'screenAudio' : kind;
       this.#deviceErrorTimer = setTimeout(() => {
         this.clearDeviceError();
       }, DEVICE_ERROR_TIMEOUT_MS);
+      return error instanceof ScreenAudioError;
     }
   }
 
@@ -519,7 +573,7 @@ export class CallSession {
     }
     setPreference('callMicrophoneMuted', !enabled);
     await this.#setMicrophone(this.#canTransmit());
-    void playSound(enabled ? 'mic_on' : 'mic_off');
+    this.#cue(enabled ? 'mic_on' : 'mic_off');
   }
 
   toggleMicrophone(): Promise<void> {
@@ -592,7 +646,7 @@ export class CallSession {
   #setMicrophone(enabled: boolean): Promise<void> {
     const media = this.#media;
     const attempt = this.#attemptGeneration;
-    this.#microphoneUpdate = this.#microphoneUpdate.then(() => {
+    this.#microphoneUpdate = this.#microphoneUpdate.then(async () => {
       if (
         media !== this.#media ||
         attempt !== this.#attemptGeneration ||
@@ -600,7 +654,7 @@ export class CallSession {
         enabled !== this.#canTransmit()
       )
         return;
-      return this.#device('microphone', () => media?.setMicrophoneEnabled(enabled));
+      await this.#device('microphone', () => media?.setMicrophoneEnabled(enabled));
     });
     return this.#microphoneUpdate;
   }
@@ -614,7 +668,7 @@ export class CallSession {
     this.#clearTalking();
     this.deafened = deafened;
     if (!this.#media) return;
-    void playSound(deafened ? 'deafen_on' : 'deafen_off');
+    this.#cue(deafened ? 'deafen_on' : 'deafen_off');
     if (this.microphoneEnabled) void this.#setMicrophone(this.#canTransmit());
   }
 
@@ -634,18 +688,17 @@ export class CallSession {
 
   async setCameraEnabled(enabled: boolean): Promise<void> {
     await this.#device('camera', () => this.#media?.setCameraEnabled(enabled));
-    void playSound(enabled ? 'camera_on' : 'camera_off');
+    this.#cue(enabled ? 'camera_on' : 'camera_off');
   }
 
   async toggleScreenShare(): Promise<void> {
     if (this.transport.screenShareEnabled) {
       await this.#stopScreenShare();
-      void playSound('screenshare_stop');
+      this.#cue('screenshare_stop');
       return;
     }
     if (screenAudioSupported()) this.choosingScreenAudio = true;
     else await this.#shareScreen(undefined);
-    void playSound('screenshare_start');
   }
 
   async shareScreenWith(audio: ScreenAudioChoice): Promise<void> {
@@ -655,9 +708,10 @@ export class CallSession {
   }
 
   async #shareScreen(audio: ScreenAudioChoice | undefined) {
-    await this.#device('screen', () =>
+    const shared = await this.#device('screen', () =>
       this.#media?.capabilities.screenShare?.setEnabled(true, audio)
     );
+    if (shared) this.#cue('screenshare_start');
   }
 
   async #stopScreenShare(): Promise<void> {
@@ -666,6 +720,7 @@ export class CallSession {
 
   #classify(error: unknown): CallFailure {
     if (error instanceof Error && error.message === 'own-key-timeout') return 'e2ee-failed';
+    if (error instanceof LocalNetworkBlockedError) return 'local-network-blocked';
     return commandErrorCode(error) === 'no_call_focus' ? 'no-focus' : 'setup-failed';
   }
 
@@ -694,8 +749,12 @@ export class CallSession {
     if (this.#session === undefined || event.session !== this.#session) return;
 
     if (event.type === 'call_signaling_error') {
-      this.#telemetry?.failure(`call.signaling.${event.stage}`, new Error('OperationError'));
-      if (!event.fatal || this.lifecycle === 'idle' || this.lifecycle === 'leaving') return;
+      const signalingError = new Error('signaling-error');
+      if (!event.fatal || this.lifecycle === 'idle' || this.lifecycle === 'leaving') {
+        this.#telemetry?.failure(`call.signaling.${event.stage}`, signalingError);
+        return;
+      }
+      this.#telemetry?.terminal(`call.signaling.${event.stage}`, signalingError);
       ++this.#attemptGeneration;
       this.#backendEnded = true;
       this.lifecycle = 'leaving';
@@ -767,8 +826,8 @@ export class CallSession {
       () => {
         if (event.own) this.#markReady();
       },
-      () => {
-        this.#telemetry?.failure('call.encryption.key_import', new Error('OperationError'));
+      (error: unknown) => {
+        this.#telemetry?.failure('call.encryption.key_import', error);
         this.#ownKey?.reject(new Error('own-key-failed'));
         this.#ownKey = undefined;
       }
@@ -809,6 +868,12 @@ export class CallSession {
     });
   }
 
+  #cue(name: Parameters<typeof playSound>[0]): void {
+    void playSound(name).catch((error: unknown) => {
+      console.warn('[sable call] sound not played', name, error);
+    });
+  }
+
   async #teardown(): Promise<void> {
     if (this.#teardownPromise) return this.#teardownPromise;
 
@@ -835,6 +900,7 @@ export class CallSession {
     } catch (error) {
       this.#telemetry?.failure('call.transport.disconnect', error);
     }
+    setNativeCallAudio(false);
 
     const session = this.#session;
     if (session !== undefined && !this.#backendEnded) {
@@ -872,6 +938,7 @@ export class CallSession {
     this.#connected = false;
     this.#backendEnded = false;
     this.#transportConnection = undefined;
+    this.#transportErrorCode = undefined;
     this.members = [];
     this.transport = idleTransportState();
     this.deafened = false;

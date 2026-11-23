@@ -6,6 +6,7 @@ import type { CoreClient } from '#lib/core/client.svelte.js';
 import { appName, faviconUrl } from '#lib/deployment/brand.js';
 import { recordDebugLog } from '#lib/observability/debug-log.svelte.js';
 import { electronBridge } from '#lib/platform/electron.js';
+import { deliversWebPush } from '#lib/platform/notifications.js';
 import { watchNativePushMessages } from '#lib/platform/native-notifications.js';
 import { mergedRooms, mergeIdForChildRoom } from '#lib/rooms/merged-rooms.svelte.js';
 import { hasUnread, roomNotifications, type RoomUnread } from '#lib/rooms/unread.js';
@@ -13,6 +14,9 @@ import { preferences } from '#lib/settings/preferences.svelte.js';
 import { loadMediaUrl } from '#lib/ui/media-url.js';
 
 import { parsePushPayload, webPushValidation } from '#lib/notifications/push-payload.js';
+import { isRingingCall, type PresentedAlertData } from './call-alert';
+import { InAppBanners, showsBanner, type Banner } from './in-app-banners.svelte';
+import { performNotificationAction } from './native-actions';
 import { body, enabled, title } from './present';
 import { retireReadAlerts, retireRoomAlerts } from './retire';
 import { playNotificationSound } from './sound';
@@ -27,7 +31,10 @@ const AVATAR_SIZE = 96;
 const POSTED_RETIRE_DELAY_MS = 1000;
 type OpenRoom = (roomId: string, eventId: string | null) => void;
 
+const UNLISTED_GRACE_MS = 60_000;
+
 export class NotificationCenter {
+  readonly banners = new InAppBanners();
   private stopEvents: (() => void) | null = null;
   private stopNativePush: (() => void) | null = null;
   private nativePushGeneration = 0;
@@ -42,6 +49,7 @@ export class NotificationCenter {
   private readonly pushed = new Map<string, string>();
   private readonly unread = new Set<string>();
   private readonly retired = new Set<string>();
+  private readonly unlisted = new Map<string, { eventId: string; shownAt: number }>();
   private readonly readRooms = new Set<string>();
   private readonly invites = new Map<string, boolean>();
   private readonly presented = new Map<string, Notification[]>();
@@ -104,8 +112,28 @@ export class NotificationCenter {
     this.readingRooms = [];
     this.unread.clear();
     this.retired.clear();
+    this.unlisted.clear();
     this.invites.clear();
     this.presented.clear();
+    this.banners.clear();
+  }
+
+  openBanner(banner: Banner): void {
+    this.banners.dismiss(banner.roomId);
+    this.open?.(banner.roomId, banner.eventId);
+  }
+
+  async replyToBanner(banner: Banner, text: string): Promise<void> {
+    const core = this.client;
+    if (core?.session?.user_id !== banner.userId) throw new Error('banner account unavailable');
+    await performNotificationAction(core, {
+      actionId: 'sable-reply',
+      userId: banner.userId,
+      roomId: banner.roomId,
+      eventId: banner.eventId,
+      text,
+    });
+    this.banners.dismiss(banner.roomId);
   }
 
   private showCall(event: Extract<CoreEvent, { type: 'incoming_call' }>): void {
@@ -127,9 +155,9 @@ export class NotificationCenter {
         callExpiresAtMs: event.expires_at_ms,
       },
     };
-    const name = preferences.notificationContent
-      ? (event.sender_name ?? event.room_name ?? event.sender)
-      : appName();
+    // eslint-disable-next-line no-restricted-properties -- no profile here
+    const sender = event.sender_name ?? event.room_name ?? event.sender;
+    const name = preferences.notificationContent ? sender : appName();
     const shown = callBanner(name, options, () => {
       const electron = electronBridge();
       if (electron) electron.showWindow();
@@ -212,10 +240,12 @@ export class NotificationCenter {
       if (room.state === 'invited') continue;
       if (hasUnread(unreadFor(room))) {
         this.unread.add(room.room_id);
+        this.unlisted.delete(room.room_id);
         this.retired.delete(room.room_id);
         this.pushed.delete(room.room_id);
         continue;
       }
+      if (this.awaitingList(room)) continue;
 
       read.push(room.room_id);
       this.unread.delete(room.room_id);
@@ -230,6 +260,19 @@ export class NotificationCenter {
 
     this.settleAll([...settled]);
     if (preferences.clearNotificationsOnRead) this.retirePostedAlerts(read);
+  }
+
+  private awaitingList(room: RoomListItemView): boolean {
+    const pending = this.unlisted.get(room.room_id);
+    if (pending === undefined) return false;
+    const latest = room.latest_event;
+    const caughtUp =
+      latest?.event_id === pending.eventId ||
+      (latest?.timestamp ?? 0) >= pending.shownAt ||
+      Date.now() - pending.shownAt > UNLISTED_GRACE_MS;
+    if (!caughtUp) return true;
+    this.unlisted.delete(room.room_id);
+    return false;
   }
 
   private retirePostedAlerts(roomIds: readonly string[]): void {
@@ -254,7 +297,9 @@ export class NotificationCenter {
   }
 
   private forget(roomId: string): void {
+    this.banners.dismiss(roomId);
     this.unread.delete(roomId);
+    this.unlisted.delete(roomId);
     this.retired.add(roomId);
     this.invites.delete(roomId);
   }
@@ -264,19 +309,27 @@ export class NotificationCenter {
   }
 
   // A merge's shared notification is dismissed with the same batch, unless a
-  // sibling child still has unread messages.
+  // sibling child still has unread messages. A child listed in the batch answers
+  // with that batch's counts, so a stale unlisted pin does not hold the merge
+  // alert open; an unlisted child keeps its last seen state.
   private dismissMergeAlerts(roomIds: readonly string[]): void {
     for (const roomId of roomIds) {
       const mergeId = mergeIdForChildRoom(mergedRooms.merges, roomId);
       if (mergeId === null) continue;
       const merge = mergedRooms.merges[mergeId];
       const siblingUnread = merge.children.some(
-        (child) => child.roomId !== roomId && this.unread.has(child.roomId)
+        (child) => child.roomId !== roomId && this.stillNotifies(child.roomId)
       );
       if (siblingUnread) continue;
       for (const notification of [...(this.presented.get(mergeId) ?? [])]) notification.close();
       this.presented.delete(mergeId);
     }
+  }
+
+  private stillNotifies(roomId: string): boolean {
+    const listed = this.rooms.find((room) => room.room_id === roomId);
+    if (listed !== undefined) return hasUnread(this.unreadFor(listed));
+    return this.unread.has(roomId);
   }
 
   private retireAll(roomIds: readonly string[]): void {
@@ -306,6 +359,8 @@ export class NotificationCenter {
       this.invites.set(view.room_id, this.invites.get(view.room_id) ?? false);
     } else {
       this.unread.add(view.room_id);
+      if (this.reading !== view.room_id)
+        this.unlisted.set(view.room_id, { eventId: view.event_id, shownAt: Date.now() });
     }
 
     const key = this.identityKeyFor(view.room_id);
@@ -327,9 +382,12 @@ export class NotificationCenter {
       });
     }
 
-    if (!enabled() || this.reading === view.room_id || this.readingRooms.includes(view.room_id)) {
+    if (this.reading === view.room_id || this.readingRooms.includes(view.room_id)) return;
+    if (showsBanner(view)) {
+      this.banners.show(view);
       return;
     }
+    if (!enabled()) return;
 
     void this.show(view, merge, key);
   }
@@ -380,17 +438,27 @@ export class NotificationCenter {
     const heading = merge ? merge.name : title(view);
     const options = {
       body: body(view),
+      tag:
+        view.event_id === null
+          ? roomTag(view.user_id, view.room_id)
+          : `${roomTag(view.user_id, view.room_id)}:${view.event_id}`,
       icon: merge ? await this.mergeAvatar(core, merge) : await avatar(core, view),
       silent: true,
     };
+    const fromWorker = () =>
+      showFromWorker(heading, {
+        ...options,
+        data: { roomId: view.room_id, userId: view.user_id, eventId: view.event_id },
+      });
+    if (deliversWebPush()) {
+      await fromWorker();
+      return;
+    }
     let notification: Notification;
     try {
       notification = new Notification(heading, options);
     } catch {
-      await showFromWorker(heading, {
-        ...options,
-        data: { roomId: view.room_id, userId: view.user_id, eventId: view.event_id },
-      });
+      await fromWorker();
       return;
     }
     const electron = electronBridge();
@@ -466,8 +534,8 @@ async function closeExpiredCalls(): Promise<void> {
   const registration = await navigator.serviceWorker.getRegistration();
   if (!registration || !('getNotifications' in registration)) return;
   for (const notification of await registration.getNotifications()) {
-    const data = notification.data as { call?: boolean; callExpiresAtMs?: number } | undefined;
-    if (data?.call && (data.callExpiresAtMs ?? 0) <= Date.now()) notification.close();
+    const data = notification.data as PresentedAlertData | undefined;
+    if (data?.call && !isRingingCall(data)) notification.close();
   }
 }
 

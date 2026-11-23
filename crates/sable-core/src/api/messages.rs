@@ -14,7 +14,6 @@ use crate::link_previews::BUNDLED_LINK_PREVIEWS;
 use crate::link_previews::LEGACY_BUNDLED_LINK_PREVIEWS;
 use crate::link_previews::bundled_link_previews;
 use crate::link_previews::preview_refused;
-use crate::link_previews::soliditas_preview;
 use crate::link_previews::url_preview;
 use crate::outgoing::IMAGE_SOURCE_PACKS;
 use crate::outgoing::REACTION_SHORTCODE;
@@ -31,7 +30,7 @@ use crate::outgoing::{gif_content, location_content, message_content, reply_to, 
 use crate::protocol::{
     AttachmentInfoView, ComposerContent, ComposerPill, GestureView, ImageSourcePackReferenceView,
     ImageSourcePackView, MessageKind, PackImageInfoView, PerMessageProfileView,
-    ReactionShortcodeView, RpcError, ScheduledMessageView, SubscriptionId, UrlPreviewView,
+    ReactionShortcodeView, RpcCode, RpcError, ScheduledMessageView, SubscriptionId, UrlPreviewView,
 };
 use crate::{Core, ResultExt, view};
 
@@ -65,7 +64,10 @@ domain! {
     send_gesture,
     url_preview,
     reaction_shortcodes,
+    reaction_event_ids,
+    redact_reaction,
     frequent_reactions,
+    remember_emoji,
     set_typing,
     media_config,
 }
@@ -260,7 +262,7 @@ impl Handler for SendRedactionParams {
             .await?
             .redact(&self.event_id, self.reason.as_deref(), None)
             .await
-            .map_err(|error| core.homeserver_http_error("send_redaction", error))?;
+            .or_failed(core, "send_redaction")?;
         Ok(response.event_id.to_string())
     }
 }
@@ -292,7 +294,7 @@ impl Handler for SendStickerParams {
     async fn run(self, core: &Arc<Core>) -> Result<(), RpcError> {
         let url = OwnedMxcUri::from(self.url);
         if url.parts().is_err() {
-            return Err(RpcError::InvalidMedia);
+            return Err(RpcCode::InvalidMedia.into());
         }
         let source = image_source_pack_extra(url.as_str(), self.source_pack);
 
@@ -363,7 +365,7 @@ impl Handler for SendGifParams {
     async fn run(self, core: &Arc<Core>) -> Result<(), RpcError> {
         let url = OwnedMxcUri::from(self.url);
         if url.parts().is_err() {
-            return Err(RpcError::InvalidMedia);
+            return Err(RpcCode::InvalidMedia.into());
         }
 
         let mut info = ImageInfo::new();
@@ -575,6 +577,7 @@ impl Handler for BulkRedactParams {
             &self.senders,
             self.after_ts,
             &self.event_types,
+            false,
             self.reason.as_deref(),
         )
         .await
@@ -691,7 +694,7 @@ impl Handler for SendLocationParams {
 
     async fn run(self, core: &Arc<Core>) -> Result<(), RpcError> {
         if view::geo_coordinates(&self.geo_uri).is_none() {
-            return Err(RpcError::InvalidLocation);
+            return Err(RpcCode::InvalidLocation.into());
         }
 
         let room_id = self.room_id;
@@ -967,9 +970,9 @@ impl Handler for CreatePollParams {
             self.undisclosed,
             self.max_selections,
         )
-        .ok_or(RpcError::InvalidPoll)?;
+        .ok_or(RpcCode::InvalidPoll)?;
         let content =
-            matrix_sdk::ruma::events::poll::unstable_start::UnstablePollStartEventContent::from(
+            ruma::events::poll::unstable_start::UnstablePollStartEventContent::from(
                 content,
             );
 
@@ -1006,7 +1009,7 @@ impl Handler for VotePollParams {
 
     async fn run(self, core: &Arc<Core>) -> Result<(), RpcError> {
         let content =
-            matrix_sdk::ruma::events::poll::unstable_response::UnstablePollResponseEventContent::new(
+            ruma::events::poll::unstable_response::UnstablePollResponseEventContent::new(
                 self.answers,
                 self.event_id,
             );
@@ -1041,7 +1044,7 @@ impl Handler for EndPollParams {
 
     async fn run(self, core: &Arc<Core>) -> Result<(), RpcError> {
         let content =
-            matrix_sdk::ruma::events::poll::unstable_end::UnstablePollEndEventContent::new(
+            ruma::events::poll::unstable_end::UnstablePollEndEventContent::new(
                 "The poll has closed.",
                 self.event_id,
             );
@@ -1088,7 +1091,11 @@ impl Handler for SendGestureParams {
 pub struct UrlPreviewParams {
     pub url: String,
     #[serde(default)]
+    pub client: bool,
+    #[serde(default)]
     pub service: Option<String>,
+    #[serde(default)]
+    pub tunnel: bool,
 }
 
 impl Handler for UrlPreviewParams {
@@ -1096,8 +1103,14 @@ impl Handler for UrlPreviewParams {
 
     async fn run(self, core: &Arc<Core>) -> Result<Option<UrlPreviewView>, RpcError> {
         let url = self.url;
-        if let Some(base) = self.service {
-            let data = soliditas_preview(&base, &url).await?;
+        if self.client {
+            let Some(base) = self.service else {
+                return Ok(None);
+            };
+            if self.tunnel {
+                return core.tunnel_preview(&base, &url).await;
+            }
+            let data = crate::link_previews::soliditas_preview(&base, &url).await?;
             return Ok(data.and_then(|data| url_preview(url, &data)));
         }
 
@@ -1113,7 +1126,7 @@ impl Handler for UrlPreviewParams {
                 tracing::info!(context = "url_preview", "the homeserver refused the url");
                 return Ok(None);
             }
-            Err(error) => return Err(core.homeserver_http_error("url_preview", error)),
+            Err(error) => return Err(core.rpc_error("url_preview", &error)),
         };
 
         Ok(response
@@ -1129,13 +1142,29 @@ pub struct FrequentReactionsParams {
     #[serde(default)]
     #[cfg_attr(feature = "typegen", specta(type = Option<specta_typescript::Unknown>))]
     pub legacy: Option<serde_json::Value>,
+    #[serde(default)]
+    pub recent: Vec<String>,
 }
 
 impl Handler for FrequentReactionsParams {
     type Ok = Vec<String>;
 
     async fn run(self, core: &Arc<Core>) -> Result<Self::Ok, RpcError> {
-        core.frequent_reactions(self.legacy).await
+        core.frequent_reactions(self.legacy, &self.recent).await
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
+pub struct RememberEmojiParams {
+    pub key: String,
+}
+
+impl Handler for RememberEmojiParams {
+    type Ok = ();
+
+    async fn run(self, core: &Arc<Core>) -> Result<Self::Ok, RpcError> {
+        core.remember_reaction(&self.key).await
     }
 }
 
@@ -1154,6 +1183,58 @@ impl Handler for ReactionShortcodesParams {
     async fn run(self, core: &Arc<Core>) -> Result<Vec<ReactionShortcodeView>, RpcError> {
         core.reaction_shortcodes(&self.room_id, &self.event_id)
             .await
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
+pub struct ReactionEventIdsParams {
+    #[cfg_attr(feature = "typegen", specta(type = String))]
+    pub room_id: OwnedRoomId,
+    #[cfg_attr(feature = "typegen", specta(type = String))]
+    pub event_id: OwnedEventId,
+    pub key: String,
+    #[cfg_attr(feature = "typegen", specta(type = String))]
+    pub sender: OwnedUserId,
+}
+
+impl Handler for ReactionEventIdsParams {
+    type Ok = Vec<String>;
+
+    async fn run(self, core: &Arc<Core>) -> Result<Vec<String>, RpcError> {
+        let ids = core
+            .reaction_event_ids(&self.room_id, &self.event_id, &self.key, &self.sender)
+            .await?;
+        Ok(ids.into_iter().map(String::from).collect())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
+pub struct RedactReactionParams {
+    #[cfg_attr(feature = "typegen", specta(type = String))]
+    pub room_id: OwnedRoomId,
+    #[cfg_attr(feature = "typegen", specta(type = String))]
+    pub event_id: OwnedEventId,
+    pub key: String,
+    #[cfg_attr(feature = "typegen", specta(type = String))]
+    pub sender: OwnedUserId,
+}
+
+impl Handler for RedactReactionParams {
+    type Ok = ();
+
+    async fn run(self, core: &Arc<Core>) -> Result<(), RpcError> {
+        let room = core.room(&self.room_id).await?;
+        for id in core
+            .reaction_event_ids(&self.room_id, &self.event_id, &self.key, &self.sender)
+            .await?
+        {
+            room.redact(&id, None, None)
+                .await
+                .or_failed(core, "redact_reaction")?;
+        }
+        Ok(())
     }
 }
 

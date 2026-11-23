@@ -35,7 +35,11 @@ export async function selectNotificationAccount(
   core: AccountSwitcher,
   userId: string
 ): Promise<boolean> {
-  const account = core.accounts.find((entry) => entry.user_id === userId);
+  const owned = core.accounts.filter((entry) => entry.user_id === userId);
+  const account =
+    owned.find((entry) => entry.account_id === core.session?.account_id) ??
+    owned.find((entry) => !entry.needs_reauth) ??
+    owned.at(0);
   if (account === undefined) return false;
 
   if (core.session?.account_id !== account.account_id) {
@@ -99,8 +103,7 @@ export class NativeNotificationOpener {
 
 export async function performNotificationAction(
   core: Replier,
-  action: NativeNotificationAction,
-  readReceiptIsPrivate: () => boolean
+  action: NativeNotificationAction
 ): Promise<void> {
   if (action.actionId !== REPLY_ACTION && action.actionId !== MARK_READ_ACTION) return;
   if (action.actionId === REPLY_ACTION && action.text === null) return;
@@ -118,7 +121,6 @@ export async function performNotificationAction(
     await core.rpc.timeline.markRead({
       room_id: action.roomId,
       event_id: action.eventId,
-      private_receipt: readReceiptIsPrivate(),
       thread_root: null,
       subscription: null,
       fully_read: true,

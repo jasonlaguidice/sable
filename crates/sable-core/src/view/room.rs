@@ -2,8 +2,9 @@ use std::collections::HashMap;
 use std::hash::BuildHasher;
 
 use matrix_sdk::EncryptionState;
+use matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState;
 use matrix_sdk::latest_events::{LatestEventValue, LocalLatestEventValue, RemoteLatestEventValue};
-use matrix_sdk::room::Room;
+use matrix_sdk::room::{Room, RoomMember};
 use matrix_sdk::ruma::events::room::avatar::RoomAvatarEventContent;
 use matrix_sdk::ruma::events::room::join_rules::JoinRule;
 use matrix_sdk::ruma::events::room::member::MembershipState;
@@ -11,7 +12,8 @@ use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
 use matrix_sdk::ruma::events::room::topic::PossiblyRedactedRoomTopicEventContent;
 use matrix_sdk::ruma::events::sticker::StickerEventContent;
 use matrix_sdk::ruma::events::{
-    AnyMessageLikeEventContent, AnySyncMessageLikeEvent, AnySyncTimelineEvent, SyncMessageLikeEvent,
+    AnyMessageLikeEventContent, AnySyncMessageLikeEvent, AnySyncTimelineEvent, StateEventType,
+    SyncMessageLikeEvent,
 };
 use matrix_sdk::ruma::push::Ruleset;
 use matrix_sdk::ruma::{EventId, OwnedMxcUri, OwnedRoomId, OwnedUserId, RoomId};
@@ -19,8 +21,9 @@ use matrix_sdk_ui::{eyeball_im, room_list_service::RoomListItem};
 
 use crate::api::rooms::RoomKind;
 use crate::protocol::{
-    LatestEventView, NotificationModeView, NotificationSettingsView, PredecessorRoomView,
-    RoomJoinRuleView, RoomListItemView, RoomTag, RoomUnreadView, SpaceChildEdge,
+    BridgeView, LatestEventView, NotificationModeView, NotificationSettingsView,
+    PredecessorRoomView, RoomJoinRuleView, RoomListItemView, RoomTag, RoomUnreadView,
+    SpaceChildEdge,
 };
 
 use super::diff::diff_values;
@@ -42,11 +45,22 @@ pub struct RoomInfo {
     pub avatar_url: Option<String>,
     /// `None` for direct rooms, whose avatar can change through a member.
     pub avatar_source: Option<AvatarSource>,
+    pub direct_name: Option<String>,
+    pub explicit_name: bool,
     pub children: Vec<SpaceChildEdge>,
     /// The last read of `children` failed, so they are the previous ones.
     pub children_stale: bool,
     pub tags: Vec<RoomTag>,
-    pub screen_sharers: Vec<OwnedUserId>,
+    pub(crate) voice_roster: Option<crate::calls::VoiceRoomRoster>,
+    pub avatar_override: Option<String>,
+    /// Read once per row, as a bridge sets it when it creates the room.
+    pub bridge: Option<BridgeView>,
+}
+
+pub(crate) fn apply_avatar_override(view: &mut RoomListItemView, info: Option<&RoomInfo>) {
+    if let Some(url) = info.and_then(|info| info.avatar_override.as_ref()) {
+        view.display_avatar_url = Some(url.clone());
+    }
 }
 
 #[must_use]
@@ -57,6 +71,7 @@ pub fn room_list_item<S: BuildHasher>(
     nicknames: &crate::nicknames::Nicknames,
 ) -> RoomListItemView {
     let info = room_cache.get(item.room_id());
+    let voice_roster = info.and_then(|info| info.voice_roster.as_ref());
     let latest_event = latest_event(item);
     let latest_event_id = latest_event
         .as_ref()
@@ -75,6 +90,7 @@ pub fn room_list_item<S: BuildHasher>(
         canonical_alias: info.and_then(|info| info.canonical_alias.clone()),
         name: item
             .name()
+            .or_else(|| info.and_then(|info| info.direct_name.clone()))
             .or_else(|| item.cached_display_name().map(|name| name.to_string())),
         topic: item.topic(),
         topic_html: item.topic_content().as_ref().and_then(topic_html),
@@ -99,12 +115,18 @@ pub fn room_list_item<S: BuildHasher>(
         state: item.state().into(),
         is_tombstoned: info.is_some_and(|i| i.is_tombstoned),
         room_kind: RoomKind::from_room_type(item.room_type().as_ref()),
-        call_participants: item.active_room_call_participants(),
-        screen_sharers: info.map(|i| i.screen_sharers.clone()).unwrap_or_default(),
+        call_participants: voice_roster.map_or_else(
+            || item.active_room_call_participants(),
+            |roster| roster.participants.clone(),
+        ),
+        screen_sharers: voice_roster
+            .map(|roster| roster.screen_sharers.clone())
+            .unwrap_or_default(),
         supports_knock: info.is_some_and(|i| i.supports_knock),
         supports_restricted: info.is_some_and(|i| i.supports_restricted),
         supports_knock_restricted: info.is_some_and(|i| i.supports_knock_restricted),
         space_children: info.map(|i| i.children.clone()).unwrap_or_default(),
+        bridge: info.and_then(|i| i.bridge.clone()),
         unread,
         notifying,
         highlight,
@@ -115,7 +137,8 @@ pub fn room_list_item<S: BuildHasher>(
         display_name: String::new(),
         display_avatar_url: None,
     };
-    nicknames.apply_room(&mut view);
+    nicknames.apply_room(&mut view, info.is_some_and(|info| info.explicit_name));
+    apply_avatar_override(&mut view, info);
     view
 }
 
@@ -178,7 +201,7 @@ pub(crate) fn unread_counts(
         count(item.num_unread_mentions()),
     );
 
-    if latest_event_id == Some(&*receipt.event_id) {
+    if latest_event_id == Some(&*receipt.event_id) || local.0 == 0 {
         return local;
     }
 
@@ -208,6 +231,7 @@ pub(crate) fn notifying_count(
 
     let local = count(item.num_unread_notifications());
     if latest_event_id == Some(&*receipt.event_id)
+        || item.num_unread_messages() == 0
         || (every_encrypted && item.encryption_state().is_encrypted())
     {
         local
@@ -343,7 +367,7 @@ pub(crate) async fn enrich_rooms<'a, S: BuildHasher>(
     }
 }
 
-pub(super) fn latest_items(diffs: &[eyeball_im::VectorDiff<RoomListItem>]) -> Vec<&RoomListItem> {
+pub(crate) fn latest_items(diffs: &[eyeball_im::VectorDiff<RoomListItem>]) -> Vec<&RoomListItem> {
     let mut latest: HashMap<&RoomId, &RoomListItem> = HashMap::new();
     for item in diffs.iter().flat_map(diff_values) {
         latest.insert(item.room_id(), item);
@@ -380,6 +404,51 @@ pub fn predecessor(room: &Room) -> Option<PredecessorRoomView> {
     })
 }
 
+/// The stable type first, then the name bridges used before MSC2346.
+const BRIDGE_EVENT_TYPES: [&str; 2] = ["m.bridge", "uk.half-shot.bridge"];
+
+fn bridge_view(event: &str) -> Option<BridgeView> {
+    let event: serde_json::Value = serde_json::from_str(event).ok()?;
+    let content = event.get("content")?;
+    let text = |section: &str, key: &str| {
+        content
+            .get(section)?
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    let avatar =
+        |section: &str| text(section, "avatar_url").filter(|url| url.starts_with("mxc://"));
+    Some(BridgeView {
+        network: text("protocol", "displayname")
+            .or_else(|| text("protocol", "id"))?
+            .to_owned(),
+        avatar_url: avatar("protocol").map(str::to_owned),
+    })
+}
+
+async fn room_bridge(room: &Room) -> Option<BridgeView> {
+    for event_type in BRIDGE_EVENT_TYPES {
+        let Ok(events) = room
+            .get_state_events(StateEventType::from(event_type))
+            .await
+        else {
+            continue;
+        };
+        if let Some(bridge) = events.iter().find_map(|event| {
+            let json = match event {
+                RawAnySyncOrStrippedState::Sync(raw) => raw.json(),
+                RawAnySyncOrStrippedState::Stripped(raw) => raw.json(),
+            };
+            bridge_view(json.get())
+        }) {
+            return Some(bridge);
+        }
+    }
+    None
+}
+
 async fn room_info(room: &Room, previous: Option<&RoomInfo>) -> RoomInfo {
     let room_kind = RoomKind::from_room_type(room.room_type().as_ref());
     let is_tombstoned = room.is_tombstoned();
@@ -395,7 +464,19 @@ async fn room_info(room: &Room, previous: Option<&RoomInfo>) -> RoomInfo {
         futures_util::future::join(children, is_direct(room)).await;
     let (supports_knock, supports_restricted, supports_knock_restricted) =
         crate::rooms::join_rule_support(room);
+    let direct_name = if room.name().is_none() {
+        direct_peer_name(room).await
+    } else {
+        None
+    };
     let avatar_source = AvatarSource::of(room);
+    let avatar_override = if room_kind == Some(RoomKind::Space) {
+        crate::spaces::avatar_override(room)
+            .await
+            .unwrap_or_else(|()| previous.and_then(|info| info.avatar_override.clone()))
+    } else {
+        None
+    };
     let avatar_url = match (previous, &avatar_source) {
         (Some(previous), Some(source)) if previous.avatar_source.as_ref() == Some(source) => {
             previous.avatar_url.clone()
@@ -413,14 +494,21 @@ async fn room_info(room: &Room, previous: Option<&RoomInfo>) -> RoomInfo {
         canonical_alias: room.canonical_alias().map(|alias| alias.to_string()),
         avatar_url,
         avatar_source,
+        direct_name,
+        explicit_name: room.name().is_some(),
         children,
         children_stale,
         tags: room_tags(room),
-        screen_sharers: if room.is_call() {
-            crate::calls::screen_sharers(room).await
-        } else {
-            Vec::new()
+        bridge: match previous {
+            Some(previous) => previous.bridge.clone(),
+            None => room_bridge(room).await,
         },
+        voice_roster: if room.is_call() {
+            Some(crate::calls::voice_room_roster(room).await)
+        } else {
+            None
+        },
+        avatar_override,
     }
 }
 
@@ -440,7 +528,7 @@ impl AvatarSource {
     }
 }
 
-async fn room_avatar_url(room: &Room) -> Option<String> {
+pub(crate) async fn room_avatar_url(room: &Room) -> Option<String> {
     let avatar = if let Ok(Some(event)) = room
         .get_state_event_static::<RoomAvatarEventContent>()
         .await
@@ -461,11 +549,30 @@ async fn room_avatar_url(room: &Room) -> Option<String> {
     }
 }
 
-/// Use synced profiles only: rendering the room list must not fetch members.
-async fn direct_avatar_url(room: &Room) -> Option<String> {
-    if room.direct_targets().is_empty() {
-        return None;
-    }
+/// An `m.direct` room that grew past two people is a group, even if the
+/// `m.direct` entry still names one of them.
+pub(crate) fn is_one_to_one(room: &Room) -> bool {
+    let service = room.active_service_members_count().unwrap_or_else(|| {
+        room.service_members()
+            .map_or(0, |members| members.len() as u64)
+    });
+    room.active_members_count().saturating_sub(service) <= 2
+}
+
+pub(crate) const DIRECT_PARTNER_EVENT: &str = "moe.sable.direct_partner";
+
+/// The person `/converttodm` was given, so a direct room with more people in it
+/// still goes by them.
+pub(crate) async fn chosen_partner(room: &Room) -> Option<OwnedUserId> {
+    let raw = room
+        .account_data(DIRECT_PARTNER_EVENT.into())
+        .await
+        .ok()??;
+    let content = raw.get_field::<serde_json::Value>("content").ok()??;
+    OwnedUserId::try_from(content.get("user_id")?.as_str()?).ok()
+}
+
+async fn direct_peer(room: &Room) -> Option<RoomMember> {
     let service_members = room.service_members().unwrap_or_default();
     let targets: Vec<OwnedUserId> = room
         .direct_targets()
@@ -473,15 +580,40 @@ async fn direct_avatar_url(room: &Room) -> Option<String> {
         .filter_map(|target| OwnedUserId::try_from(target.as_str()).ok())
         .filter(|target| target != room.own_user_id() && !service_members.contains(target))
         .collect();
-    if let [target] = targets.as_slice()
-        && let Ok(Some(member)) = room.get_member_no_sync(target).await
-        && matches!(
-            member.membership(),
-            MembershipState::Join | MembershipState::Invite
-        )
-        && let Some(avatar) = member.avatar_url()
+    let [target] = targets.as_slice() else {
+        return None;
+    };
+    if !is_one_to_one(room) && chosen_partner(room).await.as_ref() != Some(target) {
+        return None;
+    }
+    room.get_member_no_sync(target)
+        .await
+        .ok()
+        .flatten()
+        .filter(|member| {
+            matches!(
+                member.membership(),
+                MembershipState::Join | MembershipState::Invite
+            )
+        })
+}
+
+pub(crate) async fn direct_peer_name(room: &Room) -> Option<String> {
+    direct_peer(room)
+        .await
+        .map(|member| member.name().to_owned())
+}
+
+/// Use synced profiles only: rendering the room list must not fetch members.
+async fn direct_avatar_url(room: &Room) -> Option<String> {
+    if room.direct_targets().is_empty() {
+        return None;
+    }
+    if let Some(avatar) = direct_peer(room)
+        .await
+        .and_then(|member| member.avatar_url().map(ToString::to_string))
     {
-        return Some(avatar.to_string());
+        return Some(avatar);
     }
     // Sliding sync can supply a hero's picture before their member event.
     let heroes = room.heroes().await;
@@ -520,6 +652,54 @@ mod tests {
     use super::*;
 
     use crate::protocol::{NotificationModeView, NotificationSettingsView};
+
+    #[test]
+    fn a_bridge_names_its_network_and_only_an_mxc_avatar() {
+        let event = |protocol: serde_json::Value| {
+            serde_json::json!({"type": "m.bridge", "content": {"protocol": protocol}}).to_string()
+        };
+        assert_eq!(
+            bridge_view(&event(serde_json::json!({
+                "id": "discord",
+                "displayname": "Discord",
+                "avatar_url": "mxc://example.org/discord"
+            }))),
+            Some(BridgeView {
+                network: "Discord".to_owned(),
+                avatar_url: Some("mxc://example.org/discord".to_owned()),
+            })
+        );
+        assert_eq!(
+            bridge_view(&event(serde_json::json!({
+                "id": "whatsapp",
+                "avatar_url": "https://example.org/logo.png"
+            }))),
+            Some(BridgeView {
+                network: "whatsapp".to_owned(),
+                avatar_url: None,
+            })
+        );
+        assert_eq!(
+            bridge_view(&event(serde_json::json!({"displayname": " "}))),
+            None
+        );
+        assert_eq!(bridge_view(r#"{"type":"m.bridge","content":{}}"#), None);
+    }
+
+    #[test]
+    fn a_bridge_without_a_protocol_image_shows_none() {
+        let event = serde_json::json!({"type": "m.bridge", "content": {
+            "protocol": {"id": "discord", "avatar_url": "https://example.org/logo.png"},
+            "network": {"id": "1234", "avatar_url": "mxc://example.org/guild"}
+        }});
+        assert_eq!(
+            bridge_view(&event.to_string()),
+            Some(BridgeView {
+                network: "discord".to_owned(),
+                avatar_url: None,
+            })
+        );
+    }
 
     #[test]
     fn a_room_preview_uses_valid_forwarded_content() {

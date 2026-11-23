@@ -13,7 +13,6 @@ import {
   resolveProxy,
   stripProxyHtml,
   testPersona,
-  triggerLabel,
 } from './persona';
 
 function persona(id: string, triggers: PersonaTriggerView[] = []): PersonaView {
@@ -178,8 +177,8 @@ describe('alternateAvatarId', () => {
     );
   });
 
-  it('keeps the held avatar when a shorthand for the same persona names none', () => {
-    expect(alternateAvatarId(kris, trigger('k:'), held)).toBe('smile');
+  it('does not keep the held avatar when a shorthand for the same persona names none', () => {
+    expect(alternateAvatarId(kris, trigger('k:'), held)).toBe(null);
   });
 
   it('ignores an avatar held for another persona', () => {
@@ -274,6 +273,15 @@ describe('resolvePersona', () => {
     expect(resolvePersona({ personas, room: false, spaces: [space], now: 1000 })).toBeUndefined();
   });
 
+  it('sends as the account in a room or space set to it, while a trigger still proxies', () => {
+    const account = { persona_id: 'Kris', valid_until: null, alternate_avatar_id: null };
+    expect(resolvePersona({ personas, room: 'account', account, now: 1000 })).toBeUndefined();
+    expect(resolvePersona({ personas, spaces: ['account'], account, now: 1000 })).toBeUndefined();
+    expect(
+      resolvePersona({ personas, proxied: robin, room: 'account', account, now: 1000 })?.id
+    ).toBe('Robin');
+  });
+
   it('lets a room selection override a space that is off', () => {
     const resolved = resolvePersona({
       personas,
@@ -311,13 +319,5 @@ describe('projectPersona', () => {
     );
     expect(projected.triggers).toBeUndefined();
     expect(projected.pluralkit).toBeUndefined();
-  });
-});
-
-describe('triggerLabel', () => {
-  it('shows where the text sits', () => {
-    expect(triggerLabel(trigger('k:'))).toBe('k:text');
-    expect(triggerLabel(trigger('[', ']'))).toBe('[text]');
-    expect(triggerLabel(trigger(null, '-k'))).toBe('text-k');
   });
 });

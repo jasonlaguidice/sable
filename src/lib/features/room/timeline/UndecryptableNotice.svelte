@@ -3,7 +3,9 @@
   import LockSimpleIcon from 'phosphor-svelte/lib/LockSimpleIcon';
   import ShieldWarningIcon from 'phosphor-svelte/lib/ShieldWarningIcon';
   import type { Component } from 'svelte';
-  import { ClockCounterClockwiseIcon, DevicesIcon, type IconComponentProps } from 'phosphor-svelte';
+  import ClockCounterClockwiseIcon from 'phosphor-svelte/lib/ClockCounterClockwiseIcon';
+  import DevicesIcon from 'phosphor-svelte/lib/DevicesIcon';
+  import type { IconComponentProps } from 'phosphor-svelte';
   import ProhibitIcon from 'phosphor-svelte/lib/ProhibitIcon';
   import type { UtdCauseView } from '#src/generated/protocol';
 
@@ -57,6 +59,7 @@
 <button
   type="button"
   class={['btn', 'undecryptable', { critical }]}
+  aria-haspopup="dialog"
   onclick={() => {
     detailsOpen = true;
   }}
@@ -142,9 +145,17 @@
     }
 
     &:hover {
+      background-color: var(--surface-container-hover);
       cursor: pointer;
+    }
 
-      /* background-color: var(--surface-var-container-hover); */
+    &:active {
+      background-color: var(--surface-container-active);
+    }
+
+    &:focus-visible {
+      outline: var(--focus-ring-width) solid var(--focus-ring);
+      outline-offset: var(--space-050);
     }
   }
 

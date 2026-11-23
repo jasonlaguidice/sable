@@ -1,7 +1,7 @@
-use crate::api::personas::DisableRoomParams;
 use crate::api::personas::ReorderParams;
 use crate::api::personas::SaveParams;
 use crate::api::personas::SetSelectionParams;
+use crate::api::personas::{AccountRoomParams, DisableRoomParams};
 use std::collections::{BTreeMap, BTreeSet};
 
 use matrix_sdk::Room;
@@ -23,7 +23,7 @@ use crate::profiles::pronoun_sets;
 use crate::protocol::PersonaAlternateAvatarView;
 use crate::protocol::{
     PerMessageProfileView, PersonaCatalogView, PersonaSelectionView, PersonaSortFlagsView,
-    PersonaTriggerView, PersonaView, PluralkitImportView, PronounView, RpcError,
+    PersonaTriggerView, PersonaView, PluralkitImportView, PronounView, RpcCode, RpcError,
 };
 
 const CATALOG_V3: &str = "fi.mau.msc4461.per_message_profiles.v3";
@@ -40,8 +40,12 @@ pub(crate) fn is_persona_event(event_type: &str) -> bool {
             .is_some_and(|scope| scope.starts_with('.'))
 }
 
+fn selection_type(scope: &str) -> String {
+    format!("{SELECTION_PREFIX}.{scope}")
+}
+
 fn selection_event(scope: &str) -> GlobalAccountDataEventType {
-    GlobalAccountDataEventType::from(format!("{SELECTION_PREFIX}.{scope}"))
+    GlobalAccountDataEventType::from(selection_type(scope))
 }
 
 #[serde_as]
@@ -628,6 +632,8 @@ struct AccountSelectionOut {
 #[derive(Debug, Clone)]
 enum RoomAssociation {
     Persona(PersonaSelectionView),
+    /// Sends as the account, while typed triggers still pick a persona.
+    Account,
     Disabled,
 }
 
@@ -635,6 +641,7 @@ impl Serialize for RoomAssociation {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::Persona(selection) => SelectionOut::from(selection).serialize(serializer),
+            Self::Account => serializer.serialize_bool(true),
             Self::Disabled => serializer.serialize_bool(false),
         }
     }
@@ -651,7 +658,7 @@ impl AssociationIn {
     fn into_association(self) -> Option<RoomAssociation> {
         match self {
             Self::Off(false) => Some(RoomAssociation::Disabled),
-            Self::Off(true) => None,
+            Self::Off(true) => Some(RoomAssociation::Account),
             Self::Persona(selection) => selection.into_view().map(RoomAssociation::Persona),
         }
     }
@@ -849,7 +856,7 @@ fn catalog_from_backup(backup: &str) -> Option<Value> {
 #[cfg(not(target_family = "wasm"))]
 async fn space_associations(
     client: &matrix_sdk::Client,
-    room_id: &matrix_sdk::ruma::RoomId,
+    room_id: &ruma::RoomId,
     associations: &BTreeMap<String, RoomAssociation>,
 ) -> Vec<RoomAssociation> {
     let mut rooms = vec![room_id.to_owned()];
@@ -875,10 +882,81 @@ async fn space_associations(
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub(crate) async fn notification_profile(
+fn persona_profile(
+    persona: &PersonaView,
+    alternate_avatar_id: Option<&str>,
+) -> PerMessageProfileView {
+    let avatar_url = alternate_avatar_id
+        .and_then(|id| {
+            persona
+                .alternate_avatars
+                .as_ref()?
+                .iter()
+                .find(|avatar| avatar.id == id)
+        })
+        .map_or_else(
+            || persona.avatar_url.clone(),
+            |avatar| Some(avatar.avatar_url.clone()),
+        );
+    PerMessageProfileView {
+        id: Some(persona.id.clone()),
+        display_name: sable_model::text::visible_name(persona.display_name.clone()),
+        avatar_url,
+        pronouns: persona.pronouns.clone(),
+        color_on_light: persona.color_on_light.clone(),
+        color_on_dark: persona.color_on_dark.clone(),
+        has_fallback: false,
+        biography: None,
+        banner_url: None,
+        is_animal: None,
+        has_animal: None,
+        animal_need: None,
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn proxied<'catalog>(
+    personas: &'catalog [PersonaView],
+    body: &str,
+) -> Option<(String, &'catalog PersonaView, Option<&'catalog str>)> {
+    personas.iter().find_map(|persona| {
+        persona.triggers.iter().find_map(|trigger| {
+            let text = sable_model::proxy::proxy_body(
+                trigger.prefix.as_deref(),
+                trigger.suffix.as_deref(),
+                trigger.keep_trigger,
+                body,
+            )?;
+            Some((text, persona, trigger.alternate_avatar_id.as_deref()))
+        })
+    })
+}
+
+/// Off when the synced settings cannot be read: shorthands are opt-in.
+#[cfg(not(target_family = "wasm"))]
+async fn proxying_enabled(client: &matrix_sdk::Client) -> bool {
+    const SETTINGS: &str = "moe.sable.next.settings";
+    let key = crate::sealed_account_data::cached_key(client).await;
+    match crate::sealed_account_data::read_document(client, SETTINGS, true, key).await {
+        Ok(settings) => settings
+            .content
+            .as_ref()
+            .and_then(|content| content.pointer("/settings/personaProxying"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        Err(error) => {
+            tracing::warn!("synced settings unavailable for a notification reply: {error}");
+            false
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) async fn notification_reply(
     client: &matrix_sdk::Client,
-    room_id: &matrix_sdk::ruma::RoomId,
-) -> matrix_sdk::Result<Option<PerMessageProfileView>> {
+    room_id: &ruma::RoomId,
+    body: &str,
+) -> matrix_sdk::Result<(String, Option<PerMessageProfileView>)> {
     async fn data(
         client: &matrix_sdk::Client,
         event_type: GlobalAccountDataEventType,
@@ -890,6 +968,20 @@ pub(crate) async fn notification_profile(
             .map(|raw| raw.deserialize_as::<Value>().map_err(Into::into))
             .transpose()
     }
+    let catalog = match data(client, CATALOG_V3.into()).await? {
+        Some(catalog) => Some(catalog),
+        None => data(client, CATALOG_V2.into()).await?,
+    };
+    let personas = catalog
+        .as_ref()
+        .map(personas_from_catalog)
+        .unwrap_or_default();
+    if proxying_enabled(client).await
+        && let Some((text, persona, alternate)) = proxied(&personas, body)
+    {
+        return Ok((text, Some(persona_profile(persona, alternate))));
+    }
+
     let associations = data(client, selection_event("roomassociation"))
         .await?
         .as_ref()
@@ -897,9 +989,9 @@ pub(crate) async fn notification_profile(
         .unwrap_or_default();
     if matches!(
         associations.get(room_id.as_str()),
-        Some(RoomAssociation::Disabled)
+        Some(RoomAssociation::Account | RoomAssociation::Disabled)
     ) {
-        return Ok(None);
+        return Ok((body.to_owned(), None));
     }
     let account = data(client, selection_event("globalassociation"))
         .await?
@@ -910,20 +1002,12 @@ pub(crate) async fn notification_profile(
                 .association?
                 .into_view()
         });
-    let catalog = match data(client, CATALOG_V3.into()).await? {
-        Some(catalog) => Some(catalog),
-        None => data(client, CATALOG_V2.into()).await?,
-    };
-    let personas = catalog
-        .as_ref()
-        .map(personas_from_catalog)
-        .unwrap_or_default();
     let mut selections = space_associations(client, room_id, &associations).await;
     selections.extend(account.map(RoomAssociation::Persona));
-    let now = u64::from(matrix_sdk::ruma::MilliSecondsSinceUnixEpoch::now().0);
+    let now = crate::now_ms();
     for association in selections {
         let selection = match association {
-            RoomAssociation::Disabled => return Ok(None),
+            RoomAssociation::Account | RoomAssociation::Disabled => break,
             RoomAssociation::Persona(selection) => selection,
         };
         if selection.valid_until.is_some_and(|until| until <= now) {
@@ -933,37 +1017,11 @@ pub(crate) async fn notification_profile(
             .iter()
             .find(|profile| profile.id == selection.persona_id)
         {
-            let avatar_url = selection
-                .alternate_avatar_id
-                .as_ref()
-                .and_then(|id| {
-                    persona
-                        .alternate_avatars
-                        .as_ref()?
-                        .iter()
-                        .find(|avatar| &avatar.id == id)
-                })
-                .map_or_else(
-                    || persona.avatar_url.clone(),
-                    |avatar| Some(avatar.avatar_url.clone()),
-                );
-            return Ok(Some(PerMessageProfileView {
-                id: Some(persona.id.clone()),
-                display_name: sable_model::text::visible_name(persona.display_name.clone()),
-                avatar_url,
-                pronouns: persona.pronouns.clone(),
-                color_on_light: persona.color_on_light.clone(),
-                color_on_dark: persona.color_on_dark.clone(),
-                has_fallback: false,
-                biography: None,
-                banner_url: None,
-                is_animal: None,
-                has_animal: None,
-                animal_need: None,
-            }));
+            let profile = persona_profile(persona, selection.alternate_avatar_id.as_deref());
+            return Ok((body.to_owned(), Some(profile)));
         }
     }
-    Ok(None)
+    Ok((body.to_owned(), None))
 }
 
 impl Core {
@@ -1033,7 +1091,7 @@ impl Core {
         content: &AnyMessageLikeEventContent,
         profile: Option<&PerMessageProfileView>,
         forum_title: Option<String>,
-        retained: serde_json::Map<String, Value>,
+        retained: Map<String, Value>,
     ) -> Result<(), RpcError> {
         let event_type = content.event_type().to_string();
         let title = crate::outgoing::forum_title_value(forum_title);
@@ -1073,22 +1131,31 @@ impl Core {
     async fn persona_account_data(
         &self,
         event_type: GlobalAccountDataEventType,
+        fetch: bool,
     ) -> Result<Option<Value>, RpcError> {
-        let Some(raw) = self
-            .global_account_data(event_type, "personas: fetch_account_data")
-            .await?
-        else {
+        let raw = if fetch {
+            self.global_account_data(event_type, "personas: fetch_account_data")
+                .await?
+        } else {
+            let client = self.client().await?;
+            self.with_open_stores(async || client.account().account_data_raw(event_type).await)
+                .await
+                .or_failed(self, "personas: stored_account_data")?
+        };
+        let Some(raw) = raw else {
             return Ok(None);
         };
 
-        raw.deserialize_as::<Value>()
-            .map(Some)
-            .or_failed(self, "personas_deserialize")
+        match raw.deserialize_as::<Value>() {
+            Ok(content @ Value::Object(_)) => Ok(Some(content)),
+            Ok(_) => Err(self.failed("personas_deserialize", "the document is not a JSON object")),
+            Err(error) => Err(self.rpc_error("personas_deserialize", &error)),
+        }
     }
 
-    async fn load_personas(&self) -> Result<Vec<PersonaView>, RpcError> {
+    async fn load_personas(&self, fetch: bool) -> Result<Vec<PersonaView>, RpcError> {
         if let Some(content) = self
-            .persona_account_data(GlobalAccountDataEventType::from(CATALOG_V3))
+            .persona_account_data(GlobalAccountDataEventType::from(CATALOG_V3), fetch)
             .await?
             && content.get("profiles").is_some()
         {
@@ -1096,14 +1163,14 @@ impl Core {
         }
 
         let Some(content) = self
-            .persona_account_data(GlobalAccountDataEventType::from(CATALOG_V2))
+            .persona_account_data(GlobalAccountDataEventType::from(CATALOG_V2), fetch)
             .await?
         else {
             return Ok(Vec::new());
         };
 
         let personas = personas_from_catalog(&content);
-        if personas.is_empty() {
+        if personas.is_empty() || !fetch {
             return Ok(personas);
         }
 
@@ -1114,7 +1181,7 @@ impl Core {
     /// A backup file is the v3 catalog event wrapped under its own type.
     pub(crate) async fn persona_backup(&self) -> Result<String, RpcError> {
         let content = self
-            .persona_account_data(GlobalAccountDataEventType::from(CATALOG_V3))
+            .persona_account_data(GlobalAccountDataEventType::from(CATALOG_V3), true)
             .await?;
         serde_json::to_string_pretty(&json!({ CATALOG_V3: content }))
             .or_failed(self, "persona_backup")
@@ -1123,12 +1190,12 @@ impl Core {
     pub(crate) fn check_persona_backup(backup: &str) -> Result<(), RpcError> {
         catalog_from_backup(backup)
             .map(drop)
-            .ok_or(RpcError::InvalidBackup)
+            .ok_or_else(|| RpcCode::InvalidBackup.into())
     }
 
     pub(crate) async fn restore_persona_backup(&self, backup: &str) -> Result<(), RpcError> {
         let _guard = self.account_data_lock.lock().await;
-        let catalog = catalog_from_backup(backup).ok_or(RpcError::InvalidBackup)?;
+        let catalog = catalog_from_backup(backup).ok_or(RpcCode::InvalidBackup)?;
         self.put_global_account_data(
             GlobalAccountDataEventType::from(CATALOG_V3),
             &catalog,
@@ -1148,9 +1215,12 @@ impl Core {
         .await
     }
 
-    async fn account_selection(&self) -> Result<Option<PersonaSelectionView>, RpcError> {
+    async fn account_selection(
+        &self,
+        fetch: bool,
+    ) -> Result<Option<PersonaSelectionView>, RpcError> {
         Ok(self
-            .persona_account_data(selection_event("globalassociation"))
+            .persona_account_data(selection_event("globalassociation"), fetch)
             .await?
             .as_ref()
             .and_then(|content| {
@@ -1161,34 +1231,53 @@ impl Core {
             }))
     }
 
-    async fn room_selections(&self) -> Result<BTreeMap<String, RoomAssociation>, RpcError> {
+    async fn room_selections(
+        &self,
+        fetch: bool,
+    ) -> Result<BTreeMap<String, RoomAssociation>, RpcError> {
         Ok(self
-            .persona_account_data(selection_event("roomassociation"))
+            .persona_account_data(selection_event("roomassociation"), fetch)
             .await?
             .as_ref()
             .map(room_associations)
             .unwrap_or_default())
     }
 
-    pub(crate) async fn personas(&self) -> Result<PersonaCatalogView, RpcError> {
-        let _guard = self.account_data_lock.lock().await;
+    async fn catalog_view(&self, fetch: bool) -> Result<PersonaCatalogView, RpcError> {
         let mut rooms = BTreeMap::new();
+        let mut account_rooms = Vec::new();
         let mut disabled_rooms = Vec::new();
-        for (room_id, association) in self.room_selections().await? {
+        for (room_id, association) in self.room_selections(fetch).await? {
             match association {
                 RoomAssociation::Persona(selection) => {
                     rooms.insert(room_id, selection);
                 }
+                RoomAssociation::Account => account_rooms.push(room_id),
                 RoomAssociation::Disabled => disabled_rooms.push(room_id),
             }
         }
 
         Ok(PersonaCatalogView {
-            personas: self.load_personas().await?,
-            account: self.account_selection().await?,
+            personas: self.load_personas(fetch).await?,
+            account: self.account_selection(fetch).await?,
             rooms,
+            account_rooms,
             disabled_rooms,
         })
+    }
+
+    pub(crate) async fn personas(&self) -> Result<PersonaCatalogView, RpcError> {
+        let _guard = self.account_data_lock.lock().await;
+        match self.catalog_view(true).await {
+            Ok(catalog) => Ok(catalog),
+            Err(error) => {
+                tracing::warn!(
+                    ?error,
+                    "using the stored persona catalog after a fetch failed"
+                );
+                self.catalog_view(false).await
+            }
+        }
     }
 
     pub(crate) async fn save_persona(
@@ -1201,7 +1290,7 @@ impl Core {
     ) -> Result<Vec<PersonaView>, RpcError> {
         let _guard = self.account_data_lock.lock().await;
         let replaced = previous_id.unwrap_or_else(|| persona.id.clone());
-        let mut personas = self.load_personas().await?;
+        let mut personas = self.load_personas(true).await?;
 
         personas.retain(|existing| existing.id != persona.id || existing.id == replaced);
         match personas.iter_mut().find(|existing| existing.id == replaced) {
@@ -1223,7 +1312,7 @@ impl Core {
 
     pub(crate) async fn remove_persona(&self, id: &str) -> Result<Vec<PersonaView>, RpcError> {
         let _guard = self.account_data_lock.lock().await;
-        let mut personas = self.load_personas().await?;
+        let mut personas = self.load_personas(true).await?;
         personas.retain(|persona| persona.id != id);
 
         self.save_personas(&personas).await?;
@@ -1237,7 +1326,7 @@ impl Core {
         ReorderParams { ids }: ReorderParams,
     ) -> Result<Vec<PersonaView>, RpcError> {
         let _guard = self.account_data_lock.lock().await;
-        let personas = self.load_personas().await?;
+        let personas = self.load_personas(true).await?;
         let mut reordered = Vec::with_capacity(personas.len());
         for id in ids {
             if let Some(persona) = personas.iter().find(|persona| persona.id == id)
@@ -1258,64 +1347,85 @@ impl Core {
     }
 
     async fn repoint_selections(&self, from: &str, to: Option<&str>) -> Result<(), RpcError> {
-        if let Some(account) = self.account_selection().await?
-            && account.persona_id == from
-        {
-            let selection = to.map(|id| PersonaSelectionView {
-                persona_id: id.to_owned(),
-                alternate_avatar_id: account.alternate_avatar_id,
-                valid_until: account.valid_until,
-            });
-            self.put_global_account_data(
-                selection_event("globalassociation"),
-                &AccountSelectionOut {
+        self.update_account_data_locked(
+            &[&selection_type("globalassociation")],
+            "personas",
+            async |current| {
+                let Some(account) = current.as_ref().and_then(|content| {
+                    AccountSelectionIn::deserialize(content)
+                        .ok()?
+                        .association?
+                        .into_view()
+                }) else {
+                    return Ok(None);
+                };
+                if account.persona_id != from {
+                    return Ok(None);
+                }
+                let selection = to.map(|id| PersonaSelectionView {
+                    persona_id: id.to_owned(),
+                    alternate_avatar_id: account.alternate_avatar_id,
+                    valid_until: account.valid_until,
+                });
+                serde_json::to_value(AccountSelectionOut {
                     association: selection.as_ref().map(Into::into),
-                },
-                "personas",
-            )
-            .await?;
-        }
+                })
+                .map(Some)
+                .or_failed(self, "personas")
+            },
+        )
+        .await?;
 
-        let mut rooms = self.room_selections().await?;
-        let affected: Vec<String> = rooms
-            .iter()
-            .filter(|(_, association)| {
-                matches!(association, RoomAssociation::Persona(selection) if selection.persona_id == from)
-            })
-            .map(|(room_id, _)| room_id.clone())
-            .collect();
-        if affected.is_empty() {
-            return Ok(());
-        }
+        self.edit_room_selections(|rooms| {
+            let affected: Vec<String> = rooms
+                .iter()
+                .filter(|(_, association)| {
+                    matches!(association, RoomAssociation::Persona(selection) if selection.persona_id == from)
+                })
+                .map(|(room_id, _)| room_id.clone())
+                .collect();
+            if affected.is_empty() {
+                return false;
+            }
 
-        for room_id in affected {
-            match to {
-                Some(id) => {
-                    if let Some(RoomAssociation::Persona(selection)) = rooms.get_mut(&room_id) {
-                        id.clone_into(&mut selection.persona_id);
+            for room_id in affected {
+                match to {
+                    Some(id) => {
+                        if let Some(RoomAssociation::Persona(selection)) = rooms.get_mut(&room_id) {
+                            id.clone_into(&mut selection.persona_id);
+                        }
+                    }
+                    None => {
+                        rooms.remove(&room_id);
                     }
                 }
-                None => {
-                    rooms.remove(&room_id);
-                }
             }
-        }
-
-        self.write_room_selections(rooms).await
+            true
+        })
+        .await
     }
 
-    async fn write_room_selections(
+    async fn edit_room_selections(
         &self,
-        rooms: BTreeMap<String, RoomAssociation>,
+        edit: impl FnOnce(&mut BTreeMap<String, RoomAssociation>) -> bool,
     ) -> Result<(), RpcError> {
-        self.put_global_account_data(
-            selection_event("roomassociation"),
-            &RoomAssociationsOut {
-                associations: rooms,
-            },
+        self.update_account_data_locked(
+            &[&selection_type("roomassociation")],
             "personas",
+            async |current| {
+                let mut rooms = current.as_ref().map(room_associations).unwrap_or_default();
+                if !edit(&mut rooms) {
+                    return Ok(None);
+                }
+                serde_json::to_value(RoomAssociationsOut {
+                    associations: rooms,
+                })
+                .map(Some)
+                .or_failed(self, "personas")
+            },
         )
         .await
+        .map(drop)
     }
 
     pub(crate) async fn set_persona_selection(
@@ -1346,17 +1456,18 @@ impl Core {
                 .await;
         };
 
-        let mut rooms = self.room_selections().await?;
-        match selection {
-            Some(selection) => {
-                rooms.insert(room_id.to_string(), RoomAssociation::Persona(selection));
+        self.edit_room_selections(|rooms| {
+            match selection {
+                Some(selection) => {
+                    rooms.insert(room_id.to_string(), RoomAssociation::Persona(selection));
+                }
+                None => {
+                    rooms.remove(room_id.as_str());
+                }
             }
-            None => {
-                rooms.remove(room_id.as_str());
-            }
-        }
-
-        self.write_room_selections(rooms).await
+            true
+        })
+        .await
     }
 
     pub(crate) async fn disable_room_personas(
@@ -1364,9 +1475,23 @@ impl Core {
         DisableRoomParams { room_id }: DisableRoomParams,
     ) -> Result<(), RpcError> {
         let _guard = self.account_data_lock.lock().await;
-        let mut rooms = self.room_selections().await?;
-        rooms.insert(room_id.to_string(), RoomAssociation::Disabled);
-        self.write_room_selections(rooms).await
+        self.edit_room_selections(|rooms| {
+            rooms.insert(room_id.to_string(), RoomAssociation::Disabled);
+            true
+        })
+        .await
+    }
+
+    pub(crate) async fn account_room_personas(
+        &self,
+        AccountRoomParams { room_id }: AccountRoomParams,
+    ) -> Result<(), RpcError> {
+        let _guard = self.account_data_lock.lock().await;
+        self.edit_room_selections(|rooms| {
+            rooms.insert(room_id.to_string(), RoomAssociation::Account);
+            true
+        })
+        .await
     }
 }
 
@@ -1500,6 +1625,25 @@ mod tests {
                     "!kris:example.org": { "profileId": "kris", "validUntil": 20 },
                 }
             })
+        );
+    }
+
+    #[test]
+    fn a_room_sending_as_the_account_round_trips_as_true() {
+        let content = json!({ "associations": { "!plain:example.org": true } });
+
+        let rooms = room_associations(&content);
+
+        assert!(matches!(
+            rooms.get("!plain:example.org"),
+            Some(RoomAssociation::Account)
+        ));
+        assert_eq!(
+            serde_json::to_value(RoomAssociationsOut {
+                associations: rooms
+            })
+            .expect("serializable"),
+            content
         );
     }
 
@@ -1824,5 +1968,48 @@ mod tests {
             display_name: None,
             ..profile("Kris", true)
         }
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_server_serves_the_stored_catalog() {
+        use crate::{Core, session::Session, store::MemorySessionStore};
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use matrix_sdk_ui::sync_service::SyncService;
+        use std::sync::Arc;
+        use wiremock::{
+            Mock, ResponseTemplate,
+            matchers::{method, path_regex},
+        };
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        server
+            .mock_sync()
+            .ok_and_run(&client, |builder| {
+                builder.add_custom_global_account_data(json!({
+                    "type": super::CATALOG_V3,
+                    "content": { "profiles": [{ "id": "kris", "displayname": "Kris" }] }
+                }));
+            })
+            .await;
+        let (core, _events) =
+            Core::new("offline-personas", Box::new(MemorySessionStore::default()));
+        *core.session.write().await = Some(Session {
+            account_id: "test".into(),
+            client: client.clone(),
+            sync_service: Arc::new(SyncService::builder(client.clone()).build().await.unwrap()),
+            homeserver: server.server().uri(),
+            oauth: false,
+        });
+        let _unreachable = Mock::given(method("GET"))
+            .and(path_regex("/account_data/"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount_as_scoped(server.server())
+            .await;
+
+        let catalog = core.personas().await.unwrap();
+
+        assert_eq!(catalog.personas.len(), 1);
+        assert_eq!(catalog.personas[0].id, "kris");
     }
 }

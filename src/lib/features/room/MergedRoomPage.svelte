@@ -35,7 +35,7 @@
   import { mergeTypingUsers } from '#lib/rooms/merge-typing.js';
   import { matrixToUrl, roomSectionPath } from '#lib/rooms/permalink.js';
   import { useRoomList } from '#lib/rooms/room-list.svelte.js';
-  import { preferences, readReceiptIsPrivate } from '#lib/settings/preferences.svelte.js';
+  import { preferences } from '#lib/settings/preferences.svelte.js';
   import { toasts } from '#lib/ui/toasts.svelte.js';
   import Avatar from '#lib/ui/primitives/Avatar.svelte';
   import DialogFrame from '#lib/ui/primitives/DialogFrame.svelte';
@@ -54,6 +54,7 @@
   import type { ReplyVersion } from './messages/reply-preview.js';
   import MergeTargetPicker from '#lib/features/composer/MergeTargetPicker.svelte';
   import { PinnedEvents, providePinnedEvents } from './timeline/pinned-events.svelte.js';
+  import type { TimelineCallbacks } from './timeline/timeline-row.svelte.js';
   import { provideRoomMemberNames } from './members/room-member-names.js';
   import ScheduledMessages from '#lib/features/composer/ScheduledMessages.svelte';
   import ConversationComposer from './conversation/ConversationComposer.svelte';
@@ -285,7 +286,7 @@
   let unread = $derived(merge ? mergeHasUnread(merge, roomList.unreadForMerge) : false);
 
   function markConversationRead(): void {
-    if (merge) markMergeRead(merge, roomList.rooms, core.rpc.timeline, readReceiptIsPrivate());
+    if (merge) markMergeRead(merge, roomList.rooms, core.rpc.timeline);
   }
 
   function markConversationUnread(): void {
@@ -501,6 +502,23 @@
     onEdit(last.itemId, last.body, last.html);
   }
 
+  const timelineCallbacks: TimelineCallbacks = {
+    onMatrixLink: handleMatrixLink,
+    onCopyLink: copyEventLink,
+    onMarkUnread: markUnreadFrom,
+    onSenderProfile,
+    onMentionUser: mentionUser,
+    onRetrySend: conversation.retrySend,
+    onCancelSend: conversation.cancelSend,
+    onToggleReaction: conversation.toggleReaction,
+    onDelete: conversation.redact,
+    onReply,
+    onEdit,
+    onOpenMedia: (eventId) => mediaViewerState.open(eventId, () => timeline.items, jumpToEvent),
+    onVotePoll: conversation.votePoll,
+    onEndPoll: conversation.endPoll,
+  };
+
   // Active send target
   let permissions = $state<RoomPermissionsView | null>(null);
   $effect(() => {
@@ -543,7 +561,6 @@
           await core.rpc.timeline.markRead({
             room_id: childRoomId,
             event_id: childEventId,
-            private_receipt: readReceiptIsPrivate(),
             thread_root: null,
             subscription: null,
             fully_read: false,
@@ -641,22 +658,8 @@
       onRequestHistory={requestHistory}
       onRequestFuture={requestFuture}
       onRead={markRead}
-      onMatrixLink={handleMatrixLink}
-      onCopyLink={copyEventLink}
-      onMarkUnread={markUnreadFrom}
-      {onSenderProfile}
-      onMentionUser={mentionUser}
-      onRetrySend={conversation.retrySend}
-      onCancelSend={conversation.cancelSend}
-      onToggleReaction={conversation.toggleReaction}
-      onDelete={conversation.redact}
-      {onReply}
-      {onEdit}
+      callbacks={timelineCallbacks}
       onJumpToEvent={jumpToEvent}
-      onOpenMedia={(eventId: string) =>
-        mediaViewerState.open(eventId, () => timeline.items, jumpToEvent)}
-      onVotePoll={conversation.votePoll}
-      onEndPoll={conversation.endPoll}
       readOnly={permissions ? !permissions.can_post : false}
       canRedactOthers={permissions?.can_redact_others ?? false}
       currentUserId={core.session?.user_id ?? null}
@@ -720,9 +723,6 @@
     loading={membersLoading}
     modal
     {loadMembership}
-    onClose={() => {
-      membersOpen = false;
-    }}
     onMemberProfile={openProfile}
   />
 </DialogFrame>

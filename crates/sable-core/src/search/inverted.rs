@@ -13,6 +13,7 @@ pub(super) struct InvertedIndex<K> {
     lengths: HashMap<K, u32>,
     total_length: u64,
     removed: HashSet<K>,
+    deferred: bool,
 }
 
 impl<K: Copy + Eq + Hash> InvertedIndex<K> {
@@ -22,10 +23,22 @@ impl<K: Copy + Eq + Hash> InvertedIndex<K> {
             lengths: HashMap::with_capacity(documents),
             total_length: 0,
             removed: HashSet::new(),
+            deferred: false,
         }
     }
 
+    pub(super) const fn defer(&mut self, deferred: bool) {
+        self.deferred = deferred;
+    }
+
+    pub(super) const fn is_deferred(&self) -> bool {
+        self.deferred
+    }
+
     pub(super) fn add_document(&mut self, key: K, text: &str) {
+        if self.deferred {
+            return;
+        }
         let terms = tokenize::tokenize(text);
         let mut counts: HashMap<&str, u32> = HashMap::with_capacity(terms.len());
         for term in &terms {
@@ -202,20 +215,20 @@ mod tests {
     #[test]
     fn test_short_words_must_match_exactly() {
         let index = index(&["the cat sat"]);
-        assert_eq!(ranked(&index, "cot"), [] as [u32; 0]);
+        assert_eq!(ranked(&index, "cot"), Vec::<u32>::new());
     }
 
     #[test]
     fn test_the_first_letter_must_match() {
         let index = index(&["a great delegate"]);
-        assert_eq!(ranked(&index, "selegate"), [] as [u32; 0]);
+        assert_eq!(ranked(&index, "selegate"), Vec::<u32>::new());
     }
 
     #[test]
     fn test_words_with_digits_must_match_exactly() {
         let index = index(&["release 20240 ticket1420"]);
-        assert_eq!(ranked(&index, "20250"), [] as [u32; 0]);
-        assert_eq!(ranked(&index, "ticket1402"), [] as [u32; 0]);
+        assert_eq!(ranked(&index, "20250"), Vec::<u32>::new());
+        assert_eq!(ranked(&index, "ticket1402"), Vec::<u32>::new());
     }
 
     #[test]

@@ -8,9 +8,9 @@ use matrix_sdk::ruma::{
 
 use super::membership::{self, CallMember, StickyMemberships};
 use super::runtime::merge_sticky;
-use super::{keys, sfu, sticky};
+use super::{sfu, sticky};
 use crate::Core;
-use crate::protocol::{CallMode, CallModeReason, CallSessionId, RpcError};
+use crate::protocol::{CallMode, CallModeReason, CallSessionId, RpcCode, RpcError};
 
 fn select_mode(
     requested: Option<CallMode>,
@@ -19,7 +19,7 @@ fn select_mode(
 ) -> Result<CallMode, RpcError> {
     if let Some(mode) = requested {
         return if mode == CallMode::Matrix2 && !sticky_available {
-            Err(RpcError::Unsupported)
+            Err(RpcCode::Unsupported.into())
         } else {
             Ok(mode)
         };
@@ -79,7 +79,7 @@ async fn sync_sticky(
     match sync.sync(room, Duration::ZERO).await {
         Ok(events) => {
             for event in events {
-                event.apply(&mut sticky_members, encrypted, keys::now_ms());
+                event.apply(&mut sticky_members, encrypted, crate::now_ms());
             }
             sticky_sync = Some(sync);
         }
@@ -123,7 +123,7 @@ async fn resolve_service(
         let url = core
             .resolve_focus(members, configured, room)
             .await
-            .ok_or(RpcError::NoCallFocus)?;
+            .ok_or(RpcCode::NoCallFocus)?;
         return Ok((url, None));
     }
     if let Some(url) = stable_services.first() {
@@ -140,7 +140,7 @@ async fn resolve_service(
                     .map(|server| (url.clone(), server.clone()))
             })
         })
-        .ok_or(RpcError::NoCallFocus)?;
+        .ok_or(RpcCode::NoCallFocus)?;
     Ok((url, Some(server)))
 }
 
@@ -172,7 +172,7 @@ fn own_member(
     focus_server: Option<OwnedServerName>,
 ) -> CallMember {
     let (identity, member_id) = own_identity(&user, &device, mode, wire);
-    let now = keys::now_ms();
+    let now = crate::now_ms();
     CallMember {
         user_id: user,
         device_id: Some(device),
@@ -199,8 +199,8 @@ pub(super) async fn discover(
     requested: Option<CallMode>,
 ) -> Result<Discovered, RpcError> {
     let client = room.client();
-    let user = client.user_id().ok_or(RpcError::NotLoggedIn)?.to_owned();
-    let device = client.device_id().ok_or(RpcError::NotLoggedIn)?.to_owned();
+    let user = client.user_id().ok_or(RpcCode::NotLoggedIn)?.to_owned();
+    let device = client.device_id().ok_or(RpcCode::NotLoggedIn)?.to_owned();
     let encrypted = core.room_is_encrypted(room).await?;
     let features = client.unstable_features().await.unwrap_or_default();
     let (mut sticky_members, sticky_sync) = if features.contains(&"org.matrix.msc4354".into()) {
@@ -209,9 +209,9 @@ pub(super) async fn discover(
         (StickyMemberships::default(), None)
     };
     for event in sticky::live_events(room) {
-        event.apply(&mut sticky_members, encrypted, keys::now_ms());
+        event.apply(&mut sticky_members, encrypted, crate::now_ms());
     }
-    let sticky_candidates = sticky_members.members(keys::now_ms());
+    let sticky_candidates = sticky_members.members(crate::now_ms());
     let stable_supported = features.contains(&"org.matrix.msc4143.stable".into());
     let stable_services = if stable_supported {
         super::stable_transports(&client).await

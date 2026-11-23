@@ -511,14 +511,27 @@ pub(super) struct StoredCrawl {
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct StoredCrawlRoom {
+    #[serde(default)]
+    pub(super) shared_resume: bool,
+    #[serde(default)]
+    pub(super) frontier: Option<u64>,
+    #[serde(default = "default_gapped")]
+    pub(super) gapped: bool,
     pub(super) token: Option<String>,
     pub(super) reached_start: bool,
     #[serde(default)]
     pub(super) cover: Option<Cover>,
 }
 
+const fn default_gapped() -> bool {
+    // Older checkpoints did not track undecryptable events.
+    true
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Cover {
+    #[serde(default)]
+    pub(super) anchor: Option<OwnedEventId>,
     pub(super) from: u64,
     pub(super) until: u64,
     pub(super) resume: Option<String>,
@@ -661,9 +674,15 @@ pub(crate) async fn reset_state_cache(
 
     let database = matrix_sdk::STATE_STORE_DATABASE_NAME;
     let replacement = temporary.path().join(database);
-    std::fs::File::open(&replacement)
+    // Windows refuses to flush a handle opened for reading only.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&replacement)
         .and_then(|file| file.sync_all())
-        .map_err(StoreError::backend)?;
+        .map_err(|source| StoreError::Path {
+            path: replacement.clone(),
+            source,
+        })?;
     for suffix in ["-wal", "-shm"] {
         let sidecar = path.join(format!("{database}{suffix}"));
         match std::fs::remove_file(&sidecar) {
@@ -677,7 +696,11 @@ pub(crate) async fn reset_state_cache(
             }
         }
     }
-    std::fs::rename(replacement, path.join(database)).map_err(StoreError::backend)
+    let database = path.join(database);
+    std::fs::rename(replacement, &database).map_err(|source| StoreError::Path {
+        path: database,
+        source,
+    })
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -757,7 +780,7 @@ mod codec_tests {
                 .unwrap(),
             Some(legacy)
         );
-        let rooms: Vec<matrix_sdk::ruma::OwnedRoomId> = serde_json::from_slice(
+        let rooms: Vec<ruma::OwnedRoomId> = serde_json::from_slice(
             &decode(
                 store
                     .get_custom_value(&super::rooms_key())

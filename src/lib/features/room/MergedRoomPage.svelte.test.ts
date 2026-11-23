@@ -149,9 +149,10 @@ const coreStub = (() => {
     mediaConfig: vi.fn(() => Promise.resolve({ upload_size: 100_000_000 })),
   });
   Object.assign(rpc.timeline, {
-    markRead: vi.fn((p: Params) =>
-      coreStub.markRead(text(p.room_id), orNull(p.event_id), p.private_receipt)
-    ),
+    // `timeline.mark_read` params carry no per-call private-receipt flag: the
+    // transport resolves the receipt type from the core-wide flag, so the mock
+    // unwraps the routing pair only.
+    markRead: vi.fn((p: Params) => coreStub.markRead(text(p.room_id), orNull(p.event_id))),
     markUnread: vi.fn((p: Params) => coreStub.markUnread(text(p.room_id), orNull(p.read_marker))),
     pinnedEvents: vi.fn((p: Params) => coreStub.pinnedEvents(text(p.room_id))),
     fetchEventDetails: vi.fn((p: Params) =>
@@ -291,6 +292,7 @@ function room(overrides: Partial<RoomListItemView>): RoomListItemView {
     unread: 0,
     highlight: 0,
     marked_unread: false,
+    bridge: null,
     latest_event: null,
     ...overrides,
     notifying: overrides.notifying ?? overrides.unread ?? 0,
@@ -329,6 +331,8 @@ function messageItem(id: string): TimelineItemView {
     forum_title: null,
     link_previews_removed: null,
     shield: null,
+    shared_by: null,
+    redacted_on_ban: null,
   });
 }
 
@@ -639,8 +643,8 @@ test('reading the merged view fans a read receipt out per child room', async () 
   await runAnimationFrames();
   await vi.advanceTimersByTimeAsync(1_000);
 
-  expect(coreStub.markRead).toHaveBeenCalledWith('!a:example.org', '$m1', false);
-  expect(coreStub.markRead).toHaveBeenCalledWith('!b:example.org', '$m2', false);
+  expect(coreStub.markRead).toHaveBeenCalledWith('!a:example.org', '$m1');
+  expect(coreStub.markRead).toHaveBeenCalledWith('!b:example.org', '$m2');
 
   await unmount(instance);
   vi.useRealTimers();
@@ -1024,13 +1028,16 @@ test('copying a message link resolves its own room, not the picker target', asyn
     row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
     await tick();
     const copyRow = Array.from(document.querySelectorAll('.menu-item')).find((node) =>
-      node.textContent.includes('Copy link')
+      /Copy (?:matrix|external) link/.test(node.textContent)
     );
-    if (!(copyRow instanceof HTMLElement)) throw new Error('"Copy link" menu row not found');
+    if (!(copyRow instanceof HTMLElement))
+      throw new Error('"Copy matrix link" / "Copy external link" menu row not found');
     copyRow.click();
 
     await vi.waitFor(() => {
-      expect(writeText).toHaveBeenCalledWith('https://matrix.to/#/%23discord%3Aexample.org/%24m1');
+      expect(writeText).toHaveBeenCalledWith(
+        'https://link.sable.moe/#/%23discord%3Aexample.org/%24m1'
+      );
     });
     expect(coreStub.roomViaServers).not.toHaveBeenCalled();
 
@@ -1865,12 +1872,8 @@ test('the header menu marks every unread child read while any child is unread', 
   menuItem('Mark as read')?.click();
   await tick();
 
-  expect(coreStub.markRead).toHaveBeenCalledWith('!a:example.org', null, false);
-  expect(coreStub.markRead).not.toHaveBeenCalledWith(
-    '!b:example.org',
-    expect.anything(),
-    expect.anything()
-  );
+  expect(coreStub.markRead).toHaveBeenCalledWith('!a:example.org', null);
+  expect(coreStub.markRead).not.toHaveBeenCalledWith('!b:example.org', expect.anything());
 
   await unmount(instance);
 });
@@ -1985,6 +1988,7 @@ test('fetches a missing reply preview in the child room of the replying message'
       sender_name: null,
       body: null,
       fallback: null,
+      emotes: [],
     },
   };
   const timeline = fakeTimeline({
@@ -2032,7 +2036,12 @@ test("clicking a sender opens their profile with the member data of the message'
   await tick();
   await runAnimationFrames();
 
-  const buttons = document.querySelectorAll<HTMLButtonElement>('.message .avatar-button');
+  // The per-message sender-avatar trigger: `TimelineSenderAvatar` renders the
+  // button per row once `onSenderProfile` reaches the row, so both merged
+  // rows carry one each.
+  const buttons = document.querySelectorAll<HTMLButtonElement>(
+    '.message .sender-avatar-button'
+  );
   expect(buttons).toHaveLength(2);
   buttons[1].click();
 

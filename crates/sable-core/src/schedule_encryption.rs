@@ -12,7 +12,7 @@ use serde_json::value::RawValue;
 
 use crate::Core;
 use crate::ResultExt;
-use crate::protocol::RpcError;
+use crate::protocol::{RpcCode, RpcError};
 
 /// Serialises key sharing so two schedules never distribute one session twice.
 static KEY_SHARING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -35,7 +35,7 @@ impl Core {
         if !room.are_members_synced() {
             room.sync_members()
                 .await
-                .map_err(|error| self.room_error(LABEL, error))?;
+                .map_err(|error| self.rpc_error(LABEL, &error))?;
         }
         let members = self.active_room_members(&client, room).await?;
 
@@ -44,7 +44,7 @@ impl Core {
         self.share_room_key(&client, &base, room).await?;
 
         let machine = base.olm_machine().await;
-        let machine = machine.as_ref().ok_or(RpcError::NotLoggedIn)?;
+        let machine = machine.as_ref().ok_or(RpcCode::NotLoggedIn)?;
         let plain: Raw<AnyMessageLikeEventContent> = Raw::from_json(content.to_owned());
         let encrypted = machine
             .encrypt_room_event_raw(room.room_id(), "m.room.message", &plain)
@@ -75,7 +75,7 @@ impl Core {
         members: &[OwnedUserId],
     ) -> Result<(), RpcError> {
         let machine = base.olm_machine().await;
-        let machine = machine.as_ref().ok_or(RpcError::NotLoggedIn)?;
+        let machine = machine.as_ref().ok_or(RpcCode::NotLoggedIn)?;
 
         let tracked = machine
             .store()
@@ -93,7 +93,7 @@ impl Core {
         if request.device_keys.is_empty() {
             return Ok(());
         }
-        let request = assign!(matrix_sdk::ruma::api::client::keys::get_keys::v3::Request::new(), {
+        let request = assign!(ruma::api::client::keys::get_keys::v3::Request::new(), {
             timeout: request.timeout,
             device_keys: request.device_keys
         });
@@ -101,7 +101,7 @@ impl Core {
         let response = client
             .send(request)
             .await
-            .map_err(|error| self.room_error(LABEL, error.into()))?;
+            .map_err(|error| self.rpc_error(LABEL, &error))?;
         machine
             .mark_request_as_sent(&id, &response)
             .await
@@ -116,7 +116,7 @@ impl Core {
         members: &[OwnedUserId],
     ) -> Result<(), RpcError> {
         let machine = base.olm_machine().await;
-        let machine = machine.as_ref().ok_or(RpcError::NotLoggedIn)?;
+        let machine = machine.as_ref().ok_or(RpcCode::NotLoggedIn)?;
         let Some((id, request)) = machine
             .get_missing_sessions(members.iter().map(|member| &**member))
             .await
@@ -128,7 +128,7 @@ impl Core {
         let response = client
             .send(request)
             .await
-            .map_err(|error| self.room_error(LABEL, error.into()))?;
+            .map_err(|error| self.rpc_error(LABEL, &error))?;
         machine
             .mark_request_as_sent(&id, &response)
             .await
@@ -157,10 +157,10 @@ impl Core {
             let sent = client
                 .send(outgoing)
                 .await
-                .map_err(|error| self.room_error(LABEL, error.into()));
+                .map_err(|error| self.rpc_error(LABEL, &error));
 
             let machine = base.olm_machine().await;
-            let machine = machine.as_ref().ok_or(RpcError::NotLoggedIn)?;
+            let machine = machine.as_ref().ok_or(RpcCode::NotLoggedIn)?;
             match sent {
                 Ok(response) => {
                     machine

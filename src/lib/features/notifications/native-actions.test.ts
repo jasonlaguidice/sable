@@ -23,7 +23,7 @@ function core(accountId = 'account-me') {
   const sendMessage = vi.fn().mockResolvedValue(undefined);
   const markRead = vi.fn().mockResolvedValue(undefined);
   const switchAccount = vi.fn();
-  const accounts = [
+  const accounts: { account_id: string; user_id: string; needs_reauth?: boolean }[] = [
     { account_id: 'account-me', user_id: '@me:example.org' },
     { account_id: 'account-other', user_id: '@other:example.org' },
   ];
@@ -40,7 +40,7 @@ function core(accountId = 'account-me') {
     return Promise.resolve();
   });
 
-  return { client, sendMessage, markRead, switchAccount };
+  return { client, accounts, sendMessage, markRead, switchAccount };
 }
 
 function target(overrides: Partial<NativeNotificationTarget> = {}): NativeNotificationTarget {
@@ -65,7 +65,7 @@ function action(overrides: Partial<NativeNotificationAction> = {}): NativeNotifi
 
 test('a reply is sent and the room is read', async () => {
   const { client, sendMessage, markRead } = core();
-  await performNotificationAction(client, action(), () => false);
+  await performNotificationAction(client, action());
 
   expect(sendMessage).toHaveBeenCalledWith(
     expect.objectContaining({ room_id: '!room:example.org', body: 'on my way' })
@@ -73,7 +73,6 @@ test('a reply is sent and the room is read', async () => {
   expect(markRead).toHaveBeenCalledWith({
     room_id: '!room:example.org',
     event_id: '$event:example.org',
-    private_receipt: false,
     thread_root: null,
     subscription: null,
     fully_read: true,
@@ -82,17 +81,12 @@ test('a reply is sent and the room is read', async () => {
 
 test('marking read sends no message', async () => {
   const { client, sendMessage, markRead } = core();
-  await performNotificationAction(
-    client,
-    action({ actionId: 'sable-mark-read', text: null }),
-    () => true
-  );
+  await performNotificationAction(client, action({ actionId: 'sable-mark-read', text: null }));
 
   expect(sendMessage).not.toHaveBeenCalled();
   expect(markRead).toHaveBeenCalledWith({
     room_id: '!room:example.org',
     event_id: '$event:example.org',
-    private_receipt: true,
     thread_root: null,
     subscription: null,
     fully_read: true,
@@ -101,8 +95,8 @@ test('marking read sends no message', async () => {
 
 test('a blank reply and an unknown action do nothing', async () => {
   const { client, sendMessage, markRead } = core();
-  await performNotificationAction(client, action({ text: null }), () => false);
-  await performNotificationAction(client, action({ actionId: 'sable-snooze' }), () => false);
+  await performNotificationAction(client, action({ text: null }));
+  await performNotificationAction(client, action({ actionId: 'sable-snooze' }));
 
   expect(sendMessage).not.toHaveBeenCalled();
   expect(markRead).not.toHaveBeenCalled();
@@ -110,7 +104,7 @@ test('a blank reply and an unknown action do nothing', async () => {
 
 test('an action for another account switches to it first', async () => {
   const { client, sendMessage, switchAccount } = core('account-other');
-  await performNotificationAction(client, action(), () => false);
+  await performNotificationAction(client, action());
 
   expect(switchAccount).toHaveBeenCalledWith('account-me');
   expect(sendMessage).toHaveBeenCalled();
@@ -131,6 +125,33 @@ test('opening an inactive account notification switches before navigating', asyn
     expect.any(Function)
   );
   expect(switchAccount).toHaveBeenCalledBefore(open);
+});
+
+test('a notification for the active account opens without switching when a stale sign-in shares its user', async () => {
+  const { client, accounts, switchAccount } = core();
+  accounts.unshift({ account_id: 'account-stale', user_id: '@me:example.org', needs_reauth: true });
+  const open = vi.fn();
+
+  await expect(new NativeNotificationOpener(client).open(target(), open)).resolves.toBe('opened');
+
+  expect(switchAccount).not.toHaveBeenCalled();
+  expect(open).toHaveBeenCalled();
+});
+
+test('a notification for an inactive account skips a stale sign-in of the same user', async () => {
+  const { client, accounts, switchAccount } = core();
+  accounts.unshift({
+    account_id: 'account-stale',
+    user_id: '@other:example.org',
+    needs_reauth: true,
+  });
+  const open = vi.fn();
+
+  await expect(
+    new NativeNotificationOpener(client).open(target({ userId: '@other:example.org' }), open)
+  ).resolves.toBe('opened');
+
+  expect(switchAccount).toHaveBeenCalledWith('account-other');
 });
 
 test('a notification whose account cannot be switched to stays on the current room', async () => {
@@ -170,21 +191,6 @@ test('the invite buttons map to an answer and nothing else does', () => {
   expect(inviteNotificationAction(action('sable-invite-decline'))).toBe('decline');
   expect(inviteNotificationAction(action('sable-reply'))).toBeNull();
   expect(inviteNotificationAction(action('sable-call-answer'))).toBeNull();
-});
-
-test('resolves receipt policy after selecting the notification account', async () => {
-  const { client, switchAccount, markRead } = core('account-other');
-  let privateReceipt = false;
-  switchAccount.mockImplementation(() => {
-    privateReceipt = true;
-    client.session = client.accounts.find(
-      (account) => account.user_id === '@me:example.org'
-    ) as Replier['session'];
-    return Promise.resolve();
-  });
-  await performNotificationAction(client, action(), () => privateReceipt);
-  expect(switchAccount).toHaveBeenCalledWith('account-me');
-  expect(markRead).toHaveBeenCalledWith(expect.objectContaining({ private_receipt: true }));
 });
 
 test('a switch that returns without selecting the account does not open a room', async () => {
@@ -304,7 +310,7 @@ test('changing accounts while sending a reply does not mark the other account re
     started.resolve(undefined);
     await sent.promise;
   });
-  const replying = performNotificationAction(client, action(), () => false);
+  const replying = performNotificationAction(client, action());
   await started.promise;
   client.session = client.accounts[1] as Replier['session'];
   sent.resolve(undefined);

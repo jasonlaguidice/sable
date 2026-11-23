@@ -32,7 +32,7 @@ async fn discover_with_peers(
         .build()
         .await;
     let room_id = owned_room_id!("!call:example.org");
-    let now = super::keys::now_ms();
+    let now = crate::now_ms();
     let mut builder = JoinedRoomBuilder::new(&room_id);
     let mut sticky_events = Vec::new();
     for (age, service) in peers {
@@ -125,7 +125,10 @@ fn mode_selection_preserves_legacy_and_selects_sticky_only_when_available() {
     ));
     assert!(matches!(
         select_mode(Some(CallMode::Matrix2), &[], false),
-        Err(crate::protocol::RpcError::Unsupported)
+        Err(crate::protocol::RpcError {
+            code: crate::protocol::RpcCode::Unsupported,
+            ..
+        })
     ));
     assert!(matches!(
         select_mode(None, &[member(CallMode::Matrix2, 1, &[])], true),

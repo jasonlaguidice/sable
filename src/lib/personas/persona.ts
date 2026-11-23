@@ -3,7 +3,16 @@ import type {
   PersonaSelectionView,
   PersonaTriggerView,
   PersonaView,
+  TimelineItemView,
 } from '#src/generated/protocol';
+import { proxyBody } from '#lib/model/model.js';
+
+export function senderDisplayName(
+  item: Pick<TimelineItemView, 'per_message_profile' | 'sender_name' | 'sender'>
+): string | null {
+  // eslint-disable-next-line no-restricted-properties -- resolves it
+  return item.per_message_profile?.display_name ?? item.sender_name ?? item.sender;
+}
 
 export function projectPersona(persona: PersonaView, fallback: boolean): PerMessageProfileView {
   return {
@@ -58,7 +67,8 @@ function live(selection: PersonaSelectionView | undefined, now: number): boolean
   return selection.valid_until === null || selection.valid_until > now;
 }
 
-export type PersonaAssociation = PersonaSelectionView | false | undefined;
+/** `'account'` sends as the account but lets triggers proxy, `false` turns personas off. */
+export type PersonaAssociation = PersonaSelectionView | 'account' | false | undefined;
 
 export type SelectionScope = 'room' | 'space' | 'account';
 
@@ -78,7 +88,7 @@ export function heldSelection({
   now,
 }: PersonaScope): PersonaAssociation {
   for (const selection of [room, ...spaces, account]) {
-    if (selection === false) return false;
+    if (selection === false || selection === 'account') return selection;
     if (live(selection, now) && personaById(personas, selection?.persona_id)) return selection;
   }
   return undefined;
@@ -90,7 +100,8 @@ export function resolvePersona({
 }: PersonaScope & { proxied?: PersonaView | undefined }): PersonaView | undefined {
   const held = heldSelection(scope);
   if (held === false) return undefined;
-  return proxied ?? personaById(scope.personas, held?.persona_id);
+  if (proxied) return proxied;
+  return held === 'account' ? undefined : personaById(scope.personas, held?.persona_id);
 }
 
 export function alternateAvatarId(
@@ -98,10 +109,11 @@ export function alternateAvatarId(
   trigger: PersonaTriggerView | undefined,
   held: PersonaAssociation
 ): string | null {
-  return (
-    trigger?.alternate_avatar_id ??
-    (held && held.persona_id === persona.id ? held.alternate_avatar_id : null)
-  );
+  return trigger
+    ? trigger.alternate_avatar_id
+    : held && held !== 'account' && held.persona_id === persona.id
+      ? held.alternate_avatar_id
+      : null;
 }
 
 export interface ProxyMatch {
@@ -110,30 +122,15 @@ export interface ProxyMatch {
   trigger: PersonaTriggerView;
 }
 
-function matches(trigger: PersonaTriggerView, body: string): boolean {
-  const prefix = trigger.prefix ?? '';
-  const suffix = trigger.suffix ?? '';
-  if (prefix === '' && suffix === '') return false;
-  if (body.length < prefix.length + suffix.length) return false;
-  return body.startsWith(prefix) && body.endsWith(suffix);
-}
-
 export function resolveProxy(
   personas: readonly PersonaView[],
   body: string
 ): ProxyMatch | undefined {
   for (const persona of personas) {
-    const trigger = persona.triggers.find((candidate) => matches(candidate, body));
-    if (!trigger) continue;
-    if (trigger.keep_trigger) return { persona, body, trigger };
-
-    return {
-      persona,
-      body: body
-        .slice(trigger.prefix?.length ?? 0, body.length - (trigger.suffix?.length ?? 0))
-        .trim(),
-      trigger,
-    };
+    for (const trigger of persona.triggers) {
+      const proxied = proxyBody(trigger.prefix, trigger.suffix, trigger.keep_trigger, body);
+      if (proxied !== null) return { persona, body: proxied, trigger };
+    }
   }
   return undefined;
 }

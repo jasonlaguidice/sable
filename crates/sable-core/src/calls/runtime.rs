@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
@@ -21,7 +21,8 @@ use super::membership::{self, CallMember, StickyMemberships};
 use super::{HANGUP_DELAY, USE_KEY_DELAY, sfu, sticky};
 use crate::api::calls::JoinOk;
 use crate::protocol::{
-    CallBackendView, CallIntent, CallMemberView, CallMode, CallSessionId, CoreEvent, RpcError,
+    CallBackendView, CallIntent, CallMemberView, CallMode, CallSessionId, CoreEvent, RpcCode,
+    RpcError,
 };
 use crate::{CallSession, Core};
 
@@ -30,7 +31,6 @@ const UNRESOLVED_KEY_REPORT_MS: u64 = 30_000;
 const SILENT_MEMBER_REPORT_MS: u64 = 10_000;
 const RENEW_INTERVAL_MS: u64 = 600_000;
 const STICKY_RENEW_INTERVAL_MS: u64 = 3_300_000;
-const ENCRYPTED_STICKY_RENEW_INTERVAL_MS: u64 = 30_000;
 const SLOT_CHECK_INTERVAL_MS: u64 = 5_000;
 const PUBLISHER_RETRY_MS: u64 = 30_000;
 
@@ -114,7 +114,7 @@ impl State {
             intent,
             slot_closed,
             slot_closed_midcall: false,
-            slot_checked_ms: keys::now_ms(),
+            slot_checked_ms: crate::now_ms(),
             publisher_attempt_ms: 0,
         }
     }
@@ -144,10 +144,7 @@ fn member_service<'a>(member: &'a CallMember, members: &'a [CallMember]) -> Opti
         .map(String::as_str)
 }
 
-fn state_key(
-    room: &Room,
-    own: &CallMember,
-) -> matrix_sdk::ruma::events::call::member::CallMemberStateKey {
+fn state_key(room: &Room, own: &CallMember) -> ruma::events::call::member::CallMemberStateKey {
     super::membership_state_key(
         &own.user_id,
         own.own_device_id(),
@@ -161,14 +158,14 @@ async fn publish_membership(
     room: &Room,
     own: &CallMember,
     intent: Option<CallIntent>,
-) -> Result<matrix_sdk::ruma::OwnedEventId, matrix_sdk::Error> {
+) -> Result<ruma::OwnedEventId, matrix_sdk::Error> {
     let room_id = room.room_id().to_owned();
     let body = content(&room_id, own, intent);
     if own.mode == CallMode::Matrix2 {
         sticky::send_wire(room, &body, own.wire).await
     } else {
         let key = state_key(room, own);
-        let raw = matrix_sdk::ruma::serde::Raw::new(&body)?.cast_unchecked();
+        let raw = ruma::serde::Raw::new(&body)?.cast_unchecked();
         Ok(room
             .send_state_event_raw(&StateEventType::CallMember.to_string(), key.as_ref(), raw)
             .await?
@@ -201,7 +198,7 @@ async fn retract(core: &Core, room: &Room, own: &CallMember, delay: Option<Strin
 }
 
 struct Published {
-    event: matrix_sdk::ruma::OwnedEventId,
+    event: ruma::OwnedEventId,
     provision: sfu::Provisioned,
     delay: Option<String>,
     postpone: Option<crate::Task>,
@@ -211,7 +208,6 @@ async fn send_delayed_leave(
     room: &Room,
     support: crate::delayed_events::DelayedEventsSupport,
     own: &CallMember,
-    encrypted: bool,
 ) -> Result<String, matrix_sdk::Error> {
     sticky::send_delayed_event(
         &room.client(),
@@ -228,7 +224,7 @@ async fn send_delayed_leave(
             own.wire,
         ),
         HANGUP_DELAY,
-        if encrypted { 120_000 } else { 3_600_000 },
+        sticky::STICKY_DURATION_MS,
     )
     .await
 }
@@ -248,7 +244,7 @@ async fn publish(
         }
         let support = core.delayed_events_support().await.unwrap_or_default();
         if support.any() {
-            match send_delayed_leave(room, support, own, encrypted).await {
+            match send_delayed_leave(room, support, own).await {
                 Ok(id) => Some(id),
                 Err(error) => {
                     tracing::warn!(?error, "could not schedule a delayed call leave");
@@ -268,7 +264,7 @@ async fn publish(
         Err(error) => {
             drop(postpone);
             retract(core, room, own, delay).await;
-            return Err(core.room_error("join_call", error));
+            return Err(core.rpc_error("join_call", &error));
         }
     };
     let provision = if own.mode == CallMode::Matrix2 && own.wire == membership::RtcWire::Stable {
@@ -389,7 +385,7 @@ async fn publish_where_allowed(
         let state = state.lock().await;
         (state.own.clone(), state.intent)
     };
-    let service = own.foci.first().cloned().ok_or(RpcError::NoCallFocus)?;
+    let service = own.foci.first().cloned().ok_or(RpcCode::NoCallFocus)?;
     let mut published = publish(core, room, &own, &service, encrypted, intent).await?;
     if !published.provision.can_publish
         && let Some((moved, provision)) =
@@ -443,7 +439,7 @@ async fn confirm_join(
     room: &Room,
     state: &Mutex<State>,
     provision: &sfu::Provisioned,
-    membership_event: &matrix_sdk::ruma::OwnedEventId,
+    membership_event: &ruma::OwnedEventId,
 ) -> Option<(String, Vec<CallBackendView>)> {
     let own = state.lock().await.own.clone();
     let publisher_id = backend_id(&room.room_id().to_owned(), own.foci.first()?);
@@ -515,7 +511,7 @@ pub(super) async fn join(
     requested: Option<CallMode>,
     intent: Option<CallIntent>,
 ) -> Result<JoinOk, RpcError> {
-    let generation = core.session_generation.load(Ordering::SeqCst);
+    let generation = core.lifecycle.current();
     let room = core.room(&room_id).await?;
     let encrypt_media = core.room_is_encrypted(&room).await?;
     let session = CallSessionId(core.allocate_subscription().0);
@@ -544,9 +540,9 @@ pub(super) async fn join(
     }
     let mode = own.mode;
     let state_key = state_key(&room, &own);
-    if core.session_generation.load(Ordering::SeqCst) != generation {
+    if !core.is_current(generation) {
         abort_join(core, &room, &own, delay, postpone).await;
-        return Err(RpcError::NotLoggedIn);
+        return Err(RpcCode::NotLoggedIn.into());
     }
     let Some((publisher_id, backends)) = confirm_join(
         core,
@@ -563,17 +559,13 @@ pub(super) async fn join(
         return Err(core.failed("join_call", "call membership was not confirmed"));
     };
     let mut calls = core.call_sessions.lock().await;
-    if core.session_generation.load(Ordering::SeqCst) != generation {
+    if !core.is_current(generation) {
         drop(calls);
         abort_join(core, &room, &own, delay, postpone).await;
-        return Err(RpcError::NotLoggedIn);
+        return Err(RpcCode::NotLoggedIn.into());
     }
     let shared = state.clone();
-    let delay = Arc::new(Mutex::new(super::DelayState {
-        id: delay,
-        active: true,
-        lost: false,
-    }));
+    let delay = super::DelayState::shared(delay);
     drop(postpone);
     let postpone = Some(core.spawn_managed_postpone_loop(delay.clone(), wake.clone()));
     let updates = updates(
@@ -603,10 +595,10 @@ pub(super) async fn join(
         },
     );
     drop(calls);
-    core.apply_app_activity(core.app_active.load(Ordering::Relaxed))
-        .await;
-    if core.session_generation.load(Ordering::SeqCst) != generation {
-        return Err(RpcError::NotLoggedIn);
+    core.apply_app_activity(core.activity.app_active()).await;
+    core.refresh_presence().await;
+    if !core.is_current(generation) {
+        return Err(RpcCode::NotLoggedIn.into());
     }
     Ok(join_ok(
         session,
@@ -689,7 +681,7 @@ async fn current_members(
     let mut members = membership::active_members(room).await;
     let own = {
         let mut state = shared.lock().await;
-        let mut sticky = state.sticky.members(keys::now_ms());
+        let mut sticky = state.sticky.members(crate::now_ms());
         sticky.retain(|member| member.wire == state.own.wire);
         if state.own.mode == CallMode::Matrix2 && state.own.wire == membership::RtcWire::Stable {
             members.clear();
@@ -702,7 +694,7 @@ async fn current_members(
         if !present && state.own_observed {
             return Err(Refreshed::Absent);
         }
-        if !present && keys::now_ms().saturating_sub(state.own.created_ts) > 30_000 {
+        if !present && crate::now_ms().saturating_sub(state.own.created_ts) > 30_000 {
             return Err(Refreshed::Ended);
         }
         state.own_observed |= present;
@@ -730,8 +722,7 @@ async fn verified_members(
                 .ok()
                 .flatten()
                 .is_some_and(|user| {
-                    user.membership()
-                        == &matrix_sdk::ruma::events::room::member::MembershipState::Join
+                    user.membership() == &ruma::events::room::member::MembershipState::Join
                 })
         {
             verified.push(member);
@@ -827,7 +818,7 @@ async fn refresh(
 }
 
 async fn recheck_slot(room: &Room, shared: &Mutex<State>) {
-    let now = keys::now_ms();
+    let now = crate::now_ms();
     let (due, encrypted) = {
         let state = shared.lock().await;
         (
@@ -856,7 +847,7 @@ async fn provision_missing(
     room: &Room,
     shared: &Mutex<State>,
     own: &CallMember,
-    missing: Vec<(String, String, Option<matrix_sdk::ruma::OwnedServerName>)>,
+    missing: Vec<(String, String, Option<OwnedServerName>)>,
 ) {
     for (id, service, server_name) in missing {
         let provision = if own.mode == CallMode::Matrix2 && own.wire == membership::RtcWire::Stable
@@ -918,7 +909,7 @@ async fn follow_oldest_focus(
     {
         return own;
     }
-    let now = keys::now_ms();
+    let now = crate::now_ms();
     let intent = {
         let mut state = shared.lock().await;
         if now.saturating_sub(state.publisher_attempt_ms) < PUBLISHER_RETRY_MS {
@@ -964,8 +955,14 @@ async fn follow_oldest_focus(
 pub(super) async fn set_screen_sharing(
     room: &Room,
     state: &Mutex<State>,
+    delay: &Mutex<super::DelayState>,
     active: bool,
 ) -> Result<(), matrix_sdk::Error> {
+    // Held across the publish, so a hangup cannot leave between the check and the republish.
+    let delay = delay.lock().await;
+    if !delay.active {
+        return Ok(());
+    }
     let (own, intent) = {
         let mut state = state.lock().await;
         if state.own.screen_sharing == active {
@@ -1008,7 +1005,7 @@ async fn emit_roster(
         &room.room_id().to_owned(),
         state.own.foci.first().map_or("", String::as_str),
     );
-    report_silent_members(&mut state, keys::now_ms());
+    report_silent_members(&mut state, crate::now_ms());
     state.revision = state.revision.saturating_add(1);
     core.emit_if_current(
         generation,
@@ -1020,14 +1017,7 @@ async fn emit_roster(
         },
     );
     (
-        state
-            .members
-            .iter()
-            .filter(|member| {
-                state.own.mode != CallMode::Matrix2 || member.mode == CallMode::Matrix2
-            })
-            .cloned()
-            .collect::<Vec<_>>(),
+        state.members.clone(),
         state.distributor.clone(),
         publisher_id,
     )
@@ -1075,7 +1065,7 @@ async fn publish_update(
     };
     let rolled = distributor.lock().await.roll(room, &verified).await;
     shared.lock().await.rotation_due_ms = match &rolled {
-        Rolled::Deferred { wait_ms } => Some(keys::now_ms().saturating_add(*wait_ms)),
+        Rolled::Deferred { wait_ms } => Some(crate::now_ms().saturating_add(*wait_ms)),
         _ => None,
     };
     log_rolled(&rolled, verified.len());
@@ -1142,8 +1132,7 @@ fn emit_pending(
     let pending = std::mem::take(&mut state.pending_keys);
     for pending in pending {
         let member = state.members.iter().find(|member| {
-            (state.own.mode != CallMode::Matrix2 || member.mode == CallMode::Matrix2)
-                && member.user_id == pending.sender
+            member.user_id == pending.sender
                 && member.device_id.as_deref() == Some(pending.device.as_ref())
                 && (member.mode != CallMode::Matrix2
                     || (member.member_id.is_some()
@@ -1172,7 +1161,7 @@ fn emit_pending(
             if repeated {
                 continue;
             }
-            let waited = keys::now_ms().saturating_sub(pending.received);
+            let waited = crate::now_ms().saturating_sub(pending.received);
             if pending.reported {
                 tracing::warn!("a call media key resolved after {waited}ms");
             }
@@ -1190,7 +1179,7 @@ fn emit_pending(
         } else {
             let mut pending = pending;
             if !pending.reported
-                && keys::now_ms().saturating_sub(pending.received) >= UNRESOLVED_KEY_REPORT_MS
+                && crate::now_ms().saturating_sub(pending.received) >= UNRESOLVED_KEY_REPORT_MS
             {
                 pending.reported = true;
                 tracing::warn!(
@@ -1364,7 +1353,7 @@ async fn receive_call_key(
         sender,
         device,
         content,
-        received: keys::now_ms(),
+        received: crate::now_ms(),
         reported: false,
     });
     emit_pending(&core, generation, session, &room_id, &mut state);
@@ -1423,9 +1412,7 @@ fn watch_members(
 ) -> EventHandlerDropGuard {
     let handle = client.add_room_event_handler(
         room_id,
-        move |_: matrix_sdk::ruma::serde::Raw<
-            matrix_sdk::ruma::events::call::member::SyncCallMemberEvent,
-        >| {
+        move |_: ruma::serde::Raw<ruma::events::call::member::SyncCallMemberEvent>| {
             let wake = wake.clone();
             async move { wake.notify_one() }
         },
@@ -1441,8 +1428,7 @@ fn watch_redactions(
 ) -> EventHandlerDropGuard {
     let handle = client.add_room_event_handler(
         room_id,
-        move |event: matrix_sdk::ruma::events::room::redaction::SyncRoomRedactionEvent,
-              room: Room| {
+        move |event: ruma::events::room::redaction::SyncRoomRedactionEvent, room: Room| {
             let state = state.clone();
             let wake = wake.clone();
             async move {
@@ -1453,7 +1439,7 @@ fn watch_redactions(
                         .lock()
                         .await
                         .sticky
-                        .redact(event_id.as_str(), keys::now_ms());
+                        .redact(event_id.as_str(), crate::now_ms());
                     wake.notify_one();
                 }
             }
@@ -1486,8 +1472,12 @@ async fn refresh_encrypted_hangup(
         }
         delay.id = None;
     }
-    match send_delayed_leave(&room, support, &own, true).await {
-        Ok(id) => delay.id = Some(id),
+    delay.lost = true;
+    match send_delayed_leave(&room, support, &own).await {
+        Ok(id) => {
+            delay.id = Some(id);
+            delay.lost = false;
+        }
         Err(error) => tracing::warn!(?error, "could not refresh the delayed call leave"),
     }
 }
@@ -1497,7 +1487,6 @@ async fn restore_hangup(
     room: &Room,
     own: &CallMember,
     delay: &Mutex<super::DelayState>,
-    encrypted: bool,
 ) {
     let mut delay = delay.lock().await;
     if !delay.active || !delay.lost {
@@ -1507,7 +1496,7 @@ async fn restore_hangup(
         let Ok(support) = core.delayed_events_support().await else {
             return;
         };
-        send_delayed_leave(room, support, own, encrypted)
+        send_delayed_leave(room, support, own)
             .await
             .inspect_err(|error| tracing::warn!(?error, "could not restore the delayed call leave"))
             .ok()
@@ -1519,6 +1508,29 @@ async fn restore_hangup(
         delay.id = Some(id);
         delay.lost = false;
     }
+}
+
+async fn protect_membership_renewal(
+    core: &Core,
+    delay: &Mutex<super::DelayState>,
+) -> super::Postponed {
+    let mut delay = delay.lock().await;
+    if !delay.active {
+        return super::Postponed::Gone;
+    }
+    let Some(id) = delay.id.as_deref() else {
+        return if delay.lost {
+            super::Postponed::Unreachable
+        } else {
+            super::Postponed::Restarted
+        };
+    };
+    let result = core.postpone_hangup(id).await;
+    if result == super::Postponed::Gone {
+        delay.id = None;
+        delay.lost = true;
+    }
+    result
 }
 
 struct UpdateContext {
@@ -1573,7 +1585,7 @@ impl UpdateContext {
                     .unwrap_or(true);
                 let mut state = self.state.lock().await;
                 for event in events {
-                    event.apply(&mut state.sticky, encrypted, keys::now_ms());
+                    event.apply(&mut state.sticky, encrypted, crate::now_ms());
                 }
             }
             Some(Err(_)) => {
@@ -1599,7 +1611,7 @@ impl UpdateContext {
             .unwrap_or(true);
         let mut state = self.state.lock().await;
         for event in sticky::live_events(&self.room) {
-            event.apply(&mut state.sticky, encrypted, keys::now_ms());
+            event.apply(&mut state.sticky, encrypted, crate::now_ms());
         }
     }
 
@@ -1642,26 +1654,29 @@ impl UpdateContext {
             *delay_roster = roster;
             (state.own.clone(), state.intent, changed)
         };
-        restore_hangup(&self.core, &self.room, &own, &self.delay, self.encrypted).await;
+        if absent && self.delay.lock().await.lost {
+            self.terminate_membership();
+            return;
+        }
+        restore_hangup(&self.core, &self.room, &own, &self.delay).await;
         let mut refresh_delay = self.encrypted && own.mode == CallMode::Matrix2 && roster_changed;
         let renew_interval = if own.mode == CallMode::Matrix2 {
-            if self
-                .core
-                .room_is_encrypted(&self.room)
-                .await
-                .unwrap_or(true)
-            {
-                ENCRYPTED_STICKY_RENEW_INTERVAL_MS
-            } else {
-                STICKY_RENEW_INTERVAL_MS
-            }
+            STICKY_RENEW_INTERVAL_MS
         } else {
             RENEW_INTERVAL_MS
         };
-        if absent || keys::now_ms().saturating_sub(*renewed) >= renew_interval {
+        if absent || crate::now_ms().saturating_sub(*renewed) >= renew_interval {
+            match protect_membership_renewal(&self.core, &self.delay).await {
+                super::Postponed::Gone => {
+                    self.terminate_membership();
+                    return;
+                }
+                super::Postponed::Unreachable => return,
+                super::Postponed::Restarted => {}
+            }
             match publish_membership(&self.room, &own, intent).await {
                 Ok(_) => {
-                    *renewed = keys::now_ms();
+                    *renewed = crate::now_ms();
                     refresh_delay |= self.encrypted && own.mode == CallMode::Matrix2;
                 }
                 Err(error) => {
@@ -1680,7 +1695,7 @@ impl UpdateContext {
     }
 
     async fn run(self, mut sync: Option<sticky::StickySync>) {
-        let mut renewed = keys::now_ms();
+        let mut renewed = crate::now_ms();
         let mut delay_roster = HashSet::new();
         let mut watch = StickyWatch {
             receiver: self.room.sticky_events().subscribe(),
@@ -1691,13 +1706,13 @@ impl UpdateContext {
                 let due = self.state.lock().await.rotation_due_ms;
                 due.map_or(UPDATE_INTERVAL, |due| {
                     UPDATE_INTERVAL.min(Duration::from_millis(
-                        due.saturating_sub(keys::now_ms()).max(100),
+                        due.saturating_sub(crate::now_ms()).max(100),
                     ))
                 })
             };
             self.wait_for_change(&mut sync, &mut watch, interval).await;
             self.apply_live_events().await;
-            if self.core.session_generation.load(Ordering::SeqCst) != self.generation {
+            if self.core.lifecycle.current() != self.generation {
                 return;
             }
             if self.encryption_changed().await {

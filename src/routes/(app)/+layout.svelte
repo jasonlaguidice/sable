@@ -5,10 +5,19 @@
   import { page } from '$app/state';
   import AppShell from '#lib/features/sidebar/AppShell.svelte';
   import SettingsPanel from '#lib/features/settings/SettingsPanel.svelte';
-  import { followSettingsLink } from '#lib/features/settings/settings-navigation.js';
+  import {
+    defaultSettingsSection,
+    followSettingsLink,
+    showSettingsOver,
+  } from '#lib/features/settings/settings-navigation.js';
   import { AppLayout } from '#lib/ui/app-layout.svelte.js';
   import { useCoreClient } from '#lib/core/context.js';
-  import { provideRoomList, RoomList, roomListOptions } from '#lib/rooms/room-list.svelte.js';
+  import {
+    findRoomByPathId,
+    provideRoomList,
+    RoomList,
+    roomListOptions,
+  } from '#lib/rooms/room-list.svelte.js';
   import { mergeIdForChildRoom, mergedRooms, type Merge } from '#lib/rooms/merged-rooms.svelte.js';
   import { roomSectionPath } from '#lib/rooms/permalink.js';
   import {
@@ -16,8 +25,9 @@
     markConversationRead,
     openConversationId,
   } from '#lib/features/merge/merge-navigation.js';
-  import { rememberLastRoom } from '#lib/rooms/last-room.js';
+  import { HOME_SECTION, rememberLastRoom } from '#lib/rooms/last-room.js';
   import { provideSpaceSidebar, SpaceSidebar } from '#lib/spaces/sidebar-layout.svelte.js';
+  import { OpenRoomSearch, provideOpenRoomSearch } from '#lib/features/room/room-panels.svelte.js';
   import { PersonaStore, providePersonaStore } from '#lib/personas/personas.svelte.js';
   import { Bookmarks, provideBookmarks } from '#lib/rooms/bookmarks.svelte.js';
   import { EventItems, provideEventItems } from '#lib/features/room/messages/event-items.svelte.js';
@@ -28,11 +38,14 @@
   import {
     backToRoomList,
     contextSearchPath,
+    createRoomPath,
     trackRouteFocus,
   } from '#lib/features/room/room-navigation.js';
   import { MESSAGE_SEARCH_FIELD_ID } from '#lib/features/search/message-search.svelte.js';
   import { InviteActions } from '#lib/rooms/invites.svelte.js';
   import { dismissedInvites } from '#lib/rooms/dismissed-invites.svelte.js';
+  import { presenceSharing } from '#lib/rooms/presence-sharing.svelte.js';
+  import { presenceOverride } from '#lib/rooms/presence-override.svelte.js';
   import { dmSpaces } from '#lib/rooms/dm-spaces.svelte.js';
   import { spaceNotifications } from '#lib/rooms/space-notifications.svelte.js';
   import { profileOverrides } from '#lib/profile/profile-overrides.svelte.js';
@@ -50,6 +63,8 @@
   import { rememberAfterLogin } from '#lib/auth/after-login.js';
   import { hasPendingSetup } from '#lib/features/auth/setup/setup-record.js';
   import { readText } from '#lib/platform/local-json.js';
+  import { watchSearchPeers } from '#lib/search/search-peer.js';
+  import { runtimeConfig } from '#lib/config/runtime-config.js';
   import {
     alertsNatively,
     forgetLeftNativeConversations,
@@ -63,6 +78,8 @@
   import { hostsServiceWorker } from '#lib/platform/service-worker.js';
   import { followExternalLink } from '#lib/platform/external-links.js';
   import { windowActivity } from '#lib/platform/window-activity.js';
+  import { watchNetworkConditions } from '#lib/platform/network-conditions.js';
+  import { isNativeMobile } from '#lib/platform/os.js';
   import { setUnreadBadge } from '#lib/platform/badge.js';
   import { keepStorage } from '#lib/platform/persistent-storage.js';
   import { electronBridge, type ScreenShareCandidate } from '#lib/platform/electron.js';
@@ -71,7 +88,7 @@
   import idleFavicon from '#lib/assets/favicon.png';
   import unreadFavicon from '#lib/assets/res/svg/unread.svg';
   import highlightFavicon from '#lib/assets/res/svg/highlight.svg';
-  import { startSystemBarSync } from '#lib/platform/system-bars.js';
+  import { setKeepScreenOn, startSystemBarSync } from '#lib/platform/system-bars.js';
   import { installAndroidBack } from '#lib/platform/android-back.js';
   import {
     preferences,
@@ -79,6 +96,7 @@
     setPreference,
   } from '#lib/settings/preferences.svelte.js';
   import { accountSync } from '#lib/settings/account-sync.svelte.js';
+  import { selectSettingsAccount } from '#lib/settings/account-settings.js';
   import {
     draftsDocumentFor,
     mergedRoomsDocument,
@@ -93,6 +111,7 @@
     unregisterNativePush,
   } from '#lib/features/notifications/native-push.js';
   import { pushOverride } from '#lib/notifications/push-config.js';
+  import { parseWorkerMessage } from '#lib/notifications/worker-message.js';
   import { unregisterVoipPusher } from '#lib/features/notifications/voip-push.js';
   import {
     callNotificationAction,
@@ -102,6 +121,7 @@
     selectNotificationAccount,
     performNotificationAction,
   } from '#lib/features/notifications/native-actions.js';
+  import { trackNotificationOpening } from '#lib/features/notifications/notification-opening.svelte.js';
   import {
     NotificationCenter,
     provideNotificationCenter,
@@ -137,6 +157,7 @@
   import { clearPushFailure, recordPushFailure } from '#lib/features/notifications/push-failure.js';
   import CommandPalette from '#lib/ui/shortcuts/CommandPalette.svelte';
   import ToastRegion from '#lib/ui/ToastRegion.svelte';
+  import InAppBanners from '#lib/features/notifications/InAppBanners.svelte';
   import ShareTargetSheet from '#lib/features/share/ShareTargetSheet.svelte';
   import { ShareInbox, watchSharedContent } from '#lib/features/share/share-inbox.svelte.js';
   import ShortcutsHelpDialog from '#lib/ui/shortcuts/ShortcutsHelpDialog.svelte';
@@ -144,6 +165,7 @@
   import { registerGlobalShortcuts } from '#lib/ui/shortcuts/global-shortcuts.js';
   import { registerDesktopCallShortcuts } from '#lib/features/call/desktop-shortcuts.svelte.js';
   import { paletteState, shortcutsHelpState } from '#lib/ui/shortcuts/palette-state.svelte.js';
+  import FindOrJoinDialog from '#lib/features/room/discovery/FindOrJoinDialog.svelte';
   import {
     unreadConversationAtOffset,
     unreadConversationsByPriority,
@@ -153,6 +175,7 @@
   import { visibleRoomOrder } from '#lib/features/sidebar/visible-rooms.svelte.js';
   import { playSound, type NotificationSound } from '#lib/features/notifications/sound.js';
   import MediaViewerHost from '#lib/ui/media/MediaViewerHost.svelte';
+  import ZooAlertControls from '#lib/features/sidebar/ZooAlertControls.svelte';
 
   interface Props {
     children: Snippet;
@@ -162,6 +185,10 @@
   const core = useCoreClient();
   const notificationOpener = new NativeNotificationOpener(core);
   onDestroy(() => notificationOpener.cancel());
+  let stopSearchPeers: (() => void) | null = null;
+  let searchPeerKey: string | null = null;
+  let searchOptionsReady: Promise<unknown> = Promise.resolve();
+  onDestroy(() => stopSearchPeers?.());
   const roomList = new RoomList(core);
   provideRoomList(roomList);
   $effect(() => {
@@ -169,6 +196,8 @@
   });
   const spaceSidebar = new SpaceSidebar();
   provideSpaceSidebar(spaceSidebar);
+  const openRoomSearch = new OpenRoomSearch();
+  provideOpenRoomSearch(openRoomSearch);
   providePersonaStore(new PersonaStore(core));
   const bookmarks = new Bookmarks(core.rpc.account);
   provideBookmarks(bookmarks);
@@ -186,8 +215,18 @@
   provideCallSession(callSession);
   onMount(() => registerDesktopCallShortcuts(callSession));
   $effect(() => {
+    if (!callSession.active) return;
+    setKeepScreenOn(true);
+    return () => setKeepScreenOn(false);
+  });
+  $effect(() => {
     const inputMode = preferences.callInputMode;
     untrack(() => callSession.setInputMode(inputMode));
+  });
+  $effect.pre(() => {
+    const accountId = core.session?.account_id;
+    if (accountId) selectSettingsAccount(accountId);
+    else if (core.status === 'signed-out') selectSettingsAccount(null);
   });
   $effect(() => {
     void core.accountRevision;
@@ -433,12 +472,9 @@
   let unreadTotal = $derived(
     countedRooms.reduce((total, room) => total + roomList.notificationsFor(room).highlight, 0)
   );
-  let notifyingTotal = $derived(
-    countedRooms.reduce((total, room) => total + (roomList.badgeUnreadFor(room).notifying ?? 0), 0)
-  );
 
   $effect(() => {
-    void setUnreadBadge(notifyingTotal);
+    void setUnreadBadge(roomList.appBadge);
   });
 
   let answeredCallRoom = $state<string | null>(null);
@@ -530,30 +566,16 @@
     if (core.status !== 'ready') return;
 
     void core.rpc.notifications
-      .setContent({
-        visible: preferences.notificationContent,
-        encrypted: preferences.notificationEncryptedContent,
+      .setOptions({
+        enabled: preferences.systemNotifications,
+        content: preferences.notificationContent,
+        encrypted_content: preferences.notificationEncryptedContent,
+        sounds: preferences.notificationSounds,
+        notify_once: preferences.notifyOnce,
+        in_app_banners: preferences.inAppBanners,
       })
       .catch((error: unknown) => {
-        console.warn('[sable notifications] content setting not applied', error);
-      });
-
-    void core.rpc.notifications
-      .setSounds({ enabled: preferences.notificationSounds })
-      .catch((error: unknown) => {
-        console.warn('[sable notifications] sounds setting not applied', error);
-      });
-
-    void core.rpc.notifications
-      .setNotifyOnce({ enabled: preferences.notifyOnce })
-      .catch((error: unknown) => {
-        console.warn('[sable notifications] notify-once setting not applied', error);
-      });
-
-    void core.rpc.notifications
-      .setEnabled({ enabled: preferences.systemNotifications })
-      .catch((error: unknown) => {
-        console.warn('[sable notifications] enabled setting not applied', error);
+        console.warn('[sable notifications] notification settings not applied', error);
       });
 
     void setNativeNotificationPolicy({
@@ -565,6 +587,7 @@
       clearOnRead: preferences.clearNotificationsOnRead,
       privateReceipts: readReceiptIsPrivate(),
       quietWhenActiveElsewhere,
+      inAppBanners: preferences.inAppBanners,
     }).catch((error: unknown) => {
       console.debug('[sable notifications] native content policy not applied', error);
     });
@@ -575,6 +598,84 @@
       notifyOnce: preferences.notifyOnce,
       clearOnRead: preferences.clearNotificationsOnRead,
       quietWhenActiveElsewhere,
+      inAppBanners: preferences.inAppBanners,
+    });
+  });
+
+  $effect(() => {
+    void core.accountRevision;
+    const sharing = preferences.searchSharing && typeof RTCPeerConnection !== 'undefined';
+    const peerKey =
+      core.status === 'ready' && sharing
+        ? `${core.session?.account_id}:${core.accountRevision}`
+        : null;
+    if (peerKey !== searchPeerKey) {
+      stopSearchPeers?.();
+      stopSearchPeers = null;
+      searchPeerKey = peerKey;
+    }
+    if (core.status !== 'ready') return;
+    let current = true;
+
+    searchOptionsReady = core.rpc.session.setSearchOptions({
+      disk_budget_mb: Number(preferences.searchIndexLimit),
+      crawler: preferences.searchCrawler,
+      sharing,
+      unmetered_only: preferences.searchUnmeteredOnly,
+      server_search: preferences.serverSearch,
+      tuning: {
+        crawl_pause_ms: Number(preferences.searchCrawlPause) * 1000,
+        trickle_pause_ms: Number(preferences.searchTricklePause) * 1000,
+        flush_interval_secs: Number(preferences.searchFlushInterval),
+        batch: Number(preferences.searchBatchSize),
+        base_events: Number(preferences.searchBaseEvents),
+        max_events: Number(preferences.searchMaxEvents),
+      },
+    });
+    void Promise.all([searchOptionsReady, runtimeConfig()])
+      .then(([, config]) => {
+        if (current && peerKey !== null && stopSearchPeers === null) {
+          stopSearchPeers = watchSearchPeers(core, {
+            stunServers: config.searchSharing.stunServers,
+            beforeStart: async () => {
+              await tick();
+              await searchOptionsReady;
+            },
+          });
+        }
+      })
+      .catch((error: unknown) => {
+        console.warn('[sable search] search options not applied', error);
+      });
+    return () => {
+      current = false;
+    };
+  });
+
+  $effect(() => {
+    if (core.status !== 'ready') return;
+    void core.rpc.account
+      .setReadReceipts({ public: preferences.sendReadReceipts })
+      .catch((error: unknown) => {
+        console.warn('[sable receipts] read receipt setting not applied', error);
+      });
+  });
+
+  $effect(() => {
+    if (core.status !== 'ready') return;
+    void core.rpc.session
+      .setAppInForeground({ foreground: documentVisible })
+      .catch((error: unknown) => {
+        console.debug('[sable activity] foreground not applied', error);
+      });
+  });
+
+  $effect(() => {
+    if (core.status !== 'ready' || isNativeMobile()) return;
+    return watchNetworkConditions((conditions) => {
+      void core.rpc.session.setNetworkConditions(conditions).catch((error: unknown) => {
+        console.debug('[sable network] network conditions not applied', error);
+      });
     });
   });
 
@@ -582,35 +683,10 @@
     void core.accountRevision;
     if (core.status !== 'ready') return;
 
-    void core.rpc.session
-      .setSearchOptions({
-        disk_budget_mb: Number(preferences.searchIndexLimit),
-        crawler: preferences.searchCrawler,
-        backup: preferences.searchBackup,
-        backup_limit_mb: Number(preferences.searchBackupLimit),
-        unmetered_only: preferences.searchUnmeteredOnly,
-        server_search: preferences.serverSearch,
-        tuning: {
-          crawl_pause_ms: Number(preferences.searchCrawlPause) * 1000,
-          trickle_pause_ms: Number(preferences.searchTricklePause) * 1000,
-          flush_interval_secs: Number(preferences.searchFlushInterval),
-          batch: Number(preferences.searchBatchSize),
-          base_events: Number(preferences.searchBaseEvents),
-          max_events: Number(preferences.searchMaxEvents),
-        },
-        foreground: documentVisible,
-      })
-      .catch((error: unknown) => {
-        console.warn('[sable search] search options not applied', error);
-      });
-  });
-
-  $effect(() => {
-    void core.accountRevision;
-    if (core.status !== 'ready') return;
-
-    const message = preferences.presenceStatusMessage.trim();
-    const presence = preferences.sendPresence ? preferences.presence : 'offline';
+    const revised = presenceOverride.supported;
+    const message = revised ? '' : preferences.presenceStatusMessage.trim();
+    const picked = revised ? 'online' : preferences.presence;
+    const presence = preferences.sendPresence ? picked : 'offline';
     const away = presence === 'online' && (!active || idle);
     const status = preferences.sendPresence && message ? message : null;
     const timer = setTimeout(() => {
@@ -733,9 +809,7 @@
     return on(navigator.serviceWorker, 'message', (event) => {
       const message = event as MessageEvent;
       const port = message.ports[0];
-      if ((message.data as { type?: unknown } | undefined)?.type !== 'sable:push-event' || !port) {
-        return;
-      }
+      if (parseWorkerMessage(message.data)?.type !== 'sable:push-event' || !port) return;
       void answerPushEvent(core, message.data).then((fetched) => {
         port.postMessage(fetched);
       });
@@ -768,19 +842,14 @@
     });
     const stopGranted = onPermissionGranted(resync);
     const stopMessages = on(navigator.serviceWorker, 'message', (event) => {
-      const message = (event as MessageEvent).data as
-        | { type?: string; appId?: string; ackToken?: string }
-        | undefined;
-
+      const message = parseWorkerMessage((event as MessageEvent).data);
       if (message?.type === 'sable:push-resubscribe') resync();
       if (message?.type === 'sable:webpush-ack') {
-        if (message.appId && message.ackToken) {
-          void core.rpc.push
-            .ackWebPusher({ app_id: message.appId, ack_token: message.ackToken })
-            .catch((error: unknown) => {
-              console.debug('[sable notifications] web push not acknowledged', error);
-            });
-        }
+        void core.rpc.push
+          .ackWebPusher({ app_id: message.appId, ack_token: message.ackToken })
+          .catch((error: unknown) => {
+            console.debug('[sable notifications] web push not acknowledged', error);
+          });
       }
     });
     return () => {
@@ -800,15 +869,7 @@
     if (!hostsServiceWorker()) return;
 
     return on(navigator.serviceWorker, 'message', (event) => {
-      const message = (event as MessageEvent).data as
-        | {
-            type?: string;
-            roomId?: string;
-            userId?: string;
-            eventId?: string | null;
-            outcome?: 'answer' | 'decline' | 'accept';
-          }
-        | undefined;
+      const message = parseWorkerMessage((event as MessageEvent).data);
       if (message?.type === 'sable:open-invites') {
         void selectNotificationAccount(core, message.userId ?? '')
           .then(() => goto(resolve('/(app)/inbox')))
@@ -817,27 +878,17 @@
           });
         return;
       }
-      if (
-        message?.type === 'sable:invite-action' &&
-        message.roomId !== undefined &&
-        message.userId !== undefined &&
-        (message.outcome === 'accept' || message.outcome === 'decline')
-      ) {
+      if (message?.type === 'sable:invite-action') {
         const { roomId, userId, outcome } = message;
         void answerInvite(userId, roomId, outcome).catch((error: unknown) => {
           console.debug('[sable notifications] invite not answered', error);
         });
         return;
       }
-      if (
-        message?.type === 'sable:call-action' &&
-        message.roomId !== undefined &&
-        message.userId !== undefined &&
-        (message.outcome === 'answer' || message.outcome === 'decline')
-      ) {
+      if (message?.type === 'sable:call-action') {
         const outcome = message.outcome;
         void openFromNotification(
-          { userId: message.userId, roomId: message.roomId, eventId: message.eventId ?? null },
+          { userId: message.userId, roomId: message.roomId, eventId: message.eventId },
           (roomId, eventId) => {
             answerFromNotification(roomId, eventId, outcome);
           }
@@ -846,12 +897,8 @@
         });
         return;
       }
-      if (message?.type === 'sable:open-room' && message.roomId !== undefined) {
-        pushedRoom = {
-          roomId: message.roomId,
-          userId: message.userId ?? null,
-          eventId: message.eventId ?? null,
-        };
+      if (message?.type === 'sable:open-room') {
+        pushedRoom = { roomId: message.roomId, userId: message.userId, eventId: message.eventId };
       }
     });
   });
@@ -876,9 +923,7 @@
 
     const off = on(navigator.serviceWorker, 'message', (event) => {
       const workerMessage = event as MessageEvent;
-      const message = workerMessage.data as
-        | { type?: string; serverUserId?: string | null; text?: string; files?: File[] }
-        | undefined;
+      const message = parseWorkerMessage(workerMessage.data);
       if (message?.type === 'sable:server-user') {
         workerMessage.ports[0]?.postMessage(boundServerIdentity());
       } else if (
@@ -887,12 +932,12 @@
           (message.serverUserId && message.serverUserId === boundServerIdentity()))
       ) {
         if (!import.meta.env.VITE_SABLE_SERVER_URL) {
-          shareInbox.accept(message.text ?? '', message.files ?? []);
+          shareInbox.accept(message.text, message.files);
         } else {
           void currentServerUser()
             .then((identity) => {
               if (identity === message.serverUserId && identity === boundServerIdentity()) {
-                shareInbox.accept(message.text ?? '', message.files ?? []);
+                shareInbox.accept(message.text, message.files);
               }
             })
             .catch((error: unknown) => {
@@ -946,32 +991,39 @@
     void core.accountRevision;
     if (core.status !== 'ready') return;
 
-    void roomList.start().catch((error: unknown) => {
-      console.warn('[sable rooms] room list unavailable', error);
+    // Restarting these wipes the room list, so a state they read must not rerun this effect.
+    untrack(() => {
+      void roomList.start().catch((error: unknown) => {
+        console.warn('[sable rooms] room list unavailable', error);
+      });
+      void spaceSidebar.start(core);
+      const userId = core.session?.user_id;
+      notifications.start(core, (roomId, eventId) => {
+        if (!userId) return;
+        void openFromNotification({ userId, roomId, eventId }, openNotification).catch(
+          (error: unknown) => {
+            console.warn('[sable notifications] notification not opened', error);
+          }
+        );
+      });
+      presence.start(core);
+      dismissedInvites.start(core);
+      presenceSharing.start(core);
+      presenceOverride.start(core);
+      dmSpaces.start(core);
+      spaceNotifications.start(core);
+      mediaPreviewSettings.start(core);
+      profileOverrides.start(core);
+      supporter.start(core);
     });
-    void spaceSidebar.start(core);
-    const userId = untrack(() => core.session?.user_id);
-    notifications.start(core, (roomId, eventId) => {
-      if (!userId) return;
-      void openFromNotification({ userId, roomId, eventId }, openNotification).catch(
-        (error: unknown) => {
-          console.warn('[sable notifications] notification not opened', error);
-        }
-      );
-    });
-    presence.start(core);
-    dismissedInvites.start(core);
-    dmSpaces.start(core);
-    spaceNotifications.start(core);
-    mediaPreviewSettings.start(core);
-    profileOverrides.start(core);
-    supporter.start(core);
     return () => {
       roomList.stop();
       spaceSidebar.stop();
       notifications.stop();
       presence.stop();
       dismissedInvites.stop();
+      presenceSharing.stop();
+      presenceOverride.stop();
       dmSpaces.stop();
       spaceNotifications.stop();
       mediaPreviewSettings.stop();
@@ -981,7 +1033,7 @@
   });
 
   $effect(() => {
-    if (roomList.settled) spaceNotifications.apply(roomList.rooms);
+    if (roomList.settled) spaceNotifications.apply(roomList);
   });
 
   const LEFT_CONVERSATIONS_SETTLE_MS = 2_000;
@@ -1010,7 +1062,10 @@
     // while a merge is open (see openConversationId below).
     const room = roomList.byId(openConversation);
     if (room?.state === 'joined' && room.room_kind !== 'space' && !room.is_tombstoned) {
-      rememberLastRoom(accountId, room.room_id);
+      const section = page.url.pathname.startsWith('/home/')
+        ? HOME_SECTION
+        : (findRoomByPathId(roomList.rooms, page.params.spaceId)?.room_id ?? null);
+      rememberLastRoom(accountId, room.room_id, section);
     }
   });
 
@@ -1018,7 +1073,7 @@
     target: NativeNotificationTarget,
     open: NativeNotificationOpen
   ): Promise<void> {
-    const opening = await notificationOpener.open(target, open);
+    const opening = await trackNotificationOpening(notificationOpener.open(target, open));
     if (opening === 'unknown_account') toasts.error(i18n.t('nav.notificationAccountMissing'));
     if (opening === 'switch_failed') toasts.error(i18n.t('nav.switchAccountFailed'));
   }
@@ -1098,11 +1153,9 @@
           });
           return;
         }
-        void performNotificationAction(core, action, readReceiptIsPrivate).catch(
-          (error: unknown) => {
-            console.debug('[sable notifications] action not performed', error);
-          }
-        );
+        void performNotificationAction(core, action).catch((error: unknown) => {
+          console.debug('[sable notifications] action not performed', error);
+        });
       }, controller.signal),
       watchNativeNotificationClicks((target) => {
         void openFromNotification(target, openNotification).catch((error: unknown) => {
@@ -1172,115 +1225,131 @@
   }
 
   $effect(() => {
-    return registerGlobalShortcuts({
-      'navigation.openRoomSearch': () => {
-        paletteState.open = true;
-      },
-      'app.searchMessages': () => {
-        if (page.url.pathname.startsWith(resolve('search'))) {
-          document.getElementById(MESSAGE_SEARCH_FIELD_ID)?.focus();
-          return;
-        }
-        // eslint-disable-next-line svelte/no-navigation-without-resolve -- contextSearchPath() resolves the route itself
-        void goto(contextSearchPath(roomList.rooms, page.params.roomId, page.params.spaceId));
-      },
-      'app.openBookmarks': () => {
-        void goto(resolve('bookmarks'));
-      },
-      'app.createRoom': () => {
-        void goto(resolve('create-room'));
-      },
-      'app.showShortcuts': () => {
-        shortcutsHelpState.open = true;
-      },
-      'call.toggleMute': (event) => {
-        if (event.repeat || callSession.desktopShortcutStatus === 'portal') return;
-        if (callSession.active && callSession.mediaReady) {
-          void callSession.toggleMicrophone();
-        }
-      },
-      'call.pushToTalk': {
-        press: () => {
-          void callSession.setTalking(true);
+    return registerGlobalShortcuts(
+      {
+        'navigation.openRoomSearch': () => {
+          paletteState.open = true;
         },
-        release: () => {
-          void callSession.setTalking(false);
+        'app.searchMessages': () => {
+          if (openRoomSearch.run()) return;
+          if (page.url.pathname.startsWith(resolve('search'))) {
+            document.getElementById(MESSAGE_SEARCH_FIELD_ID)?.focus();
+            return;
+          }
+          // eslint-disable-next-line svelte/no-navigation-without-resolve -- contextSearchPath() resolves the route itself
+          void goto(contextSearchPath(roomList.rooms, page.params.roomId, page.params.spaceId));
+        },
+        'app.openBookmarks': () => {
+          void goto(resolve('bookmarks'));
+        },
+        'app.createRoom': () => {
+          const space = findRoomByPathId(roomList.rooms, page.params.spaceId) ?? null;
+          void (
+            space === null
+              ? Promise.resolve(false)
+              : core.rpc.members
+                  .permissions({ room_id: space.room_id })
+                  .then((permissions) => permissions.can_manage_children)
+                  .catch(() => false)
+          ).then((canAddChildren) => {
+            // eslint-disable-next-line svelte/no-navigation-without-resolve -- createRoomPath() resolves the route itself
+            void goto(createRoomPath(roomList.rooms, space, canAddChildren));
+          });
+        },
+        'app.showShortcuts': () => {
+          shortcutsHelpState.open = true;
+        },
+        'call.toggleMute': (event) => {
+          if (event.repeat || callSession.desktopShortcutStatus === 'portal') return;
+          if (callSession.active && callSession.mediaReady) {
+            void callSession.toggleMicrophone();
+          }
+        },
+        'call.pushToTalk': {
+          press: () => {
+            void callSession.setTalking(true);
+          },
+          release: () => {
+            void callSession.setTalking(false);
+          },
+        },
+        'call.toggleDeafen': (event) => {
+          if (event.repeat || callSession.desktopShortcutStatus === 'portal') return;
+          if (callSession.active) callSession.setDeafened(!callSession.deafened);
+        },
+        'call.toggleCamera': () => {
+          if (callSession.active && callSession.mediaReady) {
+            void callSession.setCameraEnabled(!callSession.transport.cameraEnabled);
+          }
+        },
+        'call.toggleScreenShare': () => {
+          if (callSession.active && callSession.mediaReady && callSession.canScreenShare) {
+            void callSession.toggleScreenShare();
+          }
+        },
+        'call.hangUp': () => {
+          if (callSession.active) void callSession.leave();
+        },
+        'app.openSettings': () => {
+          if (appLayout.current) showSettingsOver(defaultSettingsSection());
+          else void goto(resolve('/(app)/settings'));
+        },
+        'navigation.previousRoom': () => {
+          const target = conversationAtOffset(openConversation, -1);
+          if (target) jumpTo(target);
+        },
+        'navigation.nextRoom': () => {
+          const target = conversationAtOffset(openConversation, 1);
+          if (target) jumpTo(target);
+        },
+        'room.markRead': () => {
+          markConversationRead(
+            openConversation,
+            roomList.rooms,
+            mergedRooms.merges,
+            core.rpc.timeline
+          );
+        },
+        'room.markAllRead': () => {
+          markRoomsRead(roomList.rooms, core.rpc.timeline);
+        },
+        'room.close': () => {
+          if (openConversation) backToRoomList();
+        },
+        'navigation.nextUnread': () => {
+          const target = unreadConversations(openConversation)[0];
+          if (!target) return;
+          jumpTo(target);
+        },
+        'navigation.cycleNextUnread': () => {
+          const target = unreadConversationAt(1);
+          if (target) jumpTo(target);
+        },
+        'navigation.focusComposer': () => {
+          focusRegion('composer');
+        },
+        'navigation.focusTimeline': () => {
+          focusRegion('timeline');
+        },
+        'navigation.focusRoomList': () => {
+          focusRegion('rooms');
+        },
+        'navigation.focusSpaces': () => {
+          focusRegion('spaces');
+        },
+        'navigation.nextRegion': () => {
+          cycleRegion(1);
+        },
+        'navigation.previousRegion': () => {
+          cycleRegion(-1);
+        },
+        'navigation.cyclePreviousUnread': () => {
+          const target = unreadConversationAt(-1);
+          if (target) jumpTo(target);
         },
       },
-      'call.toggleDeafen': () => {
-        if (callSession.active) callSession.setDeafened(!callSession.deafened);
-      },
-      'call.toggleCamera': () => {
-        if (callSession.active && callSession.mediaReady) {
-          void callSession.setCameraEnabled(!callSession.transport.cameraEnabled);
-        }
-      },
-      'call.toggleScreenShare': () => {
-        if (callSession.active && callSession.mediaReady && callSession.canScreenShare) {
-          void callSession.toggleScreenShare();
-        }
-      },
-      'call.hangUp': () => {
-        if (callSession.active) void callSession.leave();
-      },
-      'app.openSettings': () => {
-        void goto(resolve('/(app)/settings'));
-      },
-      'navigation.previousRoom': () => {
-        const target = conversationAtOffset(openConversation, -1);
-        if (target) jumpTo(target);
-      },
-      'navigation.nextRoom': () => {
-        const target = conversationAtOffset(openConversation, 1);
-        if (target) jumpTo(target);
-      },
-      'room.markRead': () => {
-        markConversationRead(
-          openConversation,
-          roomList.rooms,
-          mergedRooms.merges,
-          core.rpc.timeline,
-          readReceiptIsPrivate()
-        );
-      },
-      'room.markAllRead': () => {
-        markRoomsRead(roomList.rooms, core.rpc.timeline, readReceiptIsPrivate());
-      },
-      'room.close': () => {
-        if (openConversation) backToRoomList();
-      },
-      'navigation.nextUnread': () => {
-        const target = unreadConversations(openConversation)[0];
-        if (!target) return;
-        jumpTo(target);
-      },
-      'navigation.cycleNextUnread': () => {
-        const target = unreadConversationAt(1);
-        if (target) jumpTo(target);
-      },
-      'navigation.focusComposer': () => {
-        focusRegion('composer');
-      },
-      'navigation.focusTimeline': () => {
-        focusRegion('timeline');
-      },
-      'navigation.focusRoomList': () => {
-        focusRegion('rooms');
-      },
-      'navigation.focusSpaces': () => {
-        focusRegion('spaces');
-      },
-      'navigation.nextRegion': () => {
-        cycleRegion(1);
-      },
-      'navigation.previousRegion': () => {
-        cycleRegion(-1);
-      },
-      'navigation.cyclePreviousUnread': () => {
-        const target = unreadConversationAt(-1);
-        if (target) jumpTo(target);
-      },
-    });
+      (shortcut) => shortcut.category !== 'call' || callSession.active
+    );
   });
 </script>
 
@@ -1368,9 +1437,14 @@
       />
     {/if}
     <CommandPalette bind:open={paletteState.open} />
+    <FindOrJoinDialog />
     <ShortcutsHelpDialog bind:open={shortcutsHelpState.open} />
     <ShareTargetSheet inbox={shareInbox} />
     <ToastRegion dismissLabel={i18n.t('common.dismiss')} />
+    <InAppBanners />
+    {#if preferences.showAlertZoo}
+      <ZooAlertControls />
+    {/if}
   {/key}
 {:else if core.status === 'error'}
   <main class="app-status" aria-labelledby="app-status-title">
@@ -1416,7 +1490,7 @@
     clip-path: none;
     color: var(--bg-on-container);
     height: auto;
-    left: calc(var(--space-300) + var(--safe-left));
+    inset-inline-start: calc(var(--space-300) + var(--safe-inline-start));
     overflow: visible;
     padding: var(--space-300) var(--space-400);
     position: fixed;

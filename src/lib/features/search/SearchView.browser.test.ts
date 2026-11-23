@@ -9,7 +9,7 @@ import type {
   SearchHitView,
 } from '#src/generated/protocol';
 
-import { withCounts } from '#lib/rooms/summary-fixtures.js';
+import { roomView } from '#lib/test-support/room-views.js';
 
 import en from '../../../locales/en.json' with { type: 'json' };
 
@@ -37,34 +37,7 @@ vi.mock('#lib/rooms/room-list.svelte.js', async (importOriginal) => ({
 import SearchView from './SearchView.svelte';
 
 function room(overrides: Partial<RoomListItemView>): RoomListItemView {
-  return withCounts({
-    room_id: '!id:example.org',
-    canonical_alias: null,
-    name: null,
-    topic: null,
-    topic_html: null,
-    avatar_url: null,
-    is_direct: false,
-    direct_targets: [],
-    join_rule: 'invite',
-    tags: [],
-    state: 'joined',
-    encrypted: false,
-    is_tombstoned: false,
-    call_participants: [],
-    screen_sharers: [],
-    room_kind: 'text',
-    supports_knock: false,
-    supports_restricted: false,
-    supports_knock_restricted: false,
-    space_children: [],
-    unread: 0,
-    notifying: 0,
-    highlight: 0,
-    marked_unread: false,
-    latest_event: null,
-    ...overrides,
-  });
+  return roomView({ room_id: '!id:example.org', encrypted: false, ...overrides });
 }
 
 const rooms = [
@@ -121,14 +94,13 @@ function hit(eventId: string): SearchHitView {
 }
 
 test('typing an operator prefix offers completions and Tab accepts one', async () => {
-  const { screen, field, listbox } = await mount();
+  const { field, listbox } = await mount();
 
   await userEvent.fill(field.element(), 'fr');
   await expect.element(listbox.getByRole('option', { name: /^from:/ })).toBeVisible();
 
   await userEvent.keyboard('{Tab}');
   await expect.element(field).toHaveValue('from:');
-  expect(screen).toBeDefined();
 });
 
 test('completing an operator with Tab offers its values', async () => {

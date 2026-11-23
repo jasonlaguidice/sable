@@ -1,5 +1,6 @@
 package moe.sable.push
 
+import android.app.ActivityManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -30,6 +31,8 @@ object PushNotifier {
     private const val INVITES_CHANNEL_ID = "invites"
     private const val CALLS_CHANNEL_ID = "calls"
     private const val GROUP_KEY = "matrix_messages"
+    /** Notification ids derive from non-negative hashes, so a negative id never names a conversation. */
+    internal const val SUMMARY_ID = -1
 
     private const val RTC_NOTIFICATION_TYPE = "m.rtc.notification"
     private const val RTC_NOTIFICATION_TYPE_UNSTABLE = "org.matrix.msc4075.rtc.notification"
@@ -41,6 +44,7 @@ object PushNotifier {
     private const val DIRECT_FLAG = "moe.sable.direct"
     private const val SENDER_NAME_KEY = "moe.sable.sender_name"
     private const val SENDER_AVATAR_KEY = "moe.sable.sender_avatar"
+    private const val SENDER_PROFILE_KEY = "moe.sable.sender_profile"
     private const val ROOM_AVATAR_KEY = "moe.sable.room_avatar"
     private const val OWN_AVATAR_KEY = "moe.sable.own_avatar"
     private const val OWN_NAME_KEY = "moe.sable.own_name"
@@ -178,8 +182,8 @@ object PushNotifier {
                 PushNotificationGate.post(context, id, revision) { postIncomingCall(context, notification, notification) }
                 return
             }
-            if (quietForActiveElsewhere(context, store, notification)) {
-                PushDiagnostics.record(context, PushOutcome.ACTIVE_ELSEWHERE, trace)
+            quietOutcome(context, store, notification)?.let {
+                PushDiagnostics.record(context, it, trace)
                 return
             }
             val previews = store.showContent &&
@@ -205,8 +209,8 @@ object PushNotifier {
             is PushDecryptResult.Success -> {
                 PushDiagnostics.record(context, PushOutcome.DECRYPTED, trace)
                 val clear = runCatching { JSONObject(local.clearEventJson) }.getOrNull()
-                if (clear == null && quietForActiveElsewhere(context, store, notification)) {
-                    PushDiagnostics.record(context, PushOutcome.ACTIVE_ELSEWHERE, trace)
+                if (clear == null) quietOutcome(context, store, notification)?.let {
+                    PushDiagnostics.record(context, it, trace)
                     return
                 }
                 if (clear == null) {
@@ -229,13 +233,26 @@ object PushNotifier {
             showDecrypted(context, notification, clear, id, revision)
         } else if (!quietly && outcome != PushOutcome.DISCARDED && outcome != PushOutcome.RULES_UNEVALUATED) {
             if (dismissReadUpdate(context, notification, id)) return
-            if (quietForActiveElsewhere(context, store, notification)) {
-                PushDiagnostics.record(context, PushOutcome.ACTIVE_ELSEWHERE, trace)
+            quietOutcome(context, store, notification)?.let {
+                PushDiagnostics.record(context, it, trace)
                 return
             }
             attachMedia(context, notification, roomId, content = null)
             PushNotificationGate.post(context, id, revision) { post(context, notification, "Encrypted message") }
         }
+    }
+
+    /** The open app shows messages as in-app banners and posts the rest itself. */
+    private fun quietOutcome(context: Context, store: PushPolicy, notification: JSONObject): PushOutcome? = when {
+        !isInvite(notification) && store.inAppBanners && appInForeground() -> PushOutcome.IN_APP
+        quietForActiveElsewhere(context, store, notification) -> PushOutcome.ACTIVE_ELSEWHERE
+        else -> null
+    }
+
+    internal fun appInForeground(): Boolean {
+        val state = ActivityManager.RunningAppProcessInfo()
+        ActivityManager.getMyMemoryState(state)
+        return state.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
     }
 
     private fun quietForActiveElsewhere(context: Context, store: PushPolicy, notification: JSONObject): Boolean {
@@ -251,6 +268,7 @@ object PushNotifier {
             PushDiagnostics.record(context, PushOutcome.READ_DISMISSED, traceOf(notification))
             val manager = context.getSystemService(NotificationManager::class.java)
             PushNotificationGate.dismiss(context, id) { manager.cancel(id) }
+            cancelOrphanedSummary(context)
         } else {
             PushDiagnostics.record(context, PushOutcome.READ_KEPT, traceOf(notification))
         }
@@ -278,8 +296,8 @@ object PushNotifier {
             }
             return
         }
-        if (quietForActiveElsewhere(context, store, notification)) {
-            PushDiagnostics.record(context, PushOutcome.ACTIVE_ELSEWHERE, traceOf(notification))
+        quietOutcome(context, store, notification)?.let {
+            PushDiagnostics.record(context, it, traceOf(notification))
             return
         }
         if (clear.optBoolean(NOISY_KEY)) notification.put(NOISY_KEY, true)
@@ -302,22 +320,23 @@ object PushNotifier {
         val userId = notification.optString("user_id")
         val deviceId = PushPolicy(context).deviceIdFor(userId).orEmpty()
         val sender = notification.optString("sender").takeIf { it.isNotEmpty() }
-        // Android 9 is where the system grants itself read access to a message's image URI.
-        val image = content?.takeIf {
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
-                (it.optString("msgtype") == "m.image" || it.optString("msgtype") == "m.video")
-        }
+        // Android 9 is where the system grants itself read access to a message's image URI,
+        // so before it the message is not an image as far as the preview goes.
+        val mediaContent = content?.takeIf { Build.VERSION.SDK_INT >= Build.VERSION_CODES.P }
+            ?: content?.let { JSONObject(it.toString()).apply { remove("msgtype") } }
         val media = PushPayloadDecryptor.media(context, userId, deviceId, roomId, sender,
-            notification.optString("sender_display_name"), image) ?: return
+            notification.optString("sender_display_name"), mediaContent) ?: return
         val fields = if (isInvite(notification)) {
             listOf("sender_name" to SENDER_NAME_KEY)
         } else {
             listOf(
                 "sender_name" to SENDER_NAME_KEY,
                 "sender" to SENDER_AVATAR_KEY,
+                "sender_profile" to SENDER_PROFILE_KEY,
                 "room" to ROOM_AVATAR_KEY,
                 "own_avatar" to OWN_AVATAR_KEY,
                 "own_name" to OWN_NAME_KEY,
+                "room_name" to "room_name",
             )
         }
         for ((field, key) in fields) {
@@ -352,7 +371,9 @@ object PushNotifier {
 
     private fun person(name: String, notification: JSONObject): Person.Builder =
         Person.Builder().setName(name).apply {
-            notification.optString("sender").takeIf { it.isNotEmpty() }?.let { setKey(it) }
+            notification.optString("sender").takeIf { it.isNotEmpty() }?.let { sender ->
+                setKey(listOf(sender, notification.optString(SENDER_PROFILE_KEY)).filter { it.isNotEmpty() }.joinToString("|"))
+            }
             avatar(notification, SENDER_AVATAR_KEY)?.let { setIcon(IconCompat.createWithBitmap(it)) }
         }
 
@@ -406,6 +427,7 @@ object PushNotifier {
         manager.activeNotifications
             .filter { it.tag == null && it.notification.extras.getString(ACCOUNT_KEY) == userId }
             .forEach { active -> PushNotificationGate.dismiss(context, active.id) { manager.cancel(active.id) } }
+        cancelOrphanedSummary(context)
     }
 
     private fun reconcileRead(
@@ -427,6 +449,7 @@ object PushNotifier {
         val readRooms = read.toSet()
         val dismissed = shown.filter { it.notification.extras.getString(ROOM_KEY) in readRooms }
         dismissed.forEach { active -> PushNotificationGate.dismiss(context, active.id) { manager.cancel(active.id) } }
+        cancelOrphanedSummary(context)
         return dismissed.isNotEmpty()
     }
 
@@ -495,6 +518,16 @@ object PushNotifier {
             .setOnlyAlertOnce(cooling)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setGroup(GROUP_KEY)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .apply {
+                notification.optJSONObject("counts")?.optInt("unread", 0)?.takeIf { it > 0 }?.let { setNumber(it) }
+            }
+            .setPublicVersion(
+                NotificationCompat.Builder(context, channelId)
+                    .setSmallIcon(iconId)
+                    .setContentTitle(if (isInvite) "New Invitation" else "New message")
+                    .build()
+            )
 
         var repeat = false
 
@@ -560,6 +593,7 @@ object PushNotifier {
 
         val built = builder.build()
         NotificationManagerCompat.from(context).notify(notifId, built)
+        postSummary(context, iconId)
         NotificationReceipts.record(context, notifId, eventId)
         AlertLog.posted(
             context, "push", traceOf(notification), built,
@@ -573,6 +607,31 @@ object PushNotifier {
                 "alertedAgoMs=${alertedAt?.let { now - it }}",
             ),
         )
+    }
+
+    /** One summary for every account, since they share [GROUP_KEY]. */
+    private fun postSummary(context: Context, iconId: Int) {
+        val launch = context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return
+        val summary = NotificationCompat.Builder(context, MESSAGES_CHANNEL_ID)
+            .setSmallIcon(iconId)
+            .setContentTitle("New messages")
+            .setStyle(NotificationCompat.InboxStyle().setBigContentTitle("New messages"))
+            .setGroup(GROUP_KEY)
+            .setGroupSummary(true)
+            .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
+            .setAutoCancel(true)
+            .setContentIntent(
+                PendingIntent.getActivity(context, SUMMARY_ID, launch, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            )
+            .build()
+        NotificationManagerCompat.from(context).notify(SUMMARY_ID, summary)
+    }
+
+    /** The summary of an emptied group is only noise, so it goes with the last conversation. */
+    internal fun cancelOrphanedSummary(context: Context) {
+        val manager = context.getSystemService(NotificationManager::class.java)
+        val active = manager.activeNotifications.filter { it.tag == null && it.notification.group == GROUP_KEY }
+        if (active.isNotEmpty() && active.all { it.id == SUMMARY_ID }) manager.cancel(SUMMARY_ID)
     }
 
     private fun postIncomingCall(context: Context, notification: JSONObject, event: JSONObject) {

@@ -39,6 +39,7 @@ Object.assign(core.rpc.messages, {
       theme_color: null,
       card: null,
       author_name: null,
+      post: null,
     })
   ),
 });
@@ -139,6 +140,8 @@ function item(emote: boolean): TimelineItemView {
     forwarded: null,
     forum_title: null,
     shield: null,
+    shared_by: null,
+    redacted_on_ban: null,
   });
 }
 
@@ -195,6 +198,7 @@ function replyItem(
       sender_name: 'Bob',
       body,
       fallback: null,
+      emotes: [],
     },
   };
 }
@@ -1071,7 +1075,7 @@ test('opens message actions on right click', async () => {
   await tick();
 
   expect(menuLabels()).toContain('Reply');
-  expect(menuLabels()).toContain('Copy link to message');
+  expect(menuLabels()).toContain('Copy external link');
 });
 
 test('picking a quick reaction from the context menu closes it', async () => {
@@ -1724,6 +1728,7 @@ test('a message whose embeds were removed renders none, bundled or found', async
         theme_color: null,
         card: null,
         author_name: null,
+        post: null,
       },
     ],
     link_previews_removed: true,

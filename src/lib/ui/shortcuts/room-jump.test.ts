@@ -4,7 +4,6 @@ import type { RoomListItemView } from '#src/generated/protocol';
 
 import { mergeUnread } from '#lib/rooms/merge-unread.js';
 import type { MergedRoom } from '#lib/rooms/merged-rooms.svelte.js';
-import { withCounts } from '#lib/rooms/summary-fixtures.js';
 import { roomUnread } from '#lib/rooms/unread.js';
 
 import {
@@ -15,35 +14,10 @@ import {
   unreadConversationsByPriority,
   unreadRoomAtOffset,
 } from './room-jump';
+import { roomView } from '#lib/test-support/room-views.js';
 
 function room(overrides: Partial<RoomListItemView> & { room_id: string }): RoomListItemView {
-  return withCounts({
-    canonical_alias: null,
-    name: null,
-    topic: null,
-    topic_html: null,
-    avatar_url: null,
-    is_direct: false,
-    direct_targets: [],
-    join_rule: 'invite',
-    tags: [],
-    state: 'joined',
-    encrypted: null,
-    is_tombstoned: false,
-    call_participants: [],
-    screen_sharers: [],
-    room_kind: 'text',
-    supports_knock: false,
-    supports_restricted: false,
-    supports_knock_restricted: false,
-    space_children: [],
-    unread: 0,
-    notifying: 0,
-    highlight: 0,
-    marked_unread: false,
-    latest_event: null,
-    ...overrides,
-  });
+  return roomView(overrides);
 }
 
 function latest(timestamp: number): RoomListItemView['latest_event'] {

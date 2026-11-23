@@ -19,6 +19,7 @@ use crate::messages::{raw_content, valid_replacements};
 use crate::protocol::{RoomAttachmentContentView, RoomAttachmentKind, RoomAttachmentView};
 use matrix_sdk::deserialized_responses::TimelineEvent;
 use matrix_sdk::event_cache::RoomEventCache;
+use matrix_sdk::latest_events::LatestEventValue;
 use matrix_sdk::ruma::events::relation::RelationType;
 use matrix_sdk::ruma::events::room::message::SyncRoomMessageEvent;
 use matrix_sdk::ruma::events::{
@@ -98,7 +99,12 @@ impl RoomIndex {
         }
     }
 
+    #[cfg(test)]
     pub(super) async fn restored(restored: persist::Restored) -> Self {
+        Self::restored_with(restored, false).await
+    }
+
+    async fn restored_with(restored: persist::Restored, deferred: bool) -> Self {
         let persist::Restored {
             manifest,
             loaded,
@@ -109,7 +115,8 @@ impl RoomIndex {
             .iter()
             .map(|(_, stored)| stored.documents.len())
             .sum::<usize>();
-        let mut index = Self::sized(documents.max(INITIAL_DOCUMENTS));
+        let mut index = Self::new();
+        index.index.defer(deferred && documents > 0);
         index.next_chunk = manifest.next_chunk;
         index.redacted = manifest.redacted.into_iter().collect();
         for entry in &manifest.chunks {
@@ -196,6 +203,18 @@ impl RoomIndex {
         index.durable = index.revision;
         index.apply_pending_to_loaded();
         index
+    }
+
+    async fn build_index(&mut self) {
+        let mut index = InvertedIndex::with_capacity(self.documents.len());
+        for (position, (&key, document)) in self.documents.iter().enumerate() {
+            if position > 0 && position.is_multiple_of(DOCUMENTS_PER_RESTORE_YIELD) {
+                matrix_sdk::sleep::sleep(Duration::ZERO).await;
+            }
+            index.add_document(key, &document.body);
+        }
+        self.index = index;
+        self.retired_keys = 0;
     }
 
     fn has_cold(&self) -> bool {
@@ -713,17 +732,16 @@ impl MessageIndex {
             .values_mut()
             .filter(|room| !room.chinese_pending.is_empty())
         {
-            let count = room.documents.len();
-            let mut index = InvertedIndex::with_capacity(count);
-            for (position, (&key, document)) in room.documents.iter().enumerate() {
-                if position > 0 && position.is_multiple_of(DOCUMENTS_PER_RESTORE_YIELD) {
-                    matrix_sdk::sleep::sleep(Duration::ZERO).await;
-                }
-                index.add_document(key, &document.body);
-            }
-            room.index = index;
-            room.retired_keys = 0;
+            room.build_index().await;
             room.chinese_pending.clear();
+        }
+    }
+
+    pub(super) async fn build_indexes(&mut self, filter: &IndexFilter) {
+        for (room_id, room) in &mut self.rooms {
+            if room.index.is_deferred() && Self::in_scope(filter, room_id) {
+                room.build_index().await;
+            }
         }
     }
 
@@ -753,6 +771,7 @@ impl MessageIndex {
         self.unreadable.insert(room_id.clone());
     }
 
+    #[cfg(test)]
     pub(super) async fn restore_room(
         &mut self,
         room_id: &OwnedRoomId,
@@ -760,6 +779,28 @@ impl MessageIndex {
     ) {
         let index = RoomIndex::restored(restored).await;
         self.rooms.insert(room_id.clone(), index);
+    }
+
+    pub(super) async fn restore_room_deferred(
+        &mut self,
+        room_id: &OwnedRoomId,
+        restored: persist::Restored,
+    ) {
+        let index = RoomIndex::restored_with(restored, true).await;
+        self.rooms.insert(room_id.clone(), index);
+    }
+
+    pub(super) fn latest_indexed(&self, room_id: &RoomId, latest: &LatestEventValue) -> bool {
+        if let LatestEventValue::Remote(event) = latest
+            && is_redacted(event)
+        {
+            return false;
+        }
+        latest.event_id().is_some_and(|event_id| {
+            self.rooms
+                .get(room_id)
+                .is_some_and(|index| index.already_classified(&event_id))
+        })
     }
 
     pub(super) fn unclassified(
@@ -964,10 +1005,23 @@ impl MessageIndex {
         limit: usize,
         offset: usize,
     ) -> Vec<Hit> {
-        self.search_pinned(query, filter, HashSet::new(), order, limit, offset)
+        self.ranked_hits(query, filter, HashSet::new(), order, limit, offset)
     }
 
-    pub(crate) fn search_pinned(
+    pub(crate) async fn search_pinned(
+        &mut self,
+        query: &str,
+        filter: &IndexFilter,
+        pinned: HashSet<OwnedEventId>,
+        order: SearchOrder,
+        limit: usize,
+        offset: usize,
+    ) -> Vec<Hit> {
+        self.build_indexes(filter).await;
+        self.ranked_hits(query, filter, pinned, order, limit, offset)
+    }
+
+    fn ranked_hits(
         &self,
         query: &str,
         filter: &IndexFilter,
@@ -976,6 +1030,13 @@ impl MessageIndex {
         limit: usize,
         offset: usize,
     ) -> Vec<Hit> {
+        debug_assert!(
+            !self
+                .rooms
+                .iter()
+                .any(|(room_id, room)| room.index.is_deferred() && Self::in_scope(filter, room_id)),
+            "a deferred room index must be built before it is searched"
+        );
         let terms = FoldedTerms::of(filter, pinned);
         let ranked = self
             .rooms
@@ -1207,6 +1268,21 @@ impl MessageIndex {
         self.ingest_with(room_id, events, cache, rules, false).await
     }
 
+    pub(super) async fn import_redactions(
+        &mut self,
+        room_id: &OwnedRoomId,
+        redacted: Vec<OwnedEventId>,
+        cache: Option<&RoomEventCache>,
+    ) {
+        let index = self
+            .rooms
+            .entry(room_id.clone())
+            .or_insert_with(RoomIndex::new);
+        for event_id in redacted {
+            apply_redacted(index, event_id, cache).await;
+        }
+    }
+
     pub(super) async fn import(
         &mut self,
         room_id: &OwnedRoomId,
@@ -1281,7 +1357,7 @@ impl MessageIndex {
 
             if is_redacted(&event) {
                 if !index.redacted.contains(event_id) {
-                    apply_redacted(index, event_id.to_owned(), cache).await;
+                    apply_redacted(index, event_id.to_owned(), Some(cache)).await;
                     fresh += 1;
                     since_yield += 1;
                 }
@@ -1308,7 +1384,7 @@ impl MessageIndex {
             }
             index.mark_classified(event_id.to_owned(), ts);
 
-            apply_event(index, &event, cache, rules).await;
+            apply_event(index, &event, cache, rules, rederive).await;
         }
 
         self.unload_to_budget();
@@ -1316,11 +1392,13 @@ impl MessageIndex {
     }
 }
 
+/// Only crawled pages can hold an edit that never passes through this index.
 async fn apply_event(
     index: &mut RoomIndex,
     event: &TimelineEvent,
     cache: &RoomEventCache,
     rules: &RedactionRules,
+    crawled: bool,
 ) {
     let message = match event.raw().deserialize() {
         Ok(AnySyncTimelineEvent::MessageLike(message)) => message,
@@ -1349,11 +1427,11 @@ async fn apply_event(
 
     match message {
         AnySyncMessageLikeEvent::RoomMessage(message) => {
-            apply_room_message(index, event, &message, cache).await;
+            apply_room_message(index, event, &message, cache, crawled).await;
         }
         AnySyncMessageLikeEvent::RoomRedaction(redaction) => {
             if let Some(target) = redacted_event_id(&redaction, rules) {
-                apply_redacted(index, target, cache).await;
+                apply_redacted(index, target, Some(cache)).await;
             }
         }
         _ => {}
@@ -1365,6 +1443,7 @@ async fn apply_room_message(
     event: &TimelineEvent,
     message: &SyncRoomMessageEvent,
     cache: &RoomEventCache,
+    crawled: bool,
 ) {
     let Some(message) = message.as_original() else {
         return;
@@ -1374,11 +1453,15 @@ async fn apply_room_message(
     if index.redacted.contains(&message.event_id) || index.redacted.contains(&target) {
         return;
     }
-    let cached = cache
-        .find_event_with_relations(&target, Some(vec![RelationType::Replacement]))
-        .await
-        .ok()
-        .flatten();
+    let cached = if is_edit || crawled {
+        cache
+            .find_event_with_relations(&target, Some(vec![RelationType::Replacement]))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
     let fallback = if is_edit && cached.is_none() {
         cache.find_event(&target).await.ok().flatten()
     } else {
@@ -1435,7 +1518,11 @@ async fn apply_room_message(
     index.upsert(document);
 }
 
-async fn apply_redacted(index: &mut RoomIndex, redacted: OwnedEventId, cache: &RoomEventCache) {
+async fn apply_redacted(
+    index: &mut RoomIndex,
+    redacted: OwnedEventId,
+    cache: Option<&RoomEventCache>,
+) {
     if !index.redacted.insert(redacted.clone()) {
         return;
     }
@@ -1443,7 +1530,9 @@ async fn apply_redacted(index: &mut RoomIndex, redacted: OwnedEventId, cache: &R
     index.dirty = true;
     index.revision = index.revision.wrapping_add(1);
 
-    if let Some(target) = index.edits.remove(&redacted) {
+    if let Some(target) = index.edits.remove(&redacted)
+        && let Some(cache) = cache
+    {
         if let Some(document) = latest_content(cache, &target, &index.redacted).await {
             let document = adopt_edit(document, index.document(&target), &index.redacted);
             let document = index.apply_pending(document);
@@ -1902,7 +1991,7 @@ mod tests {
     #[test]
     fn test_a_room_filter_excludes_other_rooms() {
         let (mut index, room) = filtered_index();
-        let other = matrix_sdk::ruma::RoomId::parse("!other:localhost").expect("room id");
+        let other = ruma::RoomId::parse("!other:localhost").expect("room id");
         index
             .rooms
             .entry(other)
@@ -1937,7 +2026,7 @@ mod tests {
 
         let search = |wanted| {
             index
-                .search_pinned(
+                .ranked_hits(
                     "deploy",
                     &super::IndexFilter {
                         pinned: Some(wanted),
@@ -2066,7 +2155,7 @@ mod tests {
                 pattern: Some("(unclosed".to_owned()),
                 ..super::IndexFilter::default()
             }),
-            [] as [String; 0]
+            Vec::<String>::new()
         );
     }
 
@@ -2108,7 +2197,7 @@ mod tests {
     #[test]
     fn test_a_denied_room_is_skipped_even_with_no_room_filter() {
         let (mut index, room) = filtered_index();
-        let other = matrix_sdk::ruma::RoomId::parse("!other:localhost").expect("room id");
+        let other = ruma::RoomId::parse("!other:localhost").expect("room id");
         index
             .rooms
             .entry(other.clone())
@@ -2138,7 +2227,7 @@ mod tests {
 
     #[test]
     fn test_attachment_pages_walk_every_picture_once_across_a_timestamp_tie() {
-        let room = matrix_sdk::ruma::RoomId::parse("!pictures:localhost").expect("room id");
+        let room = ruma::RoomId::parse("!pictures:localhost").expect("room id");
         let mut index = MessageIndex::new();
         let room_index = index
             .rooms
@@ -2164,7 +2253,7 @@ mod tests {
 
     #[test]
     fn test_attachment_pages_reach_into_an_unloaded_chunk() {
-        let room = matrix_sdk::ruma::RoomId::parse("!gallery:localhost").expect("room id");
+        let room = ruma::RoomId::parse("!gallery:localhost").expect("room id");
         let mut room_index = super::RoomIndex::new();
         for seed in 0..2_500_u64 {
             room_index.upsert(picture(&format!("p{seed}"), "@kris:localhost", seed));
@@ -2200,7 +2289,7 @@ mod tests {
 
     #[test]
     fn test_attachment_pages_skip_ignored_senders() {
-        let room = matrix_sdk::ruma::RoomId::parse("!pictures:localhost").expect("room id");
+        let room = ruma::RoomId::parse("!pictures:localhost").expect("room id");
         let mut index = MessageIndex::new();
         let room_index = index
             .rooms
@@ -2222,7 +2311,7 @@ mod tests {
 
     #[test]
     fn test_the_memory_budget_unloads_the_oldest_chunk_and_keeps_it_on_disk() {
-        let room = matrix_sdk::ruma::RoomId::parse("!budget:localhost").expect("room id");
+        let room = ruma::RoomId::parse("!budget:localhost").expect("room id");
         let room_index = budgeted_room(5_000, 0);
         let full = room_index.bytes;
         let mut index = MessageIndex::with_budgets(full / 2, u64::MAX);
@@ -2238,8 +2327,8 @@ mod tests {
 
     #[test]
     fn test_the_memory_budget_spans_rooms_rather_than_each_room_separately() {
-        let busy = matrix_sdk::ruma::RoomId::parse("!busy:localhost").expect("room id");
-        let quiet = matrix_sdk::ruma::RoomId::parse("!quiet:localhost").expect("room id");
+        let busy = ruma::RoomId::parse("!busy:localhost").expect("room id");
+        let quiet = ruma::RoomId::parse("!quiet:localhost").expect("room id");
         let busy_index = budgeted_room(2_500, 1_000_000);
         let quiet_index = budgeted_room(2_500, 0);
         let budget = busy_index.bytes + quiet_index.bytes / 2;
@@ -2255,7 +2344,7 @@ mod tests {
 
     #[test]
     fn test_a_dirty_chunk_is_never_unloaded() {
-        let room = matrix_sdk::ruma::RoomId::parse("!dirty:localhost").expect("room id");
+        let room = ruma::RoomId::parse("!dirty:localhost").expect("room id");
         let mut room_index = super::RoomIndex::new();
         seed_room(&mut room_index, 3_000);
         let mut index = MessageIndex::with_budgets(1, u64::MAX);
@@ -2268,7 +2357,7 @@ mod tests {
 
     #[test]
     fn test_four_gib_disk_budget_and_totals() {
-        let room = matrix_sdk::ruma::RoomId::parse("!large:localhost").expect("room id");
+        let room = ruma::RoomId::parse("!large:localhost").expect("room id");
         let mut room_index = super::RoomIndex::new();
         // Each chunk fits in 32 bits; the total must also work on wasm32.
         room_index.chunk_meta.insert(0, (2_147_483_648, 1));
@@ -2285,7 +2374,7 @@ mod tests {
 
     #[test]
     fn test_the_disk_budget_reports_the_index_full() {
-        let room = matrix_sdk::ruma::RoomId::parse("!full:localhost").expect("room id");
+        let room = ruma::RoomId::parse("!full:localhost").expect("room id");
         let mut room_index = budgeted_room(10, 0);
         room_index
             .chunk_meta

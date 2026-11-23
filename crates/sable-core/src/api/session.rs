@@ -27,7 +27,10 @@ domain! {
     sync_status,
     server_features,
     delayed_events_supported,
+    qr_grant_supported,
     set_search_options,
+    set_network_conditions,
+    set_app_in_foreground,
     set_read_room,
     integration_manager_url,
     integration_manager_terms,
@@ -124,7 +127,7 @@ impl Handler for ResetLocalCacheParams {
 
     #[cfg(target_family = "wasm")]
     fn run(self, _core: &Arc<Core>) -> impl Future<Output = Result<(), RpcError>> {
-        std::future::ready(Err(RpcError::Unsupported))
+        std::future::ready(Err(crate::protocol::RpcCode::Unsupported.into()))
     }
 }
 
@@ -336,43 +339,91 @@ impl Handler for DelayedEventsSupportedParams {
 
 #[derive(Debug, Deserialize)]
 #[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
+pub struct QrGrantSupportedParams {}
+
+impl Handler for QrGrantSupportedParams {
+    type Ok = bool;
+
+    async fn run(self, core: &Arc<Core>) -> Result<bool, RpcError> {
+        core.qr_grant_supported().await
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "wire type mirroring the protocol"
 )]
 pub struct SetSearchOptionsParams {
+    pub sharing: bool,
     pub disk_budget_mb: u32,
     pub crawler: bool,
-    pub backup: bool,
-    pub backup_limit_mb: u32,
     pub unmetered_only: bool,
     pub server_search: bool,
     pub tuning: SearchTuning,
-    pub foreground: bool,
 }
 
 impl Handler for SetSearchOptionsParams {
     type Ok = ();
 
     async fn run(self, core: &Arc<Core>) -> Result<(), RpcError> {
-        core.search_foreground
-            .store(self.foreground, Ordering::Relaxed);
+        let was_sharing = core
+            .search_sharing
+            .enabled
+            .swap(self.sharing, Ordering::Relaxed);
+        if !self.sharing {
+            if was_sharing && let Ok(client) = core.client().await {
+                core.forget_search_sharing(&client).await;
+            }
+            core.cancel_search_peers();
+            core.search_sharing.reset_session();
+        }
         core.search_network.set_unmetered_only(self.unmetered_only);
         core.search_crawl.lock().await.tuning = self.tuning.clamped();
         core.search_crawler_enabled
             .store(self.crawler, Ordering::Relaxed);
-        core.search_backup
-            .enabled
-            .store(self.backup, Ordering::Relaxed);
-        core.search_backup
-            .limit_mb
-            .store(self.backup_limit_mb, Ordering::Relaxed);
         core.server_search_enabled
             .store(self.server_search, Ordering::Relaxed);
         core.search_index
             .lock()
             .await
             .set_disk_budget_mb(self.disk_budget_mb);
+
+        core.refresh_search_peers().await;
+
+        Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
+pub struct SetNetworkConditionsParams {
+    pub available: bool,
+    pub unmetered: bool,
+}
+
+impl Handler for SetNetworkConditionsParams {
+    type Ok = ();
+
+    async fn run(self, core: &Arc<Core>) -> Result<(), RpcError> {
+        core.update_network_conditions(self.available, self.unmetered)
+            .await;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
+pub struct SetAppInForegroundParams {
+    pub foreground: bool,
+}
+
+impl Handler for SetAppInForegroundParams {
+    type Ok = ();
+
+    async fn run(self, core: &Arc<Core>) -> Result<(), RpcError> {
+        core.update_app_in_foreground(self.foreground).await;
         Ok(())
     }
 }

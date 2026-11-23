@@ -22,7 +22,7 @@ use sha2::Sha256;
 
 use crate::Core;
 use crate::ResultExt;
-use crate::protocol::{CoreEvent, RpcError, SealStateView, SealedAccountDataView};
+use crate::protocol::{CoreEvent, RpcCode, RpcError, SealStateView, SealedAccountDataView};
 
 pub(crate) const ADK_SECRET: &str = "dev.zirco.msc4483.account_data.key";
 const CACHE_KEY: &[u8] = b"sable.msc4483.account_data_key";
@@ -247,7 +247,15 @@ pub(crate) async fn read_account_data(
     } else {
         account.account_data_raw(event_type.into()).await?
     };
-    Ok(content.and_then(|raw| raw.deserialize_as::<serde_json::Value>().ok()))
+    content
+        .map(|raw| match raw.deserialize_as::<serde_json::Value>()? {
+            content @ serde_json::Value::Object(_) => Ok(content),
+            _ => Err(serde::de::Error::custom(
+                "the account data is not a JSON object",
+            )),
+        })
+        .transpose()
+        .map_err(|error: serde_json::Error| error.into())
 }
 
 pub(crate) async fn read_document(
@@ -280,7 +288,7 @@ impl Core {
         event_type: &str,
     ) -> Result<SealedAccountDataView, RpcError> {
         if !sealable(event_type) {
-            return Err(RpcError::Unsupported);
+            return Err(RpcCode::Unsupported.into());
         }
         let client = self.client().await?;
         let key = self
@@ -296,8 +304,18 @@ impl Core {
         event_type: &str,
         content: &serde_json::Value,
     ) -> Result<(), RpcError> {
+        let _guard = self.account_data_lock.lock().await;
+        self.set_sealed_account_data_locked(event_type, content)
+            .await
+    }
+
+    pub(crate) async fn set_sealed_account_data_locked(
+        &self,
+        event_type: &str,
+        content: &serde_json::Value,
+    ) -> Result<(), RpcError> {
         if !sealable(event_type) {
-            return Err(RpcError::Unsupported);
+            return Err(RpcCode::Unsupported.into());
         }
         let client = self.client().await?;
         let content = match self
@@ -351,21 +369,31 @@ impl Core {
         client: &matrix_sdk::Client,
         generation: u64,
     ) {
+        let weak = Arc::downgrade(self);
         let handle = client.add_event_handler(
-            |event: ToDeviceAccountDataKeyRequestEvent,
-             encryption: Option<EncryptionInfo>,
-             client: matrix_sdk::Client| async move {
-                let Some(device) = verified_own_sender(&client, &event.sender, encryption).await
-                else {
-                    return;
-                };
-                let Some(key) = cached_key(&client).await else {
-                    return;
-                };
-                let content = ToDeviceAccountDataKeySendEventContent {
-                    key: key.to_base64(),
-                };
-                send_to(&client, &[device], &content).await;
+            move |event: ToDeviceAccountDataKeyRequestEvent,
+                  encryption: Option<EncryptionInfo>,
+                  client: matrix_sdk::Client| {
+                let weak = weak.clone();
+                async move {
+                    let Some(core) = weak.upgrade() else {
+                        return;
+                    };
+                    core.defer_to_device(Box::pin(async move {
+                        let Some(device) =
+                            verified_own_sender(&client, &event.sender, encryption).await
+                        else {
+                            return;
+                        };
+                        let Some(key) = cached_key(&client).await else {
+                            return;
+                        };
+                        let content = ToDeviceAccountDataKeySendEventContent {
+                            key: key.to_base64(),
+                        };
+                        send_to(&client, &[device], &content).await;
+                    }));
+                }
             },
         );
         self.track_session_handler(client, handle);
@@ -377,30 +405,33 @@ impl Core {
                   client: matrix_sdk::Client| {
                 let core = core.clone();
                 async move {
-                    if verified_own_sender(&client, &event.sender, encryption)
-                        .await
-                        .is_none()
-                        || cached_key(&client).await.is_some()
-                    {
-                        return;
-                    }
-                    let Some(key) = AccountDataKey::from_base64(&event.content.key) else {
-                        tracing::warn!("ignoring an account data key that is not 32 bytes");
-                        return;
-                    };
-                    cache_key(&client, &key).await;
-                    core.emit_if_current(
-                        generation,
-                        CoreEvent::AccountDataChanged {
-                            event_type: ADK_SECRET.to_owned(),
-                        },
-                    );
-                    core.emit_if_current(
-                        generation,
-                        CoreEvent::EncryptionStatus {
-                            status: crate::verification::encryption_status(&client).await,
-                        },
-                    );
+                    let inbox = core.clone();
+                    inbox.defer_to_device(Box::pin(async move {
+                        if verified_own_sender(&client, &event.sender, encryption)
+                            .await
+                            .is_none()
+                            || cached_key(&client).await.is_some()
+                        {
+                            return;
+                        }
+                        let Some(key) = AccountDataKey::from_base64(&event.content.key) else {
+                            tracing::warn!("ignoring an account data key that is not 32 bytes");
+                            return;
+                        };
+                        cache_key(&client, &key).await;
+                        core.emit_if_current(
+                            generation,
+                            CoreEvent::AccountDataChanged {
+                                event_type: ADK_SECRET.to_owned(),
+                            },
+                        );
+                        core.emit_if_current(
+                            generation,
+                            CoreEvent::EncryptionStatus {
+                                status: crate::verification::encryption_status(&client).await,
+                            },
+                        );
+                    }));
                 }
             },
         );
@@ -463,7 +494,7 @@ pub(crate) async fn request_account_data_key(client: &matrix_sdk::Client) {
     .await;
 }
 
-async fn verified_own_sender(
+pub(crate) async fn verified_own_sender(
     client: &matrix_sdk::Client,
     sender: &UserId,
     encryption: Option<EncryptionInfo>,

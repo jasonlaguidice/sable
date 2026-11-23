@@ -40,6 +40,10 @@ export type CallTransportState = {
   cameraEnabled: boolean;
   screenShareEnabled: boolean;
   error?: string;
+  /** A native transport's failure code, such as `permission_denied` or `media_failed`. */
+  errorCode?: string;
+  disconnectReason?: string;
+  unreachableBackends?: string[];
 };
 
 export type CallTransportConnectOptions = {
@@ -135,5 +139,19 @@ export function decodeCallKey(encoded: string): Uint8Array<ArrayBuffer> | null {
     return key.length > 0 ? key : null;
   } catch {
     return null;
+  }
+}
+
+export class TransportDisconnectError extends Error {
+  constructor(readonly reason: string) {
+    super(`transport-disconnected: ${reason}`);
+    this.name = 'TransportDisconnectError';
+  }
+}
+
+export class NativeCallFailure extends Error {
+  constructor(readonly code: string) {
+    super(`native-call-failed: ${code}`);
+    this.name = 'NativeCallFailure';
   }
 }

@@ -194,6 +194,21 @@ test('a deployment fallback focus is read, and a blank one is no focus', () => {
   }
 });
 
+test('search sharing reads STUN servers and falls back to the Sable server', () => {
+  expect(parseRuntimeConfig({}).searchSharing.stunServers).toEqual(['stun:stun.sable.moe:3478']);
+  expect(
+    parseRuntimeConfig({ searchSharing: { stunServers: ['stun:stun.example:3478'] } }).searchSharing
+      .stunServers
+  ).toEqual(['stun:stun.example:3478']);
+  expect(
+    parseRuntimeConfig({ searchSharing: { stunServers: [] } }).searchSharing.stunServers
+  ).toEqual([]);
+  expect(
+    parseRuntimeConfig({ searchSharing: { stunServers: ['https://example'] } }).searchSharing
+      .stunServers
+  ).toEqual(['stun:stun.sable.moe:3478']);
+});
+
 test('the account switcher is disabled only by an explicit true', () => {
   expect(parseRuntimeConfig({ disableAccountSwitcher: true }).disableAccountSwitcher).toBe(true);
 
@@ -278,6 +293,8 @@ test('a config with no branding keeps every brand field unset', () => {
     logoUrl: null,
     faviconUrl: null,
     themeUrl: null,
+    lightThemeUrl: null,
+    darkThemeUrl: null,
   });
 });
 
@@ -288,6 +305,7 @@ test('brand assets accept site paths and http urls, nothing else', () => {
       logoUrl: '/branding/logo.svg',
       faviconUrl: 'https://cdn.example/favicon.png',
       themeUrl: 'javascript:alert(1)',
+      darkThemeUrl: '/branding/dark.sable.css',
     },
   });
 
@@ -296,6 +314,8 @@ test('brand assets accept site paths and http urls, nothing else', () => {
     logoUrl: '/branding/logo.svg',
     faviconUrl: 'https://cdn.example/favicon.png',
     themeUrl: null,
+    lightThemeUrl: null,
+    darkThemeUrl: '/branding/dark.sable.css',
   });
 });
 

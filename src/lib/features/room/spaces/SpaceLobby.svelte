@@ -362,10 +362,12 @@
     suggestedOverrides = [...suggestedOverrides.filter(others), override];
 
     try {
+      const edge = childEdges(merged, parentId).find((child) => child.room_id === roomId);
       await core.rpc.spaces.setChildSuggested({
         space_id: parentId,
         room_id: roomId,
         suggested,
+        via: edge?.origin_server_ts === 0 ? edge.via : null,
       });
     } catch (error) {
       console.warn('[sable lobby] suggestion not saved', error);
@@ -465,6 +467,7 @@
 
     try {
       await core.rpc.spaces.remove({ space_id: parentId, room_id: entry.room.room_id });
+      hierarchy.forgetChild(parentId, entry.room.room_id);
       removed.add(entry.key);
     } catch (error) {
       console.warn('[sable lobby] remove failed', error);
@@ -480,6 +483,7 @@
         space_id: section.owner_id,
         room_id: section.parent_id,
       });
+      hierarchy.forgetChild(section.owner_id, section.parent_id);
     } catch (error) {
       console.warn('[sable lobby] remove failed', error);
       hierarchy.fail();
@@ -496,6 +500,7 @@
     }
     try {
       await core.rpc.spaces.remove({ space_id: from, room_id: roomId });
+      hierarchy.forgetChild(from, roomId);
       for (const section of sections) {
         if (section.parent_id !== from) continue;
         for (const entry of section.rooms) {
@@ -544,11 +549,18 @@
     ];
 
     try {
-      for (const change of changes) {
+      const pending = [...changes].sort(
+        (a, b) =>
+          Number(siblings.find((edge) => edge.room_id === b.roomId)?.origin_server_ts === 0) -
+          Number(siblings.find((edge) => edge.room_id === a.roomId)?.origin_server_ts === 0)
+      );
+      for (const change of pending) {
+        const edge = siblings.find((sibling) => sibling.room_id === change.roomId);
         await core.rpc.spaces.setChildOrder({
           space_id: parentId,
           room_id: change.roomId,
           order: change.order,
+          via: edge?.origin_server_ts === 0 ? edge.via : null,
         });
       }
     } catch (error) {
@@ -658,7 +670,7 @@
           label={i18n.t('timeline.back')}
           onclick={backToRoomList}
         >
-          <BackIcon />
+          <BackIcon class="mirror-rtl" />
         </IconButton>
       </div>
     {/if}
@@ -701,6 +713,7 @@
       name={space?.name ?? ''}
       size="large"
       uniform
+      autoplay
     />
     <h1>{space?.name ?? i18n.t('nav.space')}</h1>
     {#if space?.topic}
@@ -875,10 +888,7 @@
           void join(child, via, parentId, action);
         }}
         onCopyLink={(child: HierarchyRoomView) => {
-          void copyRoomLink(core, child).then((copied) => {
-            if (!copied) toasts.error(i18n.t('errors.copyFailed'));
-            else toasts.info(i18n.t('timeline.linkCopied'));
-          });
+          void copyRoomLink(core, child);
         }}
         onRemove={(section: HierarchySection, entry: HierarchyRoom) => {
           void remove(section, entry);
@@ -1010,14 +1020,14 @@
   }
 
   .mobile-back-menu {
-    left: 0;
+    inset-inline-start: 0;
     position: absolute;
     top: var(--space-300);
   }
 
   .hero-menu {
+    inset-inline-end: 0;
     position: absolute;
-    right: 0;
     top: var(--space-300);
   }
 

@@ -6,7 +6,7 @@ use crate::api::room_state::EnableEncryptionParams;
 use crate::api::room_state::SetHistoryVisibilityParams;
 use crate::api::room_state::SetMemberListThresholdParams;
 use crate::probed_state::Probed;
-use crate::protocol::{CoreEvent, CreateJoinRuleView, RoomStateEventView, RpcError};
+use crate::protocol::{CoreEvent, CreateJoinRuleView, RoomStateEventView, RpcCode, RpcError};
 use crate::view;
 use matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState;
 use matrix_sdk::ruma::api::client::state::get_state_event_for_key;
@@ -496,8 +496,8 @@ pub(crate) fn join_rule_content(
     ))
 }
 
-pub(crate) fn state_event_content(raw: &str) -> Option<serde_json::Value> {
-    let value = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+pub(crate) fn state_event_content(raw: &str) -> Option<Value> {
+    let value = serde_json::from_str::<Value>(raw).ok()?;
     let is_event = value
         .as_object()
         .is_some_and(|object| object.contains_key("type") || object.contains_key("event_id"));
@@ -531,7 +531,7 @@ pub(crate) fn voice_power_level_override() -> PowerLevelsOverrideOut {
 }
 
 fn room_state_by_type(
-    events: &[Raw<matrix_sdk::ruma::events::AnyStateEvent>],
+    events: &[Raw<ruma::events::AnyStateEvent>],
 ) -> HashMap<String, Vec<RoomStateEventView>> {
     let mut state: HashMap<String, Vec<RoomStateEventView>> = HashMap::new();
     for raw in events {
@@ -543,7 +543,7 @@ fn room_state_by_type(
         }
         let (Some(state_key), Some(content)) = (
             raw.get_field::<String>("state_key").ok().flatten(),
-            raw.get_field::<serde_json::Value>("content").ok().flatten(),
+            raw.get_field::<Value>("content").ok().flatten(),
         ) else {
             continue;
         };
@@ -555,14 +555,14 @@ fn room_state_by_type(
     state
 }
 
-fn has_out_of_range_integer(value: &serde_json::Value) -> bool {
+fn has_out_of_range_integer(value: &Value) -> bool {
     match value {
-        serde_json::Value::Number(number) => number.as_i64().map_or_else(
+        Value::Number(number) => number.as_i64().map_or_else(
             || number.is_u64(),
             |int| !(-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&int),
         ),
-        serde_json::Value::Array(values) => values.iter().any(has_out_of_range_integer),
-        serde_json::Value::Object(map) => map.values().any(has_out_of_range_integer),
+        Value::Array(values) => values.iter().any(has_out_of_range_integer),
+        Value::Object(map) => map.values().any(has_out_of_range_integer),
         _ => false,
     }
 }
@@ -573,7 +573,7 @@ impl Core {
     pub(crate) async fn set_account_data(
         &self,
         event_type: &str,
-        content: &impl serde::Serialize,
+        content: &impl Serialize,
     ) -> Result<(), RpcError> {
         self.remember_account_data_type(event_type).await;
         self.put_global_account_data(event_type.into(), content, "set_account_data")
@@ -589,18 +589,18 @@ impl Core {
         room_id: OwnedRoomId,
         event_type: &str,
         state_key: &str,
-        content: &impl serde::Serialize,
+        content: &impl Serialize,
     ) -> Result<OwnedEventId, RpcError> {
         let content = &serde_json::to_value(content).or_failed(self, "send_state")?;
         if has_out_of_range_integer(content) {
-            return Err(RpcError::IntegerOutOfRange);
+            return Err(RpcCode::IntegerOutOfRange.into());
         }
         let response = self
             .room(&room_id)
             .await?
             .send_state_event_raw(event_type, state_key, content)
             .await
-            .map_err(|error| self.room_error("send_state_event", error))?;
+            .or_failed(self, "send_state_event")?;
         self.pack_cache
             .lock()
             .await
@@ -611,7 +611,7 @@ impl Core {
             event_type,
             state_key,
             content.clone(),
-            crate::probed_state::now_ms(),
+            crate::now_ms(),
         );
         if self.note_cosmetic_state(&room_id, event_type, state_key, content) {
             self.emit(CoreEvent::RoomCosmeticsChanged {
@@ -620,7 +620,7 @@ impl Core {
         }
         if event_type == "m.room.member"
             && content.get("membership").and_then(|value| value.as_str()) == Some("join")
-            && let Ok(user_id) = matrix_sdk::ruma::OwnedUserId::try_from(state_key)
+            && let Ok(user_id) = ruma::OwnedUserId::try_from(state_key)
         {
             let text = |key| {
                 content
@@ -697,7 +697,7 @@ impl Core {
         let stored = self
             .with_open_stores(async || room.get_state_events(event_type.into()).await)
             .await
-            .map_err(|error| self.room_error("room_state_events", error))?;
+            .or_failed(self, "room_state_events")?;
 
         let events: Vec<RoomStateEventView> = stored
             .iter()
@@ -705,11 +705,11 @@ impl Core {
                 let (state_key, content) = match raw {
                     RawAnySyncOrStrippedState::Sync(event) => (
                         event.get_field::<String>("state_key"),
-                        event.get_field::<serde_json::Value>("content"),
+                        event.get_field::<Value>("content"),
                     ),
                     RawAnySyncOrStrippedState::Stripped(event) => (
                         event.get_field::<String>("state_key"),
-                        event.get_field::<serde_json::Value>("content"),
+                        event.get_field::<Value>("content"),
                     ),
                 };
                 Some(RoomStateEventView {
@@ -730,7 +730,7 @@ impl Core {
         let snapshot = self
             .room_state_snapshot(&client, room.room_id())
             .await
-            .map_err(|error| self.room_error("room_state_events", error))?;
+            .or_failed(self, "room_state_events")?;
         let state = room_state_by_type(&snapshot);
         let events = state.get(event_type).cloned().unwrap_or_default();
         self.probed_state().remember_full(room_id, state);
@@ -743,13 +743,10 @@ impl Core {
         room_id: OwnedRoomId,
         event_type: String,
         state_key: String,
-    ) -> Result<Option<serde_json::Value>, RpcError> {
-        let written = self.probed_state().written(
-            &room_id,
-            &event_type,
-            &state_key,
-            crate::probed_state::now_ms(),
-        );
+    ) -> Result<Option<Value>, RpcError> {
+        let written =
+            self.probed_state()
+                .written(&room_id, &event_type, &state_key, crate::now_ms());
         if written.is_some() {
             return Ok(written);
         }
@@ -795,7 +792,7 @@ impl Core {
             Ok(response) => state_event_content(response.event_or_content.get()),
             Err(error) if error.client_api_error_kind() == Some(&ErrorKind::NotFound) => None,
             Err(error) => {
-                return Err(self.room_error("room_state_event", error.into()));
+                return Err(self.rpc_error("room_state_event", &error));
             }
         };
         self.probed_state()
@@ -895,12 +892,9 @@ mod tests {
         );
         assert_eq!(
             abbreviations(Some(&json!({ "entries": "nope" }))),
-            [] as [crate::protocol::AbbreviationView; 0]
+            Vec::<AbbreviationView>::new()
         );
-        assert_eq!(
-            abbreviations(None),
-            [] as [crate::protocol::AbbreviationView; 0]
-        );
+        assert_eq!(abbreviations(None), Vec::<AbbreviationView>::new());
     }
 
     #[test]

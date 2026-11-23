@@ -1,7 +1,11 @@
 use crate::api::timeline::SubscribeParams;
 use crate::api::timeline::TimelineFocusView;
 use crate::api::timeline::WarmRoomsParams;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 
 use futures_util::future::{self, Either};
 use futures_util::{Stream, StreamExt, pin_mut};
@@ -12,28 +16,31 @@ use matrix_sdk::ruma::push::Ruleset;
 use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId};
 use matrix_sdk::send_queue::RoomSendQueueUpdate;
 use matrix_sdk_base::event_cache::Event;
+use matrix_sdk_base::sticky::StickyEventsUpdate;
 use matrix_sdk_ui::eyeball_im::VectorDiff;
-use matrix_sdk_ui::room_list_service::RoomListDynamicEntriesController;
+use matrix_sdk_ui::room_list_service::RoomListItem;
 use matrix_sdk_ui::room_list_service::filters::new_filter_non_left;
-use matrix_sdk_ui::room_list_service::{RoomListItem, RoomListLoadingState};
 use matrix_sdk_ui::timeline::{
     Error as TimelineError, EventSendState, SendTarget, Timeline, TimelineItem,
 };
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, mpsc, watch};
+use tokio_stream::{StreamMap, wrappers::BroadcastStream};
 use web_time::Instant;
 
 use crate::ResultExt;
 use crate::api::timeline::{SubscribeOk, SubscribeRoomListOk};
 use crate::notifications;
 use crate::protocol::{
-    CoreEvent, RoomListItemView, RoomListOptionsView, RpcError, SubscriptionId, TimelineItemView,
+    CoreEvent, RoomListItemView, RoomListOptionsView, RpcCode, RpcError, SubscriptionId,
+    TimelineItemView,
 };
 use crate::push_rules::PushRules;
 use crate::room_list_batch::DiffBatch;
 use crate::room_list_rows::{DmSpaceLinks, RoomListRows};
 use crate::room_sections::RoomSections;
-use crate::timeline_overlay::{ReplyFallback, TimelineOverlay};
+use crate::space_parents::{ParentResult, ParentTracker};
+use crate::timeline_overlay::{BanRedaction, ReplyFallback, TimelineOverlay};
 use crate::timelines::{
     AggregationScope, aggregation_items, build_room_timeline, fill_sender_profiles,
 };
@@ -48,7 +55,7 @@ enum Wake {
 }
 
 async fn next_queue_update(
-    updates: &mut Option<tokio::sync::broadcast::Receiver<RoomSendQueueUpdate>>,
+    updates: &mut Option<broadcast::Receiver<RoomSendQueueUpdate>>,
 ) -> Option<RoomSendQueueUpdate> {
     let Some(receiver) = updates.as_mut() else {
         return future::pending().await;
@@ -62,13 +69,10 @@ async fn next_queue_update(
     }
 }
 
-const ROOM_LIST_PAGE_SIZE: usize = 200;
+/// A lagged room list resends a `Reset` cut to the page size, so a smaller page drops rooms.
+const ROOM_LIST_PAGE_SIZE: usize = usize::MAX;
 const ROOM_LIST_BATCH_INTERVAL: Duration = Duration::from_millis(100);
 pub(crate) const MAX_WARM_ROOMS: usize = 32;
-
-const fn pages_for(total: u32) -> usize {
-    (total as usize).div_ceil(ROOM_LIST_PAGE_SIZE)
-}
 
 pub(crate) fn abort_rejected_redaction(timeline: &Arc<Timeline>, item: &TimelineItem) {
     let Some(event) = item.as_event() else {
@@ -98,28 +102,121 @@ struct RoomListWorker {
     rules: Ruleset,
     /// Refreshed from each diff before constructing synchronous summaries.
     room_cache: HashMap<OwnedRoomId, view::RoomInfo>,
+    voice_updates: StreamMap<OwnedRoomId, BroadcastStream<StickyEventsUpdate>>,
     rows: RoomListRows,
     sections: RoomSections,
     options: watch::Receiver<RoomListOptionsView>,
     dm_spaces: DmSpaceLinks,
+    parents: ParentTracker,
     dm_spaces_changed: watch::Receiver<()>,
     nicknames: watch::Receiver<crate::nicknames::Nicknames>,
-    controller: RoomListDynamicEntriesController,
-    grown_to: u32,
     core: Arc<Core>,
     subscription: SubscriptionId,
 }
 
+enum ParentStateChange {
+    Room(OwnedRoomId),
+    Space(OwnedRoomId),
+    Member(OwnedRoomId, OwnedUserId),
+}
+
 impl RoomListWorker {
+    fn watch_parent_state(
+        &self,
+    ) -> (
+        matrix_sdk::event_handler::EventHandlerDropGuard,
+        mpsc::UnboundedReceiver<ParentStateChange>,
+    ) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let handle = self.client.add_event_handler(
+            move |raw: ruma::serde::Raw<ruma::events::AnySyncStateEvent>,
+                  room: matrix_sdk::Room| {
+                let sender = sender.clone();
+                async move {
+                    let Ok(event) = raw.deserialize_as_unchecked::<serde_json::Value>() else {
+                        return;
+                    };
+                    let kind = event.get("type").and_then(serde_json::Value::as_str);
+                    let change = if kind == Some("m.space.parent") {
+                        Some(ParentStateChange::Room(room.room_id().to_owned()))
+                    } else if room.is_space() && kind == Some("m.room.member") {
+                        event
+                            .get("state_key")
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(|user| OwnedUserId::try_from(user).ok())
+                            .map(|user| ParentStateChange::Member(room.room_id().to_owned(), user))
+                    } else if room.is_space()
+                        && matches!(
+                            kind,
+                            Some("m.space.child" | "m.room.power_levels" | "m.room.create")
+                        )
+                    {
+                        Some(ParentStateChange::Space(room.room_id().to_owned()))
+                    } else {
+                        None
+                    };
+                    if let Some(change) = change {
+                        let _ = sender.send(change);
+                    }
+                }
+            },
+        );
+        (self.client.event_handler_drop_guard(handle), receiver)
+    }
+
+    fn watch_avatar_overrides(
+        &self,
+    ) -> (
+        matrix_sdk::event_handler::EventHandlerDropGuard,
+        mpsc::UnboundedReceiver<OwnedRoomId>,
+    ) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let handle = self.client.add_event_handler(
+            move |raw: ruma::serde::Raw<ruma::events::AnyRoomAccountDataEvent>,
+                  room: matrix_sdk::Room| {
+                let sender = sender.clone();
+                async move {
+                    if raw.get_field::<String>("type").ok().flatten().as_deref()
+                        == Some(crate::spaces::AVATAR_OVERRIDE_EVENT)
+                    {
+                        let _ = sender.send(room.room_id().to_owned());
+                    }
+                }
+            },
+        );
+        (self.client.event_handler_drop_guard(handle), receiver)
+    }
+
+    async fn on_avatar_overrides(
+        &mut self,
+        room_ids: HashSet<OwnedRoomId>,
+    ) -> Vec<crate::protocol::VectorDiff<RoomListItemView>> {
+        let rooms: Vec<_> = room_ids
+            .iter()
+            .filter(|room_id| self.room_cache.contains_key(*room_id))
+            .filter_map(|room_id| self.client.get_room(room_id))
+            .map(RoomListItem::from)
+            .collect();
+        view::enrich_rooms(&rooms, &mut self.room_cache).await;
+        self.rows.refresh(
+            &rooms,
+            &self.room_cache,
+            &self.rules,
+            &self.nicknames.borrow(),
+        )
+    }
+
     async fn run(
         mut self,
         mut stream: impl Stream<Item = Vec<VectorDiff<RoomListItem>>> + Unpin,
-        loading: impl Fn() -> RoomListLoadingState,
         mut stores_open: watch::Receiver<bool>,
         mut rule_changes: broadcast::Receiver<()>,
+        mut parent_results: mpsc::UnboundedReceiver<ParentResult>,
     ) {
         let mut batch = DiffBatch::new(ROOM_LIST_BATCH_INTERVAL);
         self.dm_spaces = self.load_dm_spaces().await;
+        let (_handler, mut state_changes) = self.watch_parent_state();
+        let (_override_handler, mut avatar_overrides) = self.watch_avatar_overrides();
         loop {
             let held = batch.wait(Instant::now());
             let diffs = tokio::select! {
@@ -150,18 +247,48 @@ impl RoomListWorker {
                         break;
                     }
                     self.dm_spaces = self.load_dm_spaces().await;
-                    self.rows.relink(&self.room_cache, &self.dm_spaces)
+                    self.rows.relink(&self.room_cache, &self.dm_spaces, &self.parents.links)
+                }
+                change = state_changes.recv() => {
+                    let Some(change) = change else { break; };
+                    let changes = std::iter::once(change)
+                        .chain(std::iter::from_fn(|| state_changes.try_recv().ok()))
+                        .collect();
+                    self.on_parent_state_changes(changes).await;
+                    self.rows.relink(&self.room_cache, &self.dm_spaces, &self.parents.links)
+                }
+                room_id = avatar_overrides.recv() => {
+                    let Some(room_id) = room_id else { break; };
+                    let room_ids = std::iter::once(room_id)
+                        .chain(std::iter::from_fn(|| avatar_overrides.try_recv().ok()))
+                        .collect();
+                    let diffs = self.on_avatar_overrides(room_ids).await;
+                    if diffs.is_empty() {
+                        continue;
+                    }
+                    diffs
+                }
+                result = parent_results.recv() => {
+                    let Some(result) = result else { break; };
+                    if !self.parents.apply(&self.client, result) { continue; }
+                    self.rows.relink(&self.room_cache, &self.dm_spaces, &self.parents.links)
                 }
                 diffs = stream.next() => {
                     let Some(diffs) = diffs else { break };
-                    self.on_entries(diffs, loading()).await
+                    self.on_entries(diffs).await
+                }
+                Some((room_id, update)) = self.voice_updates.next(), if !self.voice_updates.is_empty() && *stores_open.borrow() => {
+                    if update.is_ok_and(|update| !crate::calls::affects_voice_roster(&update)) {
+                        continue;
+                    }
+                    self.on_voice_update(&room_id).await
                 }
                 changed = self.nicknames.changed() => {
                     if changed.is_err() {
                         break;
                     }
                     let nicknames = self.nicknames.borrow_and_update().clone();
-                    let diffs = self.rows.rename(&nicknames);
+                    let diffs = self.rows.rename(&nicknames, &self.room_cache);
                     if diffs.is_empty() {
                         continue;
                     }
@@ -184,7 +311,11 @@ impl RoomListWorker {
     }
 
     fn emit(&mut self, diffs: Vec<crate::protocol::VectorDiff<RoomListItemView>>) {
-        let next = RoomSections::build(self.rows.rows(), &self.options.borrow_and_update());
+        let next = RoomSections::rebuild(
+            self.rows.rows(),
+            &self.options.borrow_and_update(),
+            &self.sections,
+        );
         let sections = self.sections.update(next);
         if diffs.is_empty() && sections.is_none() {
             return;
@@ -198,6 +329,44 @@ impl RoomListWorker {
 
     async fn load_dm_spaces(&self) -> DmSpaceLinks {
         crate::account_documents::synced_dm_spaces(&self.client).await
+    }
+
+    async fn on_parent_state_changes(&mut self, changes: Vec<ParentStateChange>) {
+        let mut rooms = HashSet::new();
+        let mut spaces = HashSet::new();
+        let mut members = HashSet::new();
+        for change in changes {
+            match change {
+                ParentStateChange::Room(id) => {
+                    rooms.insert(id);
+                }
+                ParentStateChange::Space(id) => {
+                    spaces.insert(id);
+                }
+                ParentStateChange::Member(id, user) => {
+                    members.insert((id, user));
+                }
+            }
+        }
+        self.refresh_changed_parents(&rooms, &spaces, &members)
+            .await;
+    }
+
+    async fn refresh_changed_parents(
+        &mut self,
+        rooms: &HashSet<OwnedRoomId>,
+        spaces: &HashSet<OwnedRoomId>,
+        members: &HashSet<(OwnedRoomId, OwnedUserId)>,
+    ) {
+        let listed = self
+            .rows
+            .rows()
+            .iter()
+            .map(|row| row.room_id.clone())
+            .collect();
+        self.parents
+            .refresh(&self.core, &self.client, &listed, rooms, spaces, members)
+            .await;
     }
 
     async fn on_stores_reopened(
@@ -217,28 +386,38 @@ impl RoomListWorker {
             &self.rules,
             &self.nicknames.borrow(),
         );
-        diffs.extend(self.rows.relink(&self.room_cache, &self.dm_spaces));
+        let rooms = self
+            .rows
+            .rows()
+            .iter()
+            .map(|row| row.room_id.clone())
+            .collect();
+        self.refresh_changed_parents(&rooms, &HashSet::new(), &HashSet::new())
+            .await;
+        diffs.extend(
+            self.rows
+                .relink(&self.room_cache, &self.dm_spaces, &self.parents.links),
+        );
         (!diffs.is_empty()).then_some(diffs)
     }
 
     async fn on_entries(
         &mut self,
         diffs: Vec<VectorDiff<RoomListItem>>,
-        loading: RoomListLoadingState,
     ) -> Vec<crate::protocol::VectorDiff<RoomListItemView>> {
-        if let RoomListLoadingState::Loaded {
-            maximum_number_of_rooms: Some(total),
-        } = loading
-            && total > self.grown_to
-        {
-            for _ in 0..pages_for(total) {
-                self.controller.add_one_page();
-            }
-            self.grown_to = total;
-        }
-
         view::prime_display_names(&diffs).await;
-        view::enrich_room_batch(&diffs, &mut self.room_cache).await;
+        let rooms = view::latest_items(&diffs);
+        // Sticky-only joins, leaves and expirations do not produce SDK room-list diffs.
+        // Subscribe before reading the roster so an update cannot fall between the two.
+        for room in &rooms {
+            if room.is_call() && !self.voice_updates.contains_key(room.room_id()) {
+                self.voice_updates.insert(
+                    room.room_id().to_owned(),
+                    BroadcastStream::new(room.sticky_events().subscribe()),
+                );
+            }
+        }
+        view::enrich_rooms(rooms, &mut self.room_cache).await;
         let mut diffs: Vec<_> = diffs
             .into_iter()
             .map(|diff| {
@@ -252,12 +431,67 @@ impl RoomListWorker {
                 })
             })
             .collect();
+        let previous: HashSet<_> = self
+            .rows
+            .rows()
+            .iter()
+            .map(|row| row.room_id.clone())
+            .collect();
         for diff in &diffs {
             self.rows.apply(diff);
         }
         self.rows.evict(&mut self.room_cache);
-        diffs.extend(self.rows.relink(&self.room_cache, &self.dm_spaces));
+        let removed: Vec<_> = self
+            .voice_updates
+            .keys()
+            .filter(|id| !self.room_cache.contains_key(*id))
+            .cloned()
+            .collect();
+        for id in removed {
+            self.voice_updates.remove(&id);
+        }
+        let current: HashSet<_> = self
+            .rows
+            .rows()
+            .iter()
+            .map(|row| row.room_id.clone())
+            .collect();
+        let added = current.difference(&previous).cloned().collect();
+        let changed_spaces = current.symmetric_difference(&previous).cloned().collect();
+        self.refresh_changed_parents(&added, &changed_spaces, &HashSet::new())
+            .await;
+        diffs.extend(
+            self.rows
+                .relink(&self.room_cache, &self.dm_spaces, &self.parents.links),
+        );
         diffs
+    }
+
+    async fn on_voice_update(
+        &mut self,
+        room_id: &RoomId,
+    ) -> Vec<crate::protocol::VectorDiff<RoomListItemView>> {
+        let Some(room) = self.client.get_room(room_id) else {
+            return Vec::new();
+        };
+        let Some(cached) = self
+            .room_cache
+            .get_mut(room_id)
+            .and_then(|info| info.voice_roster.as_mut())
+        else {
+            return Vec::new();
+        };
+        let roster = crate::calls::voice_room_roster(&room).await;
+        if roster == *cached {
+            return Vec::new();
+        }
+        *cached = roster;
+        self.rows.refresh(
+            &[room.into()],
+            &self.room_cache,
+            &self.rules,
+            &self.nicknames.borrow(),
+        )
     }
 
     async fn on_rules_changed(
@@ -282,7 +516,7 @@ struct TimelineWorker {
     overlay: Arc<parking_lot::Mutex<TimelineOverlay>>,
     user_id: Option<OwnedUserId>,
     content: view::LocalContent,
-    queue_updates: Option<tokio::sync::broadcast::Receiver<RoomSendQueueUpdate>>,
+    queue_updates: Option<broadcast::Receiver<RoomSendQueueUpdate>>,
 }
 
 impl TimelineWorker {
@@ -372,21 +606,14 @@ impl Core {
         options: RoomListOptionsView,
     ) -> Result<SubscribeRoomListOk, RpcError> {
         self.room_list_options.send_replace(options);
-        let sync_service = {
-            let guard = self.session.read().await;
-            guard
-                .as_ref()
-                .ok_or(RpcError::NotLoggedIn)?
-                .sync_service
-                .clone()
-        };
+        let sync_service = self.sync_service().await?;
 
         self.wait_for_stores().await;
         let client = self.client().await?;
         let push_rules = self.push_rules().await?;
         let subscription = self.allocate_subscription();
         let core = self.clone();
-        let stores_open = self.stores_open.subscribe();
+        let stores_open = self.activity.subscribe_stores();
         let task = spawn(async move {
             let room_list = match sync_service.room_list_service().all_rooms().await {
                 Ok(room_list) => room_list,
@@ -396,35 +623,35 @@ impl Core {
                 }
             };
 
-            let loading = room_list.loading_state();
             let (stream, controller) = room_list.entries_with_dynamic_adapters(ROOM_LIST_PAGE_SIZE);
             controller.set_filter(Box::new(new_filter_non_left()));
 
             let rule_changes = push_rules.subscribe();
             let rules = push_rules.snapshot().await;
             let nicknames = core.nickname_changes();
+            let (parent_results_tx, parent_results_rx) = mpsc::unbounded_channel();
             let worker = RoomListWorker {
                 client,
                 push_rules,
                 rules,
                 room_cache: HashMap::new(),
+                voice_updates: StreamMap::new(),
                 rows: RoomListRows::default(),
                 sections: RoomSections::default(),
                 options: core.room_list_options.subscribe(),
                 dm_spaces: DmSpaceLinks::default(),
+                parents: ParentTracker::new(parent_results_tx),
                 dm_spaces_changed: core.dm_spaces_changed.subscribe(),
                 nicknames,
-                controller,
-                grown_to: 0,
                 core,
                 subscription,
             };
             worker
                 .run(
                     Box::pin(stream),
-                    || loading.get(),
                     stores_open,
                     rule_changes,
+                    parent_results_rx,
                 )
                 .await;
         })
@@ -493,6 +720,8 @@ impl Core {
         if stored_bridge {
             overlay.lock().set_bridged();
         }
+        let bans = BanRedaction::in_room(&room).await;
+        overlay.lock().seed_ban_redactions(bans);
         // Seeded before the stream starts, so its diffs apply to this snapshot.
         let items = overlay.lock().reset(items);
         let task = spawn(
@@ -524,24 +753,21 @@ impl Core {
                 ),
             )
         });
-        let (aggregations, aggregation_task) = if hidden_events {
-            self.watch_aggregations(
+        let (aggregations, aggregation_task) = self
+            .watch_aggregations(
                 subscription,
                 &room,
                 own_user_id.clone(),
                 AggregationScope::of(&focus),
             )
-            .await
-        } else {
-            (Vec::new(), None)
-        };
+            .await;
 
         let threads_task = self.watch_threads(&room_id).await?;
         let bridge_task = (encrypted && !stored_bridge).then(|| self.watch_bridge(&room));
 
         let mut subscriptions = self.subscriptions.lock().await;
         let Some(entry) = subscriptions.get_mut(&subscription) else {
-            return Err(RpcError::Unavailable);
+            return Err(RpcCode::Unavailable.into());
         };
         entry.tasks = status_task
             .into_iter()
@@ -728,7 +954,7 @@ impl Core {
     pub(crate) async fn overlay_timeline_nicknames(
         &self,
         nicknames: &crate::nicknames::Nicknames,
-        users: &[matrix_sdk::ruma::OwnedUserId],
+        users: &[OwnedUserId],
     ) {
         let subscriptions = self.subscriptions.lock().await;
         for (subscription, entry) in subscriptions.iter() {
@@ -756,6 +982,41 @@ impl Core {
             overlay.set_redaction_reason(redacted.to_owned(), reason.to_owned())
         })
         .await;
+    }
+
+    /// Hides or shows again `user_id`'s messages in every open timeline of the room.
+    pub(crate) async fn overlay_ban_redaction(
+        &self,
+        room_id: &RoomId,
+        user_id: &UserId,
+        ban: Option<BanRedaction>,
+    ) {
+        self.overlay_room(room_id, |overlay| {
+            overlay.set_ban_redaction(user_id, ban.clone())
+        })
+        .await;
+    }
+
+    /// What a ban hides of `event_id` in an open timeline of the room.
+    pub(crate) async fn ban_hidden_content(
+        &self,
+        room_id: &RoomId,
+        event_id: &OwnedEventId,
+    ) -> Option<crate::protocol::TimelineItemContentView> {
+        let subscriptions = self.subscriptions.lock().await;
+        subscriptions.values().find_map(|entry| {
+            let (SubscriptionKind::LiveTimeline(room) | SubscriptionKind::FocusedTimeline(room)) =
+                &entry.kind
+            else {
+                return None;
+            };
+            entry
+                .overlay
+                .as_ref()
+                .filter(|_| room == room_id)?
+                .lock()
+                .hidden_content(event_id)
+        })
     }
 
     /// Fills in the replies to `replied` in every open timeline of the room.
@@ -812,29 +1073,70 @@ impl Core {
                 context = "fetch_event_details",
                 "the event left the timeline"
             );
-            return Err(RpcError::Unavailable);
+            return Err(RpcCode::Unavailable.into());
         }
         let unresolved = timeline
             .item_by_event_id(event_id)
             .await
             .and_then(|item| view::reply_without_body(item.content()));
         if let Some(replied) = unresolved {
-            match self.event_source(room_id, &replied, false).await {
-                Ok((source, ..)) => {
-                    let stand_in = serde_json::from_str(&source)
-                        .ok()
-                        .and_then(|source| ReplyFallback::from_source(&source));
-                    if let Some(stand_in) = stand_in {
-                        self.overlay_reply(room_id, &replied, &stand_in).await;
-                    }
-                }
-                Err(error) => {
-                    tracing::debug!(?error, "replied-to event unavailable");
-                }
-            }
+            self.fill_reply(room_id, &replied).await;
         }
         fetched.or_failed(self, "fetch_event_details")?;
         Ok(())
+    }
+
+    async fn fill_reply(&self, room_id: &OwnedRoomId, replied: &OwnedEventId) {
+        match self.event_source(room_id, replied, false).await {
+            Ok((source, ..)) => {
+                let stand_in = serde_json::from_str(&source)
+                    .ok()
+                    .and_then(|source| ReplyFallback::from_source(&source));
+                if let Some(stand_in) = stand_in {
+                    self.overlay_reply(room_id, replied, &stand_in).await;
+                }
+            }
+            Err(error) => {
+                tracing::debug!(?error, "replied-to event unavailable");
+            }
+        }
+    }
+
+    /// A replied-to event fetched from the server is outside the event cache,
+    /// so the SDK never redecrypts it once its key arrives.
+    pub(crate) async fn refresh_encrypted_replies(
+        &self,
+        room_id: Option<&RoomId>,
+        keyed: impl Fn(&str) -> bool,
+    ) {
+        let pending: std::collections::BTreeSet<(OwnedRoomId, OwnedEventId)> = self
+            .subscriptions
+            .lock()
+            .await
+            .values()
+            .filter_map(|entry| {
+                let (SubscriptionKind::LiveTimeline(room)
+                | SubscriptionKind::FocusedTimeline(room)) = &entry.kind
+                else {
+                    return None;
+                };
+                let overlay = entry
+                    .overlay
+                    .as_ref()
+                    .filter(|_| room_id.is_none_or(|wanted| wanted == room))?;
+                Some(
+                    overlay
+                        .lock()
+                        .encrypted_replies(&keyed)
+                        .into_iter()
+                        .map(|replied| (room.clone(), replied)),
+                )
+            })
+            .flatten()
+            .collect();
+        for (room, replied) in pending {
+            self.fill_reply(&room, &replied).await;
+        }
     }
 
     async fn watch_aggregations(
@@ -915,6 +1217,24 @@ impl Core {
         warm.push_back(room_id);
         while warm.len() > MAX_WARM_ROOMS {
             warm.pop_front();
+        }
+    }
+
+    /// Call when the page that owns the subscriptions goes away: nothing else unsubscribes for
+    /// it. Only what exists now is dropped, whenever the returned future runs, so the page that
+    /// replaces it keeps what it has subscribed to by then.
+    pub fn drop_open_subscriptions(self: &Arc<Self>) -> impl Future<Output = ()> + use<> {
+        let core = self.clone();
+        let end = self.next_subscription.load(Ordering::Relaxed);
+        async move {
+            let mut subscribed = core.room_subscriptions.lock().await;
+            core.subscriptions
+                .lock()
+                .await
+                .retain(|subscription, _| subscription.0 >= end);
+            if let Err(error) = core.sync_timeline_rooms_locked(&mut subscribed).await {
+                tracing::debug!(?error, "room subscriptions not released");
+            }
         }
     }
 

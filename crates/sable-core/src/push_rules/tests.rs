@@ -8,9 +8,9 @@ use serde_json::json;
 use super::categories::event_notifies;
 use super::{
     RuleWrite, default_modes, event_notifications, keywords, level_actions, master_muted,
-    mention_notifications, new_rule, plan_add_keyword, plan_cleanup, plan_default_mode, plan_event,
-    plan_keyword_mode, plan_master, plan_mention, plan_remove_keyword, plan_room_mode,
-    pushes_every_encrypted_event, room_mode, rule_notifies,
+    mention_notifications, new_rule, plan_add_keyword, plan_cleanup, plan_default_mode,
+    plan_direct_default, plan_event, plan_keyword_mode, plan_master, plan_mention,
+    plan_remove_keyword, plan_room_mode, pushes_every_encrypted_event, room_mode, rule_notifies,
 };
 use crate::protocol::{
     EventNotificationView, MentionNotificationModeView, MentionRuleView, NotificationModeView,
@@ -59,7 +59,7 @@ fn applied(mut rules: Ruleset, writes: Vec<RuleWrite>) -> Ruleset {
     rules
 }
 
-fn me() -> &'static matrix_sdk::ruma::UserId {
+fn me() -> &'static ruma::UserId {
     user_id!("@me:example.org")
 }
 
@@ -98,6 +98,28 @@ fn a_room_rule_matching_the_default_is_still_an_explicit_choice() {
     );
     let settings = super::room_settings(&chosen, room, false);
     assert_eq!(settings.room, Some(NotificationModeView::All));
+}
+
+#[test]
+fn a_grown_direct_chat_follows_the_direct_default_only_when_it_differs() {
+    let room = room_id!("!bridged:example.org");
+    let rules = Ruleset::server_default(me());
+    assert!(plan_direct_default(&rules, room).is_empty());
+
+    let quiet_groups = applied(
+        rules.clone(),
+        plan_default_mode(&rules, false, NotificationModeView::Mentions).unwrap(),
+    );
+    assert_eq!(
+        describe(&plan_direct_default(&quiet_groups, room))[0],
+        r#"put !bridged:example.org ["notify",{"set_tweak":"sound","value":"default"}]"#
+    );
+
+    let chosen = applied(
+        quiet_groups,
+        plan_room_mode(room, false, Some(NotificationModeView::Mentions)),
+    );
+    assert!(plan_direct_default(&chosen, room).is_empty());
 }
 
 #[test]
@@ -542,7 +564,7 @@ fn a_keyword_level_and_removal_reach_every_rule_carrying_it() {
     let removed = applied(loud.clone(), plan_remove_keyword(&loud, "sable"));
     assert_eq!(
         keywords(&removed),
-        [] as [crate::protocol::KeywordNotificationView; 0]
+        Vec::<crate::protocol::KeywordNotificationView>::new()
     );
     assert!(plan_remove_keyword(&removed, "other").is_empty());
 }
@@ -965,6 +987,29 @@ fn legacy_rules() -> Ruleset {
             json!(["notify"]),
         );
     }
+    for (family, event_type, actions) in [
+        ("message", "m.room.message", json!([])),
+        (
+            "encrypted",
+            "m.room.encrypted",
+            json!(["notify", {"set_tweak":"sound", "value":"default"}]),
+        ),
+        (
+            "poll_start_unstable",
+            "org.matrix.msc3381.poll.start",
+            json!([]),
+        ),
+    ] {
+        insert(
+            RuleKind::Underride,
+            &format!("moe.sable.dm_default.{family}.!dm:example.org"),
+            json!([
+                {"kind":"event_match", "key":"room_id", "pattern":"!dm:example.org"},
+                {"kind":"event_match", "key":"type", "pattern":event_type}
+            ]),
+            actions,
+        );
+    }
     rules
 }
 
@@ -973,7 +1018,7 @@ fn cleanup_removes_generated_rules_without_installing_or_reenabling_any() {
     let defaults = rtc_rules();
     let old = legacy_rules();
     let writes = plan_cleanup(&old, me());
-    assert_eq!(writes.len(), 32);
+    assert_eq!(writes.len(), 35);
     assert!(
         writes
             .iter()
@@ -1017,6 +1062,13 @@ fn cleanup_keeps_modified_rules_keywords_and_explicit_reaction_notifications() {
         .shift_remove("moe.sable.shape.message.!room:example.org");
     shape.conditions.clear();
     rules.underride.insert(shape);
+    rules
+        .set_actions(
+            RuleKind::Underride,
+            "moe.sable.dm_default.message.!dm:example.org",
+            level_actions(MentionNotificationModeView::Loud, true),
+        )
+        .unwrap();
     let rules = applied(rules.clone(), plan_add_keyword(&rules, "sticker").unwrap());
     let rules = applied(
         rules.clone(),
@@ -1030,6 +1082,10 @@ fn cleanup_keeps_modified_rules_keywords_and_explicit_reaction_notifications() {
         (
             RuleKind::Underride,
             "moe.sable.shape.message.!room:example.org",
+        ),
+        (
+            RuleKind::Underride,
+            "moe.sable.dm_default.message.!dm:example.org",
         ),
         (RuleKind::Override, "moe.sable.reaction_to_me"),
     ] {

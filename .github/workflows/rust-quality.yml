@@ -70,7 +70,7 @@ jobs:
         run: cargo clippy --locked --workspace --exclude app --all-targets --all-features -- -D warnings
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-nextest@0.9.146
 
@@ -104,7 +104,7 @@ jobs:
         run: cargo clippy --locked -p app --all-targets -- -D warnings
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-nextest@0.9.146
 
@@ -130,6 +130,13 @@ jobs:
           targets: wasm32-unknown-unknown
           mise: 'true'
           cache-key: wasm
+
+      - name: Install the WASM C toolchain
+        run: |
+          sudo_cmd=()
+          [ "$(id -u)" -eq 0 ] || sudo_cmd=(sudo)
+          "${sudo_cmd[@]}" apt-get update
+          "${sudo_cmd[@]}" apt-get install --no-install-recommends -y clang llvm
 
       - name: Run Clippy
         run: cargo clippy --locked -p sable-wasm --target wasm32-unknown-unknown --all-targets --all-features -- -D warnings
@@ -220,9 +227,9 @@ jobs:
           components: rustfmt
 
       - name: Set up mise
-        uses: jdx/mise-action@8418fedb1110381a0d3ba51a7a415d7c1b884550 # v5.2.2
+        uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
         with:
-          version: '2026.10.17'
+          version: '2026.11.5'
           cache: true
           env: false
           install: false

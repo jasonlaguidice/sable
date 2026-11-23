@@ -1,3 +1,4 @@
+use crate::errors::CoreResultExt as _;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -7,7 +8,7 @@ use matrix_sdk_ui::notification_client::NotificationProcessSetup;
 use serde::{Deserialize, Serialize};
 
 use super::{Handler, Json};
-use crate::protocol::{RpcError, DefaultNotificationModesView, EventNotificationView, EventNotificationsView, InboxItemView, KeywordNotificationView, MentionNotificationModeView, MentionNotificationsView, MentionRuleView, NotificationModeView, NotificationSettingsView, NotificationView, PushFetchView};
+use crate::protocol::{RpcCode, RpcError, DefaultNotificationModesView, EventNotificationView, EventNotificationsView, InboxItemView, KeywordNotificationView, MentionNotificationModeView, MentionNotificationsView, MentionRuleView, NotificationModeView, NotificationSettingsView, NotificationView, PushFetchView};
 use crate::{Core, ResultExt, notifications, push_rules};
 
 domain! {
@@ -30,10 +31,7 @@ domain! {
     set_master_mute,
     inbox,
     backfill_inbox,
-    set_content,
-    set_sounds,
-    set_notify_once,
-    set_enabled,
+    set_options,
     push_rules,
     set_push_rule_enabled,
     set_push_rule_actions,
@@ -209,11 +207,11 @@ impl Handler for AddKeywordParams {
     async fn run(self, core: &Arc<Core>) -> Result<(), RpcError> {
         let rules = core.push_rules().await?;
         let writes = push_rules::plan_add_keyword(&rules.snapshot().await, &self.keyword)
-            .or_failed(core, "add_notification_keyword")?;
+            .or_report(core, "add_notification_keyword")?;
         rules
             .apply(writes)
             .await
-            .or_failed(core, "add_notification_keyword")?;
+            .or_report(core, "add_notification_keyword")?;
 
         Ok(())
     }
@@ -236,7 +234,7 @@ impl Handler for RemoveKeywordParams {
                 &self.keyword,
             ))
             .await
-            .or_failed(core, "remove_notification_keyword")?;
+            .or_report(core, "remove_notification_keyword")?;
 
         Ok(())
     }
@@ -261,7 +259,7 @@ impl Handler for SetKeywordModeParams {
                 self.mode,
             ))
             .await
-            .or_failed(core, "set_notification_keyword_mode")?;
+            .or_report(core, "set_notification_keyword_mode")?;
 
         Ok(())
     }
@@ -313,7 +311,7 @@ impl Handler for SetRoomsNotificationModeParams {
         rules
             .apply(writes)
             .await
-            .or_failed(core, "set_rooms_notification_mode")?;
+            .or_report(core, "set_rooms_notification_mode")?;
 
         Ok(())
     }
@@ -331,19 +329,13 @@ impl Handler for SetDefaultModeParams {
 
     async fn run(self, core: &Arc<Core>) -> Result<(), RpcError> {
         let rules = core.push_rules().await?;
-        if self.direct {
-            return rules
-                .set_direct_default(self.mode)
-                .await
-                .or_failed(core, "set_default_notification_mode");
-        }
         let before = rules.snapshot().await;
         let writes = push_rules::plan_default_mode(&before, self.direct, self.mode)
-            .or_failed(core, "set_default_notification_mode")?;
+            .or_report(core, "set_default_notification_mode")?;
         rules
             .apply(writes)
             .await
-            .or_failed(core, "set_default_notification_mode")?;
+            .or_report(core, "set_default_notification_mode")?;
 
         Ok(())
     }
@@ -362,11 +354,11 @@ impl Handler for SetMentionNotificationsParams {
     async fn run(self, core: &Arc<Core>) -> Result<(), RpcError> {
         let rules = core.push_rules().await?;
         let writes = push_rules::plan_mention(&rules.snapshot().await, self.rule, self.mode)
-            .or_failed(core, "set_mention_notifications")?;
+            .or_report(core, "set_mention_notifications")?;
         rules
             .apply(writes)
             .await
-            .or_failed(core, "set_mention_notifications")?;
+            .or_report(core, "set_mention_notifications")?;
 
         Ok(())
     }
@@ -384,15 +376,15 @@ impl Handler for SetEventNotificationParams {
 
     async fn run(self, core: &Arc<Core>) -> Result<(), RpcError> {
         let client = core.client().await?;
-        let user_id = client.user_id().ok_or(RpcError::NotLoggedIn)?;
+        let user_id = client.user_id().ok_or(RpcCode::NotLoggedIn)?;
         let rules = core.push_rules().await?;
         let writes =
             push_rules::plan_event(&rules.snapshot().await, self.event, self.enabled, user_id)
-                .or_failed(core, "set_event_notification")?;
+                .or_report(core, "set_event_notification")?;
         rules
             .apply(writes)
             .await
-            .or_failed(core, "set_event_notification")?;
+            .or_report(core, "set_event_notification")?;
 
         Ok(())
     }
@@ -412,7 +404,7 @@ impl Handler for SetMasterMuteParams {
             .await?
             .apply(push_rules::plan_master(self.muted))
             .await
-            .or_failed(core, "set_master_mute")?;
+            .or_report(core, "set_master_mute")?;
 
         Ok(())
     }
@@ -496,72 +488,36 @@ impl Handler for BackfillInboxParams {
     }
 }
 
-/// Mirrors the reader's choice so a native shell can apply it too.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
-pub struct SetContentParams {
-    pub visible: bool,
-    pub encrypted: bool,
-}
-
-impl Handler for SetContentParams {
-    type Ok = ();
-
-    fn run(self, core: &Arc<Core>) -> impl Future<Output = Result<(), RpcError>> {
-        core.notification_content
-            .store(self.visible, Ordering::Relaxed);
-        core.notification_encrypted_content
-            .store(self.encrypted, Ordering::Relaxed);
-
-        std::future::ready(Ok(()))
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
-pub struct SetSoundsParams {
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "wire type mirroring the notification preferences"
+)]
+pub struct SetOptionsParams {
     pub enabled: bool,
+    pub content: bool,
+    pub encrypted_content: bool,
+    pub sounds: bool,
+    pub notify_once: bool,
+    pub in_app_banners: bool,
 }
 
-impl Handler for SetSoundsParams {
-    type Ok = ();
-
-    fn run(self, core: &Arc<Core>) -> impl Future<Output = Result<(), RpcError>> {
-        core.notification_sounds
-            .store(self.enabled, Ordering::Relaxed);
-
-        std::future::ready(Ok(()))
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
-pub struct SetNotifyOnceParams {
-    pub enabled: bool,
-}
-
-impl Handler for SetNotifyOnceParams {
-    type Ok = ();
-
-    fn run(self, core: &Arc<Core>) -> impl Future<Output = Result<(), RpcError>> {
-        core.notify_once.store(self.enabled, Ordering::Relaxed);
-
-        std::future::ready(Ok(()))
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
-pub struct SetEnabledParams {
-    pub enabled: bool,
-}
-
-impl Handler for SetEnabledParams {
+impl Handler for SetOptionsParams {
     type Ok = ();
 
     fn run(self, core: &Arc<Core>) -> impl Future<Output = Result<(), RpcError>> {
         core.notifications_enabled
             .store(self.enabled, Ordering::Relaxed);
+        core.notification_content
+            .store(self.content, Ordering::Relaxed);
+        core.notification_encrypted_content
+            .store(self.encrypted_content, Ordering::Relaxed);
+        core.notification_sounds
+            .store(self.sounds, Ordering::Relaxed);
+        core.notify_once.store(self.notify_once, Ordering::Relaxed);
+        core.in_app_banners
+            .store(self.in_app_banners, Ordering::Relaxed);
 
         std::future::ready(Ok(()))
     }
@@ -603,7 +559,7 @@ impl Handler for SetPushRuleEnabledParams {
                 enabled: self.enabled,
             }])
             .await
-            .or_failed(core, "set_push_rule_enabled")
+            .or_report(core, "set_push_rule_enabled")
     }
 }
 
@@ -629,7 +585,7 @@ impl Handler for SetPushRuleActionsParams {
                 actions: self.actions,
             }])
             .await
-            .or_failed(core, "set_push_rule_actions")
+            .or_report(core, "set_push_rule_actions")
     }
 }
 
@@ -651,7 +607,7 @@ impl Handler for AddPushRuleParams {
             .await?
             .apply(vec![push_rules::RuleWrite::Put(rule)])
             .await
-            .or_failed(core, "add_push_rule")
+            .or_report(core, "add_push_rule")
     }
 }
 
@@ -674,6 +630,6 @@ impl Handler for DeletePushRuleParams {
                 rule_id: self.rule_id,
             }])
             .await
-            .or_failed(core, "delete_push_rule")
+            .or_report(core, "delete_push_rule")
     }
 }

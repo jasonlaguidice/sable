@@ -3,7 +3,7 @@ use matrix_sdk::ruma::{event_id, room_id, user_id};
 use matrix_sdk::test_utils::mocks::{MatrixMockServer, RoomMessagesResponseTemplate};
 use matrix_sdk_test::{JoinedRoomBuilder, async_test, event_factory::EventFactory};
 
-use super::{document, found, in_room, picture};
+use super::{document, found, in_restored_room, in_room, picture};
 use crate::search::MessageIndex;
 use crate::search::crawl::{CrawlBatch, CrawlOutcome};
 
@@ -72,7 +72,7 @@ async fn test_chinese_search_survives_restore() {
         }
         assert_eq!(
             found(&index, "天气", &crate::search::IndexFilter::default()),
-            [] as [String; 0]
+            Vec::<String>::new()
         );
     }
 }
@@ -101,7 +101,7 @@ async fn test_pending_chinese_reindex() {
     assert!(index.chinese_pending());
     assert_eq!(
         found(&index, "搜索", &crate::search::IndexFilter::default()),
-        [] as [String; 0]
+        Vec::<String>::new()
     );
 
     index.refresh_chinese().await;
@@ -116,7 +116,7 @@ async fn test_pending_chinese_reindex() {
 
 #[async_test]
 async fn test_a_restored_index_lists_media_without_the_event_cache() {
-    let room = matrix_sdk::ruma::RoomId::parse("!pictures:localhost").expect("room id");
+    let room = ruma::RoomId::parse("!pictures:localhost").expect("room id");
     let mut index = MessageIndex::new();
     index.rooms.insert(
         room.clone(),
@@ -353,8 +353,13 @@ async fn test_a_stale_derivation_keeps_documents_and_opens_a_rederive_window() {
     core.restore_persisted_index(&client).await;
 
     {
-        let index = core.search_index.lock().await;
-        assert_eq!(in_room(&index, &room_id, "message", 50, 0).len(), 10);
+        let mut index = core.search_index.lock().await;
+        assert_eq!(
+            in_restored_room(&mut index, &room_id, "message", 50)
+                .await
+                .len(),
+            10
+        );
         assert!(index.rooms[&room_id].rederive_from > 0);
         assert!(index.rooms[&room_id].dirty);
     }
@@ -363,6 +368,9 @@ async fn test_a_stale_derivation_keeps_documents_and_opens_a_rederive_window() {
     progress.restore(std::collections::BTreeMap::from([(
         room_id.clone(),
         crate::search::persist::StoredCrawlRoom {
+            shared_resume: false,
+            frontier: None,
+            gapped: false,
             token: None,
             reached_start: true,
             cover: None,
@@ -403,23 +411,23 @@ async fn test_only_the_crawl_rederives_classified_documents() {
         .sync_room(
             &client,
             JoinedRoomBuilder::new(&room_id).add_timeline_event(
-                serde_json::from_value::<
-                    matrix_sdk::ruma::serde::Raw<matrix_sdk::ruma::events::AnySyncTimelineEvent>,
-                >(serde_json::json!({
-                    "type": "m.room.message",
-                    "event_id": "$gallery",
-                    "sender": "@kris:localhost",
-                    "origin_server_ts": 5_000,
-                    "content": {
-                        "msgtype": "dm.filament.gallery",
-                        "body": "",
-                        "itemtypes": [{
-                            "itemtype": "m.file",
-                            "body": "notes.pdf",
-                            "url": "mxc://localhost/notes"
-                        }]
-                    }
-                }))
+                serde_json::from_value::<ruma::serde::Raw<ruma::events::AnySyncTimelineEvent>>(
+                    serde_json::json!({
+                        "type": "m.room.message",
+                        "event_id": "$gallery",
+                        "sender": "@kris:localhost",
+                        "origin_server_ts": 5_000,
+                        "content": {
+                            "msgtype": "dm.filament.gallery",
+                            "body": "",
+                            "itemtypes": [{
+                                "itemtype": "m.file",
+                                "body": "notes.pdf",
+                                "url": "mxc://localhost/notes"
+                            }]
+                        }
+                    }),
+                )
                 .expect("gallery event"),
             ),
         )
@@ -536,13 +544,13 @@ async fn test_a_v3_blob_from_main_is_split_into_chunks_without_a_recrawl() {
     );
     core.restore_persisted_index(&client).await;
     assert_eq!(
-        in_room(
-            &*core.search_index.lock().await,
+        in_restored_room(
+            &mut *core.search_index.lock().await,
             &room_id,
             "archaeology",
             5_000,
-            0
         )
+        .await
         .len(),
         3_000
     );
@@ -566,9 +574,11 @@ async fn test_a_v3_blob_from_main_is_split_into_chunks_without_a_recrawl() {
         Box::new(crate::store::MemorySessionStore::default()),
     );
     second.restore_persisted_index(&client).await;
-    let index = second.search_index.lock().await;
+    let mut index = second.search_index.lock().await;
     assert_eq!(
-        in_room(&index, &room_id, "archaeology", 5_000, 0).len(),
+        in_restored_room(&mut index, &room_id, "archaeology", 5_000)
+            .await
+            .len(),
         3_000
     );
     assert!(index.rooms[&room_id].already_classified(event_id!("$reaction")));
@@ -606,7 +616,7 @@ async fn test_a_room_left_between_sessions_is_wiped_at_restore() {
 
     assert_eq!(
         crate::search::persist::listed_rooms(&client).await,
-        [] as [matrix_sdk::ruma::OwnedRoomId; 0]
+        Vec::<ruma::OwnedRoomId>::new()
     );
     assert!(matches!(
         crate::search::persist::open(&client, &left).await,
@@ -660,13 +670,13 @@ async fn test_a_flushed_index_is_searchable_in_the_next_session() {
     );
     second.restore_persisted_index(&client).await;
 
-    let hits = in_room(
-        &*second.search_index.lock().await,
+    let hits = in_restored_room(
+        &mut *second.search_index.lock().await,
         &room_id,
         "archaeology",
         10,
-        0,
-    );
+    )
+    .await;
     assert_eq!(
         hits.len(),
         1,
@@ -679,7 +689,7 @@ async fn test_a_flushed_index_is_searchable_in_the_next_session() {
 
 #[test]
 fn test_a_lightly_edited_room_waits_before_its_snapshot_is_rewritten() {
-    let room = matrix_sdk::ruma::RoomId::parse("!throttle:localhost").expect("room id");
+    let room = ruma::RoomId::parse("!throttle:localhost").expect("room id");
     let mut index = MessageIndex::new();
     index
         .rooms
@@ -709,15 +719,12 @@ fn test_a_lightly_edited_room_waits_before_its_snapshot_is_rewritten() {
     );
 
     index.take_flush(&room);
-    assert_eq!(
-        index.rooms_due_to_flush(),
-        [] as [matrix_sdk::ruma::OwnedRoomId; 0]
-    );
+    assert_eq!(index.rooms_due_to_flush(), Vec::<ruma::OwnedRoomId>::new());
 }
 
 #[test]
 fn test_a_busy_room_is_persisted_without_waiting_out_the_ticks() {
-    let room = matrix_sdk::ruma::RoomId::parse("!busy:localhost").expect("room id");
+    let room = ruma::RoomId::parse("!busy:localhost").expect("room id");
     let mut index = MessageIndex::new();
     let room_index = index
         .rooms
@@ -744,7 +751,7 @@ fn test_a_busy_room_is_persisted_without_waiting_out_the_ticks() {
 
 #[test]
 fn test_an_unreadable_room_is_never_flushed_over_its_blob() {
-    let room = matrix_sdk::ruma::RoomId::parse("!unreadable:localhost").expect("room id");
+    let room = ruma::RoomId::parse("!unreadable:localhost").expect("room id");
     let mut index = MessageIndex::new();
     index.mark_unreadable(&room);
     let room_index = index
@@ -762,10 +769,7 @@ fn test_an_unreadable_room_is_never_flushed_over_its_blob() {
         ));
     }
 
-    assert_eq!(
-        index.dirty_rooms(),
-        [] as [matrix_sdk::ruma::OwnedRoomId; 0]
-    );
+    assert_eq!(index.dirty_rooms(), Vec::<ruma::OwnedRoomId>::new());
     for _ in 0..crate::search::TICKS_BEFORE_FLUSH {
         assert!(
             index.rooms_due_to_flush().is_empty(),
@@ -776,7 +780,7 @@ fn test_an_unreadable_room_is_never_flushed_over_its_blob() {
 
 #[async_test]
 async fn test_a_restored_room_waits_out_the_ticks_before_it_is_rewritten() {
-    let room = matrix_sdk::ruma::RoomId::parse("!restored:localhost").expect("room id");
+    let room = ruma::RoomId::parse("!restored:localhost").expect("room id");
     let documents = (0..crate::search::CHANGES_BEFORE_FLUSH)
         .map(|seed| {
             document(
@@ -809,4 +813,160 @@ async fn test_a_restored_room_waits_out_the_ticks_before_it_is_rewritten() {
         index.rooms_due_to_flush().is_empty(),
         "one change after a restore must not rewrite the whole room"
     );
+}
+
+#[async_test]
+async fn test_a_deferred_restore_tokenizes_only_when_a_search_needs_the_room() {
+    let room = room_id!("!deferred:localhost").to_owned();
+    let mut index = MessageIndex::new();
+    index
+        .restore_room_deferred(
+            &room,
+            restored_from(vec![document(
+                "late",
+                "deploy finished",
+                "@kris:localhost",
+                1_000,
+                None,
+                Vec::new(),
+            )]),
+        )
+        .await;
+    assert!(index.rooms[&room].index.is_deferred());
+
+    let elsewhere = crate::search::IndexFilter {
+        rooms: vec![room_id!("!other:localhost").to_owned()],
+        ..crate::search::IndexFilter::default()
+    };
+    index.build_indexes(&elsewhere).await;
+    assert!(index.rooms[&room].index.is_deferred());
+
+    let hits = index
+        .search_pinned(
+            "deploy",
+            &crate::search::IndexFilter::default(),
+            std::collections::HashSet::new(),
+            crate::api::search::SearchOrder::Rank,
+            20,
+            0,
+        )
+        .await;
+    assert!(!index.rooms[&room].index.is_deferred());
+    assert_eq!(
+        hits.iter()
+            .map(|hit| hit.event_id.as_str())
+            .collect::<Vec<_>>(),
+        ["$late"]
+    );
+}
+
+#[async_test]
+async fn test_documents_ingested_before_a_deferred_build_stay_searchable() {
+    let room = room_id!("!deferred-ingest:localhost").to_owned();
+    let mut index = MessageIndex::new();
+    index
+        .restore_room_deferred(
+            &room,
+            restored_from(vec![document(
+                "old",
+                "alpha message",
+                "@kris:localhost",
+                1_000,
+                None,
+                Vec::new(),
+            )]),
+        )
+        .await;
+    index
+        .rooms
+        .get_mut(&room)
+        .expect("the room")
+        .upsert(document(
+            "new",
+            "alpha reply",
+            "@kris:localhost",
+            2_000,
+            None,
+            Vec::new(),
+        ));
+    index
+        .build_indexes(&crate::search::IndexFilter::default())
+        .await;
+    let mut hits = found(&index, "alpha", &crate::search::IndexFilter::default());
+    hits.sort();
+    assert_eq!(hits, ["$new", "$old"]);
+}
+
+#[test]
+fn test_a_room_whose_latest_event_is_classified_needs_no_priming() {
+    use matrix_sdk::deserialized_responses::TimelineEvent;
+    use matrix_sdk::latest_events::LatestEventValue;
+
+    let room = room_id!("!primed:localhost").to_owned();
+    let factory = EventFactory::new()
+        .room(&room)
+        .sender(user_id!("@kris:localhost"));
+    let latest = LatestEventValue::Remote(TimelineEvent::from_plaintext(
+        factory
+            .text_msg("hello")
+            .event_id(event_id!("$latest"))
+            .into_raw_sync(),
+    ));
+
+    let mut index = MessageIndex::new();
+    assert!(!index.latest_indexed(&room, &latest));
+
+    index
+        .rooms
+        .insert(room.clone(), crate::search::RoomIndex::new());
+    assert!(!index.latest_indexed(&room, &latest));
+    assert!(!index.latest_indexed(&room, &LatestEventValue::None));
+
+    index
+        .rooms
+        .get_mut(&room)
+        .expect("the room")
+        .mark_classified(event_id!("$latest").to_owned(), 1);
+    assert!(index.latest_indexed(&room, &latest));
+}
+
+#[async_test]
+async fn test_a_switched_away_index_saves_in_the_background_before_its_account_restores() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room_id = room_id!("!retired:localhost").to_owned();
+    server.mock_room_state_encryption().plain().mount().await;
+    let room = server
+        .sync_room(&client, JoinedRoomBuilder::new(&room_id))
+        .await;
+    let mut index = MessageIndex::new();
+    index.rooms.insert(room_id.clone(), chunked_room(10));
+
+    let (core, _events) = crate::Core::new(
+        "search-retired",
+        Box::new(crate::store::MemorySessionStore::default()),
+    );
+    core.retire_search_index("first", &client, index).await;
+    let gate = core.retiring_search.lock()["first"].clone();
+    gate.try_lock().unwrap_err();
+    core.settle_retired_search(Some("first")).await;
+
+    let (restored, _restored_events) = crate::Core::new(
+        "search-retired-restored",
+        Box::new(crate::store::MemorySessionStore::default()),
+    );
+    restored.restore_persisted_index(&client).await;
+    assert_eq!(
+        in_restored_room(
+            &mut *restored.search_index.lock().await,
+            &room_id,
+            "message",
+            50
+        )
+        .await
+        .len(),
+        10
+    );
+
+    drop(room);
 }
