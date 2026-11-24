@@ -1141,7 +1141,7 @@
       var(--merge-ring-start) calc(50% - var(--merge-ring-half)),
       var(--merge-ring-end) calc(50% + var(--merge-ring-half))
     );
-    left: 50%;
+    inset-inline-start: 50%;
     position: absolute;
     top: 50%;
     translate: -50% -50%;

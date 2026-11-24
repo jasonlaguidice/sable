@@ -2039,9 +2039,7 @@ test("clicking a sender opens their profile with the member data of the message'
   // The per-message sender-avatar trigger: `TimelineSenderAvatar` renders the
   // button per row once `onSenderProfile` reaches the row, so both merged
   // rows carry one each.
-  const buttons = document.querySelectorAll<HTMLButtonElement>(
-    '.message .sender-avatar-button'
-  );
+  const buttons = document.querySelectorAll<HTMLButtonElement>('.message .sender-avatar-button');
   expect(buttons).toHaveLength(2);
   buttons[1].click();
 
