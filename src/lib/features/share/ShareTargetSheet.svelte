@@ -10,6 +10,7 @@
   import { i18n } from '#lib/i18n.js';
   import { afterOverlayPops } from '#lib/platform/overlay-back.svelte.js';
   import type { SharedTarget } from '#lib/platform/share-target.js';
+  import { mergedRooms, mergeIdForChildRoom } from '#lib/rooms/merged-rooms.svelte.js';
   import { roomSectionPath } from '#lib/rooms/permalink.js';
   import { useRoomList } from '#lib/rooms/room-list.svelte.js';
   import Alert from '#lib/ui/primitives/Alert.svelte';
@@ -68,11 +69,18 @@
     try {
       const files = await inbox.files();
       const text = inbox.text;
-      const existing = readDraft(roomId, accountId);
+      const path = roomSectionPath(roomList.rooms, roomId);
+      // A merge child opened off-route renders in its merge page, whose composer keys
+      // drafts by the merge id. A child reached through a space route is a plain room.
+      const mergeId = path.includes('/space/')
+        ? null
+        : mergeIdForChildRoom(mergedRooms.merges, roomId);
+      const draftKey = mergeId ?? roomId;
+      const existing = readDraft(draftKey, accountId);
       let nextStagedId = existing?.nextStagedId ?? 0;
 
       injectDraft(
-        roomId,
+        draftKey,
         {
           doc: appendPlainText(existing?.doc, text),
           staged: stageFiles(existing?.staged ?? [], files, () => nextStagedId++),
@@ -80,8 +88,6 @@
         },
         accountId
       );
-
-      const path = roomSectionPath(roomList.rooms, roomId);
       await inbox.clear();
       await afterOverlayPops();
       // eslint-disable-next-line svelte/no-navigation-without-resolve -- roomSectionPath() resolves the route itself
