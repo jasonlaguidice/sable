@@ -653,7 +653,7 @@ fn unrelated_expired_or_already_left_legacy_memberships_do_not_accept() {
         });
         state.apply(&old, 1_000, false);
         let mut event = invite("$invite", OTHER, 1_000);
-        event["type"] = "m.rtc.notification".into();
+        event["type"] = "org.matrix.msc4075.rtc.notification".into();
         event["content"] = json!({"sender_ts":1000, "lifetime":90000, "notification_type":"ring", "m.mentions":{"room":true}});
         assert_eq!(start(&mut state, &event, 1_000).len(), 1);
     }
@@ -662,7 +662,7 @@ fn unrelated_expired_or_already_left_legacy_memberships_do_not_accept() {
 #[test]
 fn replaying_a_legacy_announcement_cannot_restart_its_remaining_lifetime_cap() {
     let mut event = invite("$future", OTHER, 50_000_000);
-    event["type"] = "m.rtc.notification".into();
+    event["type"] = "org.matrix.msc4075.rtc.notification".into();
     event["content"] = json!({"sender_ts":50_000_000, "lifetime":1_000_000, "notification_type":"ring", "m.mentions":{"room":true}});
     let mut state = state();
     assert_eq!(start(&mut state, &event, 1_000)[0].expires, 121_000);
@@ -814,4 +814,27 @@ fn a_non_call_invitation_is_valid_but_does_not_present_as_a_phone_call() {
     events[1]["content"]["application"]["type"] = "org.example.whiteboard".into();
     let validated = super::validate_snapshot(&event, &events, ME, 1_000).unwrap();
     assert!(super::InvitePresentation::from_invite(&validated, &events).is_none());
+}
+
+#[test]
+fn an_unstable_membership_without_a_membership_field_does_not_answer() {
+    let mut state = state();
+    state.slots.insert("m.call#ROOM".to_owned(), true);
+    let mut deployed = invite("$deployed", OTHER, 1_000);
+    deployed["type"] = super::NOTIFICATION_EVENT_TYPE.into();
+    deployed["content"]["slot_id"] = "m.call#ROOM".into();
+    deployed["content"]["msc4354_sticky_key"] = "m.call#ROOM".into();
+    deployed["content"]
+        .as_object_mut()
+        .unwrap()
+        .remove("sticky_key");
+    assert_eq!(start(&mut state, &deployed, 1_000).len(), 1);
+    let member = json!({
+        "type":"org.matrix.msc4143.rtc.member", "event_id":"$member", "sender":ME,
+        "origin_server_ts":1100, "msc4354_sticky":{"duration_ms":300_000},
+        "content":{"slot_id":"m.call#ROOM", "msc4354_sticky_key":"PHONE", "member":{"id":"PHONE"}}
+    });
+    state.apply(&member, 1_100, false);
+
+    assert!(state.is_active_for("$deployed", ME, 1_100));
 }

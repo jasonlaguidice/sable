@@ -13,8 +13,10 @@
   import { useRoomList } from '#lib/rooms/room-list.svelte.js';
   import AppPageShell from '#lib/ui/primitives/AppPageShell.svelte';
   import Button from '#lib/ui/primitives/Button.svelte';
+  import IconButton from '#lib/ui/primitives/IconButton.svelte';
   import Select from '#lib/ui/primitives/Select.svelte';
   import { BREAKPOINTS } from '#lib/ui/breakpoints.js';
+  import { isComposingKey } from '#lib/ui/shortcuts/binding.js';
   import '#lib/ui/primitives/form-control.css';
 
   import Avatar from '#lib/ui/primitives/Avatar.svelte';
@@ -141,11 +143,12 @@
           )
         : []
   );
+  let active = $derived(Math.min(activeSuggestion, Math.max(0, suggestions.length - 1)));
   let suggestionHighlighted = $derived(showingRecent || enterAccepts(search.query, navigated));
   let input = $state<HTMLInputElement>();
   let results = $state<HTMLElement>();
 
-  let terms = $derived([...search.parsed.text.split(/\s+/), ...search.parsed.phrases]);
+  let phrases = $derived(search.parsed.phrases);
 
   onMount(() => {
     void core.refreshSearchCoverage().then(() => {
@@ -168,13 +171,7 @@
 
   let showCoverage = $derived(coverage !== '' && core.searchCoverage?.state !== 'complete');
 
-  let emptyLabel = $derived(
-    search.older
-      ? i18n.t('search.emptyRecent')
-      : showCoverage
-        ? i18n.t('search.emptyIndexing')
-        : i18n.t('search.empty')
-  );
+  let emptyLabel = $derived(showCoverage ? i18n.t('search.emptyIndexing') : i18n.t('search.empty'));
 
   let status = $derived.by(() => {
     if (!search.runnable) return '';
@@ -287,7 +284,7 @@
   }
 
   function onHitKeydown(event: KeyboardEvent, hit: SearchHitView): void {
-    if (event.target !== event.currentTarget || event.isComposing) return;
+    if (event.target !== event.currentTarget || isComposingKey(event)) return;
 
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
@@ -338,7 +335,7 @@
   }
 
   function onKeydown(event: KeyboardEvent): void {
-    if (event.isComposing) return;
+    if (isComposingKey(event)) return;
     if (event.key === 'Backspace' && field.draft === '' && field.chips.length > 0) {
       event.preventDefault();
       void editChip(field.chips[field.chips.length - 1]);
@@ -374,23 +371,23 @@
 
     if (event.key === 'ArrowDown') {
       event.preventDefault();
-      activeSuggestion = suggestionHighlighted ? (activeSuggestion + 1) % suggestions.length : 0;
+      activeSuggestion = suggestionHighlighted ? (active + 1) % suggestions.length : 0;
       navigated = true;
     } else if (event.key === 'ArrowUp') {
       event.preventDefault();
       activeSuggestion = suggestionHighlighted
-        ? (activeSuggestion - 1 + suggestions.length) % suggestions.length
+        ? (active - 1 + suggestions.length) % suggestions.length
         : suggestions.length - 1;
       navigated = true;
     } else if (event.key === 'Tab') {
       if (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
       if (field.draft.trim() === '' && !navigated) return;
       event.preventDefault();
-      accept(suggestions[activeSuggestion]);
+      accept(suggestions[active]);
     } else if (event.key === 'Enter') {
       event.preventDefault();
       if (showingRecent || enterAccepts(search.query, navigated)) {
-        accept(suggestions[activeSuggestion]);
+        accept(suggestions[active]);
         return;
       }
       suggestionsOpen = false;
@@ -547,7 +544,7 @@
             aria-controls={suggestions.length > 0 ? listboxId : undefined}
             aria-autocomplete="list"
             aria-activedescendant={suggestions.length > 0 && suggestionHighlighted
-              ? `${listboxId}-${String(activeSuggestion)}`
+              ? `${listboxId}-${String(active)}`
               : undefined}
             placeholder={field.chips.length > 0
               ? ''
@@ -568,14 +565,15 @@
           />
         </div>
         {#if search.query !== ''}
-          <button
+          <IconButton
+            variant="ghost"
+            size="small"
             class="query-clear"
-            type="button"
-            aria-label={i18n.t('search.clear')}
+            label={i18n.t('search.clear')}
             onclick={clearQuery}
           >
             <XIcon />
-          </button>
+          </IconButton>
         {/if}
 
         {#if suggestions.length > 0}
@@ -587,7 +585,7 @@
                 ? i18n.t('search.recentSearches')
                 : i18n.t('search.suggestions')}
               {suggestions}
-              active={suggestionHighlighted ? activeSuggestion : -1}
+              active={suggestionHighlighted ? active : -1}
               onSelect={accept}
             />
           </div>
@@ -649,9 +647,6 @@
             {#if coverage}
               <p class="coverage">{coverage}</p>
             {/if}
-            {#if search.older}
-              <SearchLoadMore {search} />
-            {/if}
           {/if}
           <ul>
             {#each recoveries as recovery (recovery)}
@@ -688,7 +683,7 @@
               {#each group.hits as hit (hit.event_id)}
                 <SearchHitRow
                   {hit}
-                  {terms}
+                  terms={[...hit.matched, ...phrases]}
                   {senders}
                   {userId}
                   roomLabel={label}
@@ -755,43 +750,13 @@
     padding: 0;
   }
 
-  .query-clear {
-    --target: var(--clear-size);
+  .field :global(.query-clear) {
+    --button-height: var(--clear-size);
 
-    align-items: center;
-    background: none;
-    border: 0;
-    border-radius: var(--radius-pill);
-    color: var(--surface-var-on-container);
-    cursor: pointer;
-    display: flex;
-    flex: 0 0 auto;
-    height: var(--target);
     inset-block-start: 50%;
     inset-inline-end: var(--space-200);
-    justify-content: center;
-    padding: 0;
     position: absolute;
-    transform: translateY(-50%);
-    width: var(--target);
-  }
-
-  .query-clear::after {
-    border-radius: inherit;
-    content: '';
-    inset: calc((var(--target) - var(--target-hit)) / 2);
-    position: absolute;
-  }
-
-  @media (any-hover: hover) and (any-pointer: fine) {
-    .query-clear:hover {
-      background: var(--bg-container-hover);
-    }
-  }
-
-  .query-clear:focus-visible {
-    outline: var(--focus-ring-width) solid var(--focus-ring);
-    outline-offset: var(--focus-ring-offset);
+    translate: 0 -50%;
   }
 
   .chips {

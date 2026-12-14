@@ -1,7 +1,10 @@
 import type { ImagePackView, MemberView, RoomListItemView } from '#src/generated/protocol';
 import { expect, test } from 'vitest';
 
+import { parseRuntimeConfig } from '#lib/config/runtime-config.js';
+import { configuration } from '#lib/deployment/configuration.svelte.js';
 import { roomSpaces } from '#lib/model/model.js';
+import { preferences, setPreference } from '#lib/settings/preferences.svelte.js';
 
 import { memberView } from '#lib/test-support/room-views.js';
 
@@ -53,6 +56,7 @@ function room(
     canonical_alias,
     avatar_url: null,
     display_name: name,
+    state: 'joined',
   } as RoomListItemView;
 }
 
@@ -144,6 +148,14 @@ test('a shortcode with no pack match still finds a native emoji', () => {
   expect(suggestions[0]?.detail).toBe(':joy:');
 });
 
+test('emote matching ignores underscores in the shortcode and the query', () => {
+  const packs = suggestionsFor(emoteQuery('neofoxbox'), [], [emote('neofox_box')], []);
+  const native = suggestionsFor(emoteQuery('hearteyes'), [], [], []);
+
+  expect(packs[0]?.label).toBe(':neofox_box:');
+  expect(native[0]?.detail).toBe(':heart_eyes:');
+});
+
 test('no query means no suggestions', () => {
   expect(suggestionsFor(null, [member('@one:example.org', 'One')], [emote('wave')], [])).toEqual(
     []
@@ -160,6 +172,40 @@ test('slash commands are filtered by their name', () => {
 
 test('gif is available as a slash command', () => {
   expect(suggestionsFor(commandQuery('gif'), [], [], []).map((item) => item.id)).toEqual(['gif']);
+});
+
+test('developer commands are offered only with developer tools on', () => {
+  const ids = () => suggestionsFor(commandQuery('raw'), [], [], []).map((item) => item.id);
+  const developerTools = preferences.developerTools;
+  try {
+    setPreference('developerTools', false);
+    expect(ids()).toEqual([]);
+    const bot = parseBotCommand({
+      sender: '@bot:example.org',
+      sender_name: null,
+      sender_avatar: null,
+      content: { command: 'raw' },
+    });
+    expect(
+      suggestionsFor(commandQuery('raw'), [], [], [], undefined, null, null, bot ? [bot] : [])
+    ).toEqual([]);
+    setPreference('developerTools', true);
+    expect(ids()).toEqual(expect.arrayContaining(['raw', 'rawmsg', 'rawacc']));
+  } finally {
+    setPreference('developerTools', developerTools);
+  }
+});
+
+test('/bugreport is only offered where a problem can be reported', () => {
+  const ids = () => suggestionsFor(commandQuery('bugrep'), [], [], []).map((item) => item.id);
+  const account = configuration.account;
+  expect(ids()).toEqual(['bugreport']);
+  configuration.account = parseRuntimeConfig({ hideCommunityLinks: true });
+  try {
+    expect(ids()).toEqual([]);
+  } finally {
+    configuration.account = account;
+  }
 });
 
 test('rooms match their name or alias and insert a # label', () => {
@@ -190,7 +236,14 @@ test('rooms with the same name show the space they are in', () => {
     state: 'joined',
     is_tombstoned: false,
     space_children: [
-      { room_id: '!one:example.org', via: [], order: null, origin_server_ts: 1, suggested: false },
+      {
+        room_id: '!one:example.org',
+        via: [],
+        order: null,
+        origin_server_ts: 1,
+        suggested: false,
+        private: false,
+      },
     ],
   } as RoomListItemView;
 
@@ -283,6 +336,17 @@ test('a translator passed in is what renders the command descriptions', () => {
   const [suggestion] = suggestionsFor(commandQuery('me'), [], [], [], (key) => `translated:${key}`);
 
   expect(suggestion.detail).toBe('translated:composer.slash.me.description');
+});
+
+test('a room without an alias is only suggested once joined', () => {
+  const rooms = [
+    { ...room('!invited', 'General'), state: 'invited' as const },
+    { ...room('!public', 'General two', '#general:example.org'), state: 'invited' as const },
+  ];
+
+  expect(suggestionsFor(roomQuery('gen'), [], [], rooms).map((item) => item.id)).toEqual([
+    '#general:example.org',
+  ]);
 });
 
 test('two rooms claiming one alias are suggested once', () => {

@@ -254,6 +254,47 @@ describe('AccountSync', () => {
     });
   });
 
+  it('keeps settings a newer build added, for that account only', async () => {
+    const local = { value: 'shared' };
+    const document = stubDocument(local, {
+      snapshot: () => ({ content: { v: 1, value: local.value, settings: { mine: 1 } } }),
+      carriesSetting: (key) => key !== 'retired',
+    });
+    const first = stubCore({
+      [document.eventType]: {
+        v: 1,
+        value: 'shared',
+        settings: { mine: 1, later: 'kept', retired: true },
+      },
+    });
+    const second = stubCore({ [document.eventType]: { v: 1, value: 'other', settings: {} } });
+    Object.assign(first.core, { session: { account_id: 'a' } });
+    Object.assign(second.core, { session: { account_id: 'b' } });
+
+    const sync = new AccountSync();
+    sync.start(first.core, [document]);
+    await vi.runAllTimersAsync();
+    local.value = 'changed';
+    sync.push(document);
+    await vi.runAllTimersAsync();
+
+    expect(first.commands.setData).toHaveBeenLastCalledWith({
+      event_type: document.eventType,
+      content: { v: 1, value: 'changed', settings: { later: 'kept', mine: 1 } },
+    });
+
+    sync.start(second.core, [document]);
+    await vi.runAllTimersAsync();
+    local.value = 'changed again';
+    sync.push(document);
+    await vi.runAllTimersAsync();
+
+    expect(second.commands.setData).toHaveBeenLastCalledWith({
+      event_type: document.eventType,
+      content: { v: 1, value: 'changed again', settings: { mine: 1 } },
+    });
+  });
+
   it('stops answering a build that keeps rewriting the document its own way', async () => {
     const shaped = (local: { value: string }, extra: object) =>
       stubDocument(local, {
@@ -479,6 +520,30 @@ describe('AccountSync', () => {
     expect(local.value).toBe('local');
     expect(commands.data).not.toHaveBeenCalled();
     expect(commands.setData).not.toHaveBeenCalled();
+  });
+
+  it('reads changes made while disabled once enabled again', async () => {
+    const local = { value: 'old' };
+    let enabled = true;
+    const document = stubDocument(local, { enabled: () => enabled });
+    const remote: Record<string, unknown> = { [document.eventType]: { v: 1, value: 'old' } };
+    const { core, announce } = stubCore(remote);
+    const sync = new AccountSync();
+    sync.start(core, [document]);
+    await vi.runAllTimersAsync();
+
+    enabled = false;
+    sync.push(document);
+    remote[document.eventType] = { v: 1, value: 'other device' };
+    announce(document.eventType);
+    await vi.runAllTimersAsync();
+    expect(local.value).toBe('old');
+
+    enabled = true;
+    sync.push(document);
+    await vi.runAllTimersAsync();
+
+    expect(local.value).toBe('other device');
   });
 
   it('reports a failed write and retries on the next change', async () => {

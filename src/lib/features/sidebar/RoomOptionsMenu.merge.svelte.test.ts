@@ -92,6 +92,12 @@ import { mergedRooms, type MergedRoom } from '#lib/rooms/merged-rooms.svelte.js'
 import type { MergeChild } from '#lib/rooms/merged-rooms.svelte.js';
 import { withCounts } from '#lib/rooms/summary-fixtures.js';
 
+import {
+  adoptQuietRooms,
+  adoptShownRooms,
+  setUnreadDot,
+  unreadDot,
+} from '#lib/rooms/quiet-rooms.svelte.js';
 import RoomOptionsMenu from './RoomOptionsMenu.svelte';
 
 function room(overrides: Partial<RoomListItemView> & { room_id: string }): RoomListItemView {
@@ -103,6 +109,7 @@ function room(overrides: Partial<RoomListItemView> & { room_id: string }): RoomL
     avatar_url: null,
     is_direct: true,
     direct_targets: [],
+    group_members: [],
     join_rule: 'invite',
     tags: [],
     state: 'joined',
@@ -115,7 +122,9 @@ function room(overrides: Partial<RoomListItemView> & { room_id: string }): RoomL
     supports_restricted: true,
     supports_knock_restricted: true,
     space_children: [],
+    can_manage_children: false,
     bridge: null,
+    media_previews: null,
     unread: 0,
     notifying: 0,
     highlight: 0,
@@ -169,6 +178,8 @@ async function openMenu(
 
 beforeEach(() => {
   roomsFixture.rooms = [];
+  adoptQuietRooms([]);
+  adoptShownRooms([]);
   coreStub.rpc.notifications.setRoomsNotificationMode.mockClear();
   toastStub.undoable.mockClear();
   mergedRooms.replace({});
@@ -413,4 +424,68 @@ test.skip('a merged row dissolves itself from its own settings dialog', async ()
     },
     { timeout: 3000 }
   );
+});
+
+async function openDotSubmenu(merge: MergedRoom) {
+  const user = await openMenu({ merge });
+  await user.click(requireItem('room.menuUnreadDot'));
+  await vi.waitFor(() => {
+    expect(anyItem('room.unreadDotDefault')).toBeDefined();
+    expect(anyItem('room.unreadDotShow')).toBeDefined();
+    expect(anyItem('room.unreadDotHide')).toBeDefined();
+  });
+  return user;
+}
+
+function dotLabels(): HTMLElement[] {
+  return ['room.unreadDotDefault', 'room.unreadDotShow', 'room.unreadDotHide'].map((label) =>
+    requireItem(label)
+  );
+}
+
+function checkedDotLabels(): string[] {
+  return dotLabels()
+    .filter((item) => item.querySelector('.menu-check')?.textContent === '✓')
+    .map((item) => item.textContent.replace('✓', '').trim());
+}
+
+test('a merged row’s dot submenu checks nothing while its children disagree', async () => {
+  roomsFixture.rooms = [room({ room_id: '!a:example.org' }), room({ room_id: '!b:example.org' })];
+  const merge = makeMerge('Team Chat', ['!a:example.org', '!b:example.org'], '!a:example.org');
+  setUnreadDot('!a:example.org', 'hide');
+
+  await openDotSubmenu(merge);
+
+  expect(checkedDotLabels()).toEqual([]);
+});
+
+test('a merged row’s dot submenu checks the dot state its children agree on', async () => {
+  roomsFixture.rooms = [room({ room_id: '!a:example.org' }), room({ room_id: '!b:example.org' })];
+  const merge = makeMerge('Team Chat', ['!a:example.org', '!b:example.org'], '!a:example.org');
+  setUnreadDot('!a:example.org', 'hide');
+  setUnreadDot('!b:example.org', 'hide');
+
+  await openDotSubmenu(merge);
+
+  expect(checkedDotLabels()).toEqual(['room.unreadDotHide']);
+});
+
+test('choosing Hide in the merged dot submenu writes it to every child', async () => {
+  roomsFixture.rooms = [
+    room({ room_id: '!a:example.org' }),
+    room({ room_id: '!b:example.org' }),
+    room({ room_id: '!left:example.org', state: 'left' }),
+  ];
+  const merge = makeMerge(
+    'Team Chat',
+    ['!a:example.org', '!b:example.org', '!left:example.org'],
+    '!a:example.org'
+  );
+
+  const user = await openDotSubmenu(merge);
+  await user.click(requireItem('room.unreadDotHide'));
+
+  expect(unreadDot('!a:example.org')).toBe('hide');
+  expect(unreadDot('!b:example.org')).toBe('hide');
+  expect(unreadDot('!left:example.org')).toBe('hide');
 });

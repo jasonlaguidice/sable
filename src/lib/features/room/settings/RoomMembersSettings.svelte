@@ -46,12 +46,15 @@
   import { toasts } from '#lib/ui/toasts.svelte.js';
   import ModerationDialog from '../members/ModerationDialog.svelte';
   import { deletedMessagesNotice } from '../members/member-profile-actions';
+  import { SHOWN_PROFILE_MAX_AGE_MS } from '#lib/profile/user-profile.svelte.js';
 
   import {
     FOUNDER_POWER_LEVEL,
     isValidPowerLevel,
+    needsPowerConfirmation,
     type PowerLevelTagMap,
   } from './power-level-tags';
+  import SpaceApplySettings from './SpaceApplySettings.svelte';
 
   interface Props {
     room: RoomListItemView | null;
@@ -94,11 +97,12 @@
   let ownPowerLevel = $derived(permissions?.own_power_level ?? 0);
   let canSetPower = $derived(permissions?.can_change_power_levels ?? false);
   let selfId = $derived(core.session?.user_id ?? null);
-  let selfDemotion = $state<{ member: MemberView; level: number } | null>(null);
+  let powerConfirm = $state<{ member: MemberView; level: number } | null>(null);
+  // Outlives powerConfirm so the dialog keeps its wording while it closes.
+  let promoted = $state<MemberView | null>(null);
   let powerResets = $state(0);
-  let isDirect = $derived(room?.is_direct ?? false);
   let canInviteInline = $derived(
-    (permissions?.can_invite ?? false) && !isDirect && tab !== 'ban' && tab !== 'knock'
+    (permissions?.can_invite ?? false) && tab !== 'ban' && tab !== 'knock'
   );
   let inviteQuery = $derived(canInviteInline ? search.trim() : '');
   let candidates = $derived.by(() => {
@@ -129,6 +133,12 @@
     void load();
   });
 
+  $effect(() =>
+    core.subscribeEvents((event) => {
+      if (event.type === 'members_changed' && event.room_id === roomId) void load();
+    })
+  );
+
   $effect(() => {
     const target = roomId;
     if (!target) return;
@@ -151,10 +161,10 @@
     const request = ++profileRequest;
     profileUserId = userId;
     profileAnchor = anchor;
-    profile = null;
+    profile = core.cachedUserProfile(userId, true);
     profileFailed = false;
     try {
-      const next = await core.userProfile(userId);
+      const next = await core.userProfile(userId, false, { maxAgeMs: SHOWN_PROFILE_MAX_AGE_MS });
       if (request === profileRequest) profile = next;
     } catch (error) {
       console.warn('[sable room] loading member profile failed', error);
@@ -274,8 +284,9 @@
   function setPower(member: MemberView, level: number, confirmed = false): void {
     const target = roomId;
     if (!target || level === member.power_level) return;
-    if (member.user_id === selfId && !confirmed) {
-      selfDemotion = { member, level };
+    if (needsPowerConfirmation(member.user_id === selfId, level, ownPowerLevel) && !confirmed) {
+      promoted = member.user_id === selfId ? null : member;
+      powerConfirm = { member, level };
       return;
     }
     void act(
@@ -360,7 +371,7 @@
         ? i18n.t('room.membersSearchOrInvite')
         : i18n.t('timeline.searchMembers')}
     />
-    {#if permissions?.can_invite && isDirect}
+    {#if permissions?.can_invite}
       <Button
         variant="secondary"
         onclick={() => {
@@ -377,6 +388,12 @@
       >{i18n.t(denied ? 'room.membersDenied' : 'room.membersFailed')}</Alert
     >
   {/if}
+
+  <SpaceApplySettings
+    {room}
+    canEdit={permissions?.can_change_power_levels ?? false}
+    disabled={busy !== null}
+  />
 
   {#if loading && members.length === 0}
     <p class="settings-status" role="status"><Spinner small /></p>
@@ -614,22 +631,31 @@
 />
 
 <ConfirmDialog
-  open={selfDemotion !== null}
-  title={i18n.t('timeline.profileDemoteSelfTitle')}
-  description={i18n.t('timeline.profileDemoteSelfBody')}
-  confirmLabel={i18n.t('timeline.profileDemoteSelfConfirm')}
+  open={powerConfirm !== null}
+  title={promoted
+    ? i18n.t('timeline.profilePromoteEqualTitle', { name: memberName(promoted) })
+    : i18n.t('timeline.profileDemoteSelfTitle')}
+  description={promoted
+    ? i18n.t('timeline.profilePromoteEqualBody', {
+        name: memberName(promoted),
+        user: promoted.user_id,
+      })
+    : i18n.t('timeline.profileDemoteSelfBody')}
+  confirmLabel={promoted
+    ? i18n.t('timeline.profilePromoteEqualConfirm')
+    : i18n.t('timeline.profileDemoteSelfConfirm')}
   onOpenChange={(next: boolean) => {
-    if (next || selfDemotion === null) return;
-    selfDemotion = null;
+    if (next || powerConfirm === null) return;
+    powerConfirm = null;
     powerResets += 1;
   }}
   onCancel={() => {
-    selfDemotion = null;
+    powerConfirm = null;
     powerResets += 1;
   }}
   onConfirm={() => {
-    const pending = selfDemotion;
-    selfDemotion = null;
+    const pending = powerConfirm;
+    powerConfirm = null;
     if (pending) setPower(pending.member, pending.level, true);
   }}
 />

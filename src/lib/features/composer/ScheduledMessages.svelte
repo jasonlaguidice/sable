@@ -207,7 +207,6 @@
             onEdit && !message.encrypted
               ? () => {
                   onEdit(message.delay_id, message.body, message.formatted, {
-                    source: 'server',
                     dueTs: message.delivery_ts,
                   });
                 }

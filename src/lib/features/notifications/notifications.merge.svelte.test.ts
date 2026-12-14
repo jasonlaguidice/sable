@@ -133,6 +133,7 @@ function message(overrides: Partial<NotificationView> = {}): NotificationView {
     sender_name: 'Alice',
     sender_avatar_url: null,
     body: 'hi',
+    emotes: [],
     mention: false,
     noisy: true,
     ...overrides,

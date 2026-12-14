@@ -27,6 +27,7 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
         _ request: UNNotificationRequest,
         withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void
     ) {
+        let received = Date()
         guard let content = request.content.mutableCopy() as? UNMutableNotificationContent else {
             contentHandler(request.content)
             return
@@ -79,9 +80,12 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
                     self?.finish(content)
                     return
                 }
+                let rendering = Date()
                 let result = root.path.withCString { path in
                     payload.withCString { json in sable_push_render(path, json) }
                 }
+                let waited = Int(rendering.timeIntervalSince(received) * 1000)
+                let took = Int(Date().timeIntervalSince(rendering) * 1000)
                 guard let result else {
                     Self.log.error("render failed, showing the generic alert")
                     self?.finish(content)
@@ -94,6 +98,8 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
                     self?.finish(content)
                     return
                 }
+                let timings = rendered["timings"] as? String ?? "none"
+                Self.log.info("render \(took, privacy: .public)ms after \(waited, privacy: .public)ms: \(timings, privacy: .public)")
                 if let diagnostic = rendered["diagnostic"] as? [String: String],
                    let issue = diagnostic["issue"] {
                     let stage = diagnostic["stage"] ?? "unknown"
@@ -104,9 +110,10 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
                    let user = rendered["user_id"] as? String {
                     self?.clearReadRooms(rooms, user: user)
                 }
+                let badge = rendered["badge"] as? Int
                 if rendered["discard"] as? Bool == true {
                     Self.log.info("discarded by push rules")
-                    self?.suppress()
+                    self?.suppress(badge: badge)
                     return
                 }
                 if let ring = rendered["ring"] as? [String: Any], let room = rendered["room_id"] as? String,
@@ -115,7 +122,7 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
                     return
                 }
                 if let read = rendered["read"] as? [String: Any], let user = rendered["user_id"] as? String {
-                    self?.clearRead(read, user: user)
+                    self?.clearRead(read, user: user, badge: badge ?? 0)
                     return
                 }
                 guard let body = rendered["body"] as? String,
@@ -158,7 +165,9 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
                 let interaction = INInteraction(intent: intent, response: nil)
                 interaction.direction = .incoming
                 interaction.donate { [weak self] error in
-                    if error == nil {
+                    if let error {
+                        Self.log.error("intent donation failed: \(error.localizedDescription, privacy: .public)")
+                    } else {
                         self?.lock.lock()
                         self?.communication = intent
                         self?.lock.unlock()
@@ -173,11 +182,16 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
         guard let name = (rendered["sender"] as? String).flatMap({ $0.isEmpty ? nil : $0 }),
               let text = rendered["text"] as? String else { return nil }
         let id = (rendered["sender_id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? name
+        let avatar = image(rendered["sender_avatar"])
+        let reason = rendered["sender_avatar_issue"] as? String ?? "media unavailable"
+        if avatar == nil, reason != "no_url" {
+            log.info("no sender avatar: \(reason, privacy: .public)")
+        }
         let sender = INPerson(
             personHandle: INPersonHandle(value: id, type: .unknown),
             nameComponents: nil,
             displayName: name,
-            image: image(rendered["sender_avatar"]),
+            image: avatar,
             contactIdentifier: nil,
             customIdentifier: id
         )
@@ -194,7 +208,8 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
             sender: sender,
             attachments: nil
         )
-        if group != nil, let room = image(rendered["room_avatar"]) {
+        // iOS draws a group's picture over the sender's, so it stands in only for a missing one.
+        if group != nil, avatar == nil, let room = image(rendered["room_avatar"]) {
             intent.setImage(room, forParameterNamed: \.speakableGroupName)
         }
         // Without recipients, iOS shows a group as a one-to-one conversation.
@@ -236,12 +251,13 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
         return INImage(imageData: data)
     }
 
-    private func clearRead(_ read: [String: Any], user: String) {
+    private func clearRead(_ read: [String: Any], user: String, badge: Int) {
         guard read["clear"] as? Bool == true else {
-            suppress(badge: 0)
+            suppress(badge: badge)
             return
         }
         let room = read["room_id"] as? String
+        forgetCooldown(user: user, rooms: room.map { [$0] })
         UNUserNotificationCenter.current().getDeliveredNotifications { [weak self] delivered in
             let identifiers = delivered.filter { notification in
                 let parts = notification.request.content.threadIdentifier
@@ -251,12 +267,13 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
             if !identifiers.isEmpty {
                 UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: identifiers)
             }
-            self?.suppress(badge: 0)
+            self?.suppress(badge: badge)
         }
     }
 
     private func clearReadRooms(_ rooms: [String], user: String) {
         guard !rooms.isEmpty else { return }
+        forgetCooldown(user: user, rooms: rooms)
         UNUserNotificationCenter.current().getDeliveredNotifications { delivered in
             let roomSet = Set(rooms)
             let identifiers = delivered.filter { notification in
@@ -268,6 +285,13 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
                 UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: identifiers)
             }
         }
+    }
+
+    private func forgetCooldown(user: String, rooms: [String]?) {
+        lock.lock()
+        let root = policyRoot
+        lock.unlock()
+        if let root { AlertCooldown.forget(root: root, user: user, rooms: rooms) }
     }
 
     private func suppress(badge: Int? = nil) {
@@ -438,7 +462,8 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
             ? Self.conversationThread(updated.userInfo) : updated.threadIdentifier
         let priorCooling = alertedAt.map { now >= $0 && now - $0 < Self.notifyOnceWindow } ?? false
         let cooling: Bool
-        if enabled, !activeElsewhere, duplicates.isEmpty, updated.categoryIdentifier != Self.inviteCategory,
+        if enabled, !important, !activeElsewhere, duplicates.isEmpty,
+           updated.categoryIdentifier != Self.inviteCategory,
            let root, let thread {
             cooling = AlertCooldown.record(
                 root: root, thread: thread, now: now, window: Self.notifyOnceWindow
@@ -451,7 +476,6 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
             || cooling
         // Dropping the alert needs the filtering entitlement. Without it the generic fallback stays visible.
         if activeElsewhere || cooling { updated.interruptionLevel = .passive }
-        else if important && !quiet { updated.interruptionLevel = .timeSensitive }
         updated.relevanceScore = quiet ? 0.2 : important ? 1 : 0.5
         updated.sound = !quiet && root?.withCString { sable_push_sounds($0) } == true ? sound : nil
         if let stamp = quiet ? alertedAt : Optional(now) {
@@ -460,7 +484,14 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
         if !duplicates.isEmpty {
             UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: duplicates)
         }
-        handler(intent.flatMap { try? updated.updating(from: $0) } ?? updated)
+        handler(intent.flatMap { intent in
+            do {
+                return try updated.updating(from: intent)
+            } catch {
+                Self.log.error("communication style failed: \(error.localizedDescription, privacy: .public)")
+                return nil
+            }
+        } ?? updated)
     }
 
     override func serviceExtensionTimeWillExpire() {

@@ -81,6 +81,7 @@ export interface NativeNotificationPolicy {
   privateReceipts: boolean;
   quietWhenActiveElsewhere: boolean;
   inAppBanners: boolean;
+  syncOnPush: boolean;
 }
 
 export async function setNativeNotificationPolicy(policy: NativeNotificationPolicy): Promise<void> {
@@ -135,6 +136,10 @@ export async function clearNativePushHistory(): Promise<void> {
 
 export async function playNativeChime(volume: number): Promise<void> {
   await invoke('plugin:sable-push|play_chime', { volume });
+}
+
+export async function playIosChime(): Promise<void> {
+  await invoke('play_notification_chime');
 }
 
 export interface NativePushTransport {

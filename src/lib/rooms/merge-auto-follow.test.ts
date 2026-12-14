@@ -22,6 +22,7 @@ function room(overrides: Partial<RoomListItemView> = {}): RoomListItemView {
     avatar_url: null,
     is_direct: true,
     direct_targets: [],
+    group_members: [],
     join_rule: 'invite',
     tags: [],
     state: 'joined',
@@ -34,7 +35,9 @@ function room(overrides: Partial<RoomListItemView> = {}): RoomListItemView {
     supports_restricted: true,
     supports_knock_restricted: true,
     space_children: [],
+    can_manage_children: false,
     bridge: null,
+    media_previews: null,
     unread: 0,
     notifying: 0,
     highlight: 0,
@@ -105,11 +108,31 @@ test('picks the child with the single most recent latest_event', () => {
   const rooms = [
     room({
       room_id: '!a:example.org',
-      latest_event: { sender: null, body: '', timestamp: 100, sending: false, event_id: '$a' },
+      latest_event: {
+        sender: null,
+        own: false,
+        sender_label: null,
+        kind: 'text',
+        body: '',
+        emotes: [],
+        timestamp: 100,
+        sending: false,
+        event_id: '$a',
+      },
     }),
     room({
       room_id: '!b:example.org',
-      latest_event: { sender: null, body: '', timestamp: 200, sending: false, event_id: '$b' },
+      latest_event: {
+        sender: null,
+        own: false,
+        sender_label: null,
+        kind: 'text',
+        body: '',
+        emotes: [],
+        timestamp: 200,
+        sending: false,
+        event_id: '$b',
+      },
     }),
   ];
   expect(computeAutoFollowTarget(merge(), rooms)).toBe('!b:example.org');
@@ -119,11 +142,31 @@ test('a tie keeps whichever child was found first', () => {
   const rooms = [
     room({
       room_id: '!a:example.org',
-      latest_event: { sender: null, body: '', timestamp: 100, sending: false, event_id: '$a' },
+      latest_event: {
+        sender: null,
+        own: false,
+        sender_label: null,
+        kind: 'text',
+        body: '',
+        emotes: [],
+        timestamp: 100,
+        sending: false,
+        event_id: '$a',
+      },
     }),
     room({
       room_id: '!b:example.org',
-      latest_event: { sender: null, body: '', timestamp: 100, sending: false, event_id: '$b' },
+      latest_event: {
+        sender: null,
+        own: false,
+        sender_label: null,
+        kind: 'text',
+        body: '',
+        emotes: [],
+        timestamp: 100,
+        sending: false,
+        event_id: '$b',
+      },
     }),
   ];
   expect(computeAutoFollowTarget(merge(), rooms)).toBe('!a:example.org');
@@ -141,7 +184,17 @@ test('ignores a child room not currently present in rooms at all', () => {
   const rooms = [
     room({
       room_id: '!b:example.org',
-      latest_event: { sender: null, body: '', timestamp: 50, sending: false, event_id: '$b' },
+      latest_event: {
+        sender: null,
+        own: false,
+        sender_label: null,
+        kind: 'text',
+        body: '',
+        emotes: [],
+        timestamp: 50,
+        sending: false,
+        event_id: '$b',
+      },
     }),
   ];
   expect(computeAutoFollowTarget(merge(), rooms)).toBe('!b:example.org');
@@ -152,11 +205,31 @@ test('ignores a child that is no longer joined', () => {
     room({
       room_id: '!a:example.org',
       state: 'left',
-      latest_event: { sender: null, body: '', timestamp: 500, sending: false, event_id: '$a' },
+      latest_event: {
+        sender: null,
+        own: false,
+        sender_label: null,
+        kind: 'text',
+        body: '',
+        emotes: [],
+        timestamp: 500,
+        sending: false,
+        event_id: '$a',
+      },
     }),
     room({
       room_id: '!b:example.org',
-      latest_event: { sender: null, body: '', timestamp: 10, sending: false, event_id: '$b' },
+      latest_event: {
+        sender: null,
+        own: false,
+        sender_label: null,
+        kind: 'text',
+        body: '',
+        emotes: [],
+        timestamp: 10,
+        sending: false,
+        event_id: '$b',
+      },
     }),
   ];
   expect(computeAutoFollowTarget(merge(), rooms)).toBe('!b:example.org');
@@ -166,11 +239,31 @@ test('a null latest_event timestamp (a still-sending local echo) is skipped, not
   const rooms = [
     room({
       room_id: '!a:example.org',
-      latest_event: { sender: null, body: '', timestamp: null, sending: true, event_id: null },
+      latest_event: {
+        sender: null,
+        own: false,
+        sender_label: null,
+        kind: 'text',
+        body: '',
+        emotes: [],
+        timestamp: null,
+        sending: true,
+        event_id: null,
+      },
     }),
     room({
       room_id: '!b:example.org',
-      latest_event: { sender: null, body: '', timestamp: 5, sending: false, event_id: '$b' },
+      latest_event: {
+        sender: null,
+        own: false,
+        sender_label: null,
+        kind: 'text',
+        body: '',
+        emotes: [],
+        timestamp: 5,
+        sending: false,
+        event_id: '$b',
+      },
     }),
   ];
   expect(computeAutoFollowTarget(merge(), rooms)).toBe('!b:example.org');

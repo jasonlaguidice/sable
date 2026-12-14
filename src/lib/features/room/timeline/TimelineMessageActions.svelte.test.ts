@@ -8,16 +8,14 @@ import type { CoreEvent } from '#src/generated/protocol';
 
 vi.mock('#lib/core/context.js');
 
-const { saveBytes, shareLink } = vi.hoisted(() => ({
+const { saveBytes } = vi.hoisted(() => ({
   saveBytes: vi.fn(() => Promise.resolve('saved' as const)),
-  shareLink: vi.fn(() => Promise.resolve()),
 }));
 
 vi.mock('#lib/platform/files.js', async () => ({
   ...(await vi.importActual<typeof import('#lib/platform/files.js')>('#lib/platform/files.js')),
   saveBytes,
   sharesLinks: () => true,
-  shareLink,
 }));
 
 vi.mock('#lib/rooms/room-list.svelte.js', () => ({
@@ -322,6 +320,27 @@ test('picking a quick reaction from the context menu closes it', async () => {
   expect(document.querySelectorAll('[data-context-menu-content]')).toHaveLength(0);
 });
 
+test('reacts from a quick reaction in the hover toolbar', async () => {
+  const onToggleReaction = vi.fn();
+  render(TimelineItemHarness, {
+    props: { core, item: { item: item(false), collapsed: false, onToggleReaction } },
+  });
+  await tick();
+
+  await hover(document.querySelector('.message'));
+  await tick();
+  const quick = document.querySelectorAll('.message-actions .quick-reaction');
+  expect(quick).toHaveLength(3);
+  const hitTest = vi.spyOn(document, 'elementFromPoint').mockReturnValue(quick[0]);
+  try {
+    await press(quick[0]);
+  } finally {
+    hitTest.mockRestore();
+  }
+
+  expect(onToggleReaction).toHaveBeenCalledOnce();
+});
+
 test('copies a message link when it is right-clicked', async () => {
   const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue();
   const linked = item(false);
@@ -340,7 +359,7 @@ test('copies a message link when it is right-clicked', async () => {
   await tick();
 
   await openMenu(screen.getByRole('link', { name: 'Link' }));
-  await press(menuItem('Copy link'));
+  await press(menuItem('Copy link address'));
 
   expect(writeText).toHaveBeenCalledWith('https://example.org/');
 });
@@ -457,33 +476,6 @@ test('long pressing a reaction opens its people list without toggling it', async
   vi.useRealTimers();
 });
 
-test('long pressing a link offers to copy or share it', async () => {
-  const linked = item(false);
-  if (linked.content.kind !== 'message') throw new Error('expected a message');
-  linked.content.html = '<a href="https://example.org">Link</a>';
-  vi.useFakeTimers();
-  const instance = render(TimelineItemHarness, {
-    props: { core, item: { item: linked, collapsed: false, onReply: vi.fn() } },
-  });
-  await tick();
-
-  screen
-    .getByRole('link', { name: 'Link' })
-    .dispatchEvent(
-      new PointerEvent('pointerdown', { pointerType: 'touch', isPrimary: true, bubbles: true })
-    );
-  await vi.advanceTimersByTimeAsync(LONG_PRESS_MS);
-  window.dispatchEvent(new PointerEvent('pointerup', { pointerType: 'touch', isPrimary: true }));
-  await vi.advanceTimersByTimeAsync(1000);
-  vi.useRealTimers();
-
-  expect(screen.getByRole('button', { name: /Copy link address/ })).not.toBeNull();
-  await press(screen.getByRole('button', { name: /Share link/ }));
-
-  expect(shareLink).toHaveBeenCalledWith('https://example.org/');
-  instance.unmount();
-});
-
 test('a touch long press opens the sheet without also opening the context menu', async () => {
   vi.useFakeTimers();
   const instance = render(TimelineItemHarness, {
@@ -537,6 +529,25 @@ test('a touch context menu the row never saw pressed opens the sheet', async () 
   expect(document.querySelector('[data-dialog-content]')).not.toBeNull();
 });
 
+test('a touch context menu on a Matrix link shows its actual destination', async () => {
+  const linked = item(false);
+  if (linked.content.kind !== 'message') throw new Error('expected a message');
+  linked.content.html = '<a href="matrix:r/elsewhere:example.org"><strong>General</strong></a>';
+  render(TimelineItemHarness, {
+    props: { core, item: { item: linked, collapsed: false, onReply: vi.fn() } },
+  });
+  await tick();
+
+  screen
+    .getByText('General')
+    .dispatchEvent(
+      new PointerEvent('contextmenu', { pointerType: 'touch', bubbles: true, cancelable: true })
+    );
+  await tick();
+
+  expect(screen.getByRole('dialog')).toHaveTextContent('Link destination: #elsewhere:example.org');
+});
+
 test('offers to add a message inline emote to your own pack', async () => {
   // The SDK sanitises `data-mx-emoticon` away before the core sees the message.
   const html =
@@ -565,7 +576,7 @@ test('offers to add a message inline emote to your own pack', async () => {
   expect(menuLabels()).toContain('Add emote to my pack');
 });
 
-async function swipeLeft(message: Element, distance = 400): Promise<void> {
+async function swipe(message: Element, distance: number, from = 0): Promise<void> {
   const touch = (type: string, x: number) => {
     const event = new Event(type, { bubbles: true, cancelable: true });
     Object.defineProperty(event, 'touches', {
@@ -573,10 +584,14 @@ async function swipeLeft(message: Element, distance = 400): Promise<void> {
     });
     message.dispatchEvent(event);
   };
-  touch('touchstart', 0);
-  touch('touchmove', -distance);
+  touch('touchstart', from);
+  touch('touchmove', from + distance);
   touch('touchend', 0);
   await tick();
+}
+
+async function swipeLeft(message: Element, distance = 400): Promise<void> {
+  await swipe(message, -distance);
 }
 
 test('a swipe on a message that is not the reply target replies to it', async () => {
@@ -659,6 +674,7 @@ test('a long swipe on a message that is not being edited edits it', async () => 
 
 test('a swipe opens the member list instead of replying or editing when set to', async () => {
   setPreference('messageSwipeAction', 'members');
+  setPreference('messageLongSwipeAction', 'none');
   try {
     const onReply = vi.fn();
     const onEdit = vi.fn();
@@ -686,5 +702,27 @@ test('a swipe opens the member list instead of replying or editing when set to',
     expect(onEdit).not.toHaveBeenCalled();
   } finally {
     setPreference('messageSwipeAction', 'reply');
+    setPreference('messageLongSwipeAction', 'edit');
+  }
+});
+
+test('a right swipe runs the action set for it', async () => {
+  setPreference('messageSwipeEndAction', 'thread');
+  try {
+    const onReply = vi.fn();
+    const onOpenThread = vi.fn();
+    render(TimelineItemHarness, {
+      props: { core, item: { item: item(false), collapsed: false, onReply, onOpenThread } },
+    });
+    await tick();
+    const message = document.querySelector('.message');
+    if (!message) throw new Error('message was not rendered');
+
+    await swipe(message, 400, 200);
+
+    expect(onOpenThread).toHaveBeenCalledOnce();
+    expect(onReply).not.toHaveBeenCalled();
+  } finally {
+    setPreference('messageSwipeEndAction', 'none');
   }
 });

@@ -19,7 +19,7 @@ use super::{
 };
 use crate::preview::describe;
 use crate::protocol::PushFetchView;
-use crate::session::PersistedSession;
+use crate::session::{AccountState, PersistedSession};
 use crate::store::{FileSessionStore, SessionStore};
 
 fn event(value: &serde_json::Value) -> AnySyncTimelineEvent {
@@ -247,8 +247,7 @@ async fn saved_login_as(
         account_id,
         store_id,
         session,
-        needs_reauth: false,
-        device_invalidated: false,
+        state: AccountState::Usable,
     });
     FileSessionStore::new(&base)
         .save(serde_json::to_vec(&registry).unwrap())
@@ -273,20 +272,6 @@ fn core_of(data_dir: &std::path::Path) -> std::sync::Arc<crate::Core> {
     .0
 }
 
-async fn waits_for(lease_holder: impl FnOnce(), store_id: &str) {
-    let opening = tokio::spawn({
-        let store_id = store_id.to_owned();
-        async move { drop(crate::session::store_lease(&store_id).await) }
-    });
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    assert!(!opening.is_finished());
-    lease_holder();
-    tokio::time::timeout(std::time::Duration::from_secs(5), opening)
-        .await
-        .unwrap()
-        .unwrap();
-}
-
 #[tokio::test]
 async fn a_push_decrypts_on_the_client_the_core_opens_for_its_login() {
     let data_dir = tempfile::tempdir().unwrap();
@@ -295,9 +280,7 @@ async fn a_push_decrypts_on_the_client_the_core_opens_for_its_login() {
     let account = saved_login(&server, data_dir.path()).await;
     let core = core_of(data_dir.path());
     core.accounts().await.unwrap();
-    let lease = crate::session::store_lease(&account.store_id).await;
-    let client = core.saved_account_client(&account, &lease).await.unwrap();
-    drop(lease);
+    let client = core.open_saved_account(&account).await.unwrap();
     server
         .mock_sync()
         .ok_and_run(&client, |builder| {
@@ -347,12 +330,7 @@ async fn pusher_upkeep_uses_the_client_of_the_core_in_the_process() {
     .await
     .unwrap();
 
-    assert!(
-        core.account_clients
-            .lock()
-            .await
-            .contains_key(&account.account_id)
-    );
+    assert!(core.clients.contains(&account.account_id));
     assert!(crate::session::base_client(&account.store_id).is_some());
     drop(upkeep);
 }
@@ -362,7 +340,7 @@ async fn a_core_opens_a_store_only_once_the_push_that_opened_it_is_done() {
     let data_dir = tempfile::tempdir().unwrap();
     let server = MatrixMockServer::new().await;
     server.mock_versions().ok().mount().await;
-    let account = saved_login(&server, data_dir.path()).await;
+    saved_login(&server, data_dir.path()).await;
     let cold = restore_push_client(
         &cold_push_store_dir(data_dir.path()),
         "@alice:example.org",
@@ -377,8 +355,7 @@ async fn a_core_opens_a_store_only_once_the_push_that_opened_it_is_done() {
     );
     let open = async {
         let accounts = core.accounts().await.unwrap();
-        let lease = crate::session::store_lease(&account.store_id).await;
-        core.saved_account_client(&accounts.accounts[0], &lease)
+        core.open_saved_account(&accounts.accounts[0])
             .await
             .unwrap();
     };
@@ -401,7 +378,7 @@ async fn a_core_drops_an_idle_cached_push_client_before_opening_its_store() {
     let data_dir = tempfile::tempdir().unwrap();
     let server = MatrixMockServer::new().await;
     server.mock_versions().ok().mount().await;
-    let account = saved_login(&server, data_dir.path()).await;
+    saved_login(&server, data_dir.path()).await;
     let base = cold_push_store_dir(data_dir.path());
     let cached = cold_host(&base, "@alice:example.org", "A").await.unwrap();
     assert!(matches!(*cached, PushHost::Own(_)));
@@ -413,8 +390,7 @@ async fn a_core_drops_an_idle_cached_push_client_before_opening_its_store() {
     );
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let accounts = core.accounts().await.unwrap();
-        let lease = crate::session::store_lease(&account.store_id).await;
-        core.saved_account_client(&accounts.accounts[0], &lease)
+        core.open_saved_account(&accounts.accounts[0])
             .await
             .unwrap();
     })
@@ -423,12 +399,12 @@ async fn a_core_drops_an_idle_cached_push_client_before_opening_its_store() {
 }
 
 #[tokio::test]
-async fn the_core_cannot_activate_a_login_while_a_push_runs_on_its_client() {
+async fn a_push_on_the_cores_client_leaves_its_store_free_for_the_core() {
     let data_dir = tempfile::tempdir().unwrap();
     let server = MatrixMockServer::new().await;
     server.mock_versions().ok().mount().await;
     let account = saved_login(&server, data_dir.path()).await;
-    let _core = core_of(data_dir.path());
+    let core = core_of(data_dir.path());
     let host = push_host(
         &cold_push_store_dir(data_dir.path()),
         "@alice:example.org",
@@ -438,7 +414,85 @@ async fn the_core_cannot_activate_a_login_while_a_push_runs_on_its_client() {
     .await;
     assert!(matches!(host, Some(PushHost::Shared { .. })));
 
-    waits_for(|| drop(host), &account.store_id).await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        crate::session::store_lease(&account.store_id),
+    )
+    .await
+    .expect("the push shares the core's client instead of reserving its store");
+    let session_client = core.open_saved_account(&account).await.unwrap();
+    let Some(PushHost::Shared { client, .. }) = &host else {
+        unreachable!();
+    };
+    assert_eq!(session_client.device_id(), client.device_id());
+    assert!(core.clients.contains(&account.account_id));
+    drop(host);
+}
+
+#[tokio::test]
+async fn a_push_for_an_inactive_account_leaves_no_client_or_open_store_behind() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let server = MatrixMockServer::new().await;
+    server.mock_versions().ok().mount().await;
+    let account = saved_login(&server, data_dir.path()).await;
+    let core = core_of(data_dir.path());
+    let host = push_host(
+        &cold_push_store_dir(data_dir.path()),
+        "@alice:example.org",
+        "A",
+        matrix_sdk::store::RoomLoadSettings::default(),
+    )
+    .await;
+    assert!(matches!(host, Some(PushHost::Shared { .. })));
+    assert!(core.clients.contains(&account.account_id));
+
+    drop(host);
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if core.clients.is_empty() && crate::session::base_client(&account.store_id).is_none() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the push's client is evicted and its stores are released");
+    drop(crate::session::store_lease(&account.store_id).await);
+}
+
+#[tokio::test]
+async fn a_push_for_a_login_whose_key_is_gone_asks_to_sign_in_again_quietly() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let server = MatrixMockServer::new().await;
+    server.mock_versions().ok().mount().await;
+    saved_login(&server, data_dir.path()).await;
+    let base = cold_push_store_dir(data_dir.path());
+    let (core, mut events) = crate::Core::new(
+        base.to_str().unwrap(),
+        Box::new(FileSessionStore::new(&base)),
+    );
+    core.accounts().await.unwrap();
+    std::fs::write(base.join("login-tokens/key"), "another-device").unwrap();
+
+    for _ in 0..2 {
+        let host = push_host(
+            &base,
+            "@alice:example.org",
+            "A",
+            matrix_sdk::store::RoomLoadSettings::default(),
+        )
+        .await;
+        assert!(host.is_none());
+    }
+
+    assert!(!core.accounts().await.unwrap().accounts[0].state.usable());
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(event, crate::protocol::CoreEvent::Failure { .. }),
+            "{event:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1359,6 +1413,45 @@ async fn a_direct_chat_is_named_after_the_other_person() {
 }
 
 #[tokio::test]
+async fn only_a_one_to_one_direct_chat_is_direct() {
+    let factory = matrix_sdk_test::event_factory::EventFactory::new()
+        .room(room_id!("!cold:example.org"))
+        .sender(user_id!("@sender:example.org"));
+    let alice = user_id!("@alice:example.org");
+    let sender = user_id!("@sender:example.org");
+    let guest = user_id!("@guest:example.org");
+    for (name, members, marked, expected) in [
+        ("direct-one-to-one", vec![alice, sender], true, true),
+        ("direct-grown", vec![alice, sender, guest], true, false),
+        ("unmarked-pair", vec![alice, sender], false, false),
+    ] {
+        let room = JoinedRoomBuilder::new(room_id!("!cold:example.org"))
+            .add_state_bulk(members.iter().map(|member| factory.member(*member).into()))
+            .set_joined_members_count(u32::try_from(members.len()).unwrap());
+        let fixture = ColdFixture::new(name, room, None).await;
+        if marked {
+            fixture
+                .server
+                .mock_sync()
+                .ok_and_run(fixture.client.as_ref().unwrap(), |builder| {
+                    builder.add_global_account_data(
+                        factory
+                            .direct()
+                            .add_user(sender.to_owned(), room_id!("!cold:example.org")),
+                    );
+                })
+                .await;
+        }
+        mount_thumbnails(&fixture, 0..).await;
+
+        let media = media(&fixture, None).await;
+
+        assert_eq!(media.direct, Some(expected), "{name}");
+        remove_data_dir(&fixture.data_dir).await;
+    }
+}
+
+#[tokio::test]
 async fn a_group_is_named_as_in_the_room_list() {
     let fixture = ColdFixture::new("media-group-name", media_room(None), None).await;
     mount_thumbnails(&fixture, 0..=2).await;
@@ -1590,7 +1683,13 @@ async fn push_sender_names_without_a_room() {
     let mut session = session(&fixture).await;
     session.room_id = room_id!("!missing:example.org").to_owned();
     let media = session
-        .media(Some("@bob:example.org"), Some("\u{200b}\u{2800}"), None)
+        .media(
+            Some("@bob:example.org"),
+            Some("\u{200b}\u{2800}"),
+            None,
+            None,
+            soon(),
+        )
         .await;
     assert_eq!(media.sender_name, "@bob:example.org");
     drop(session);
@@ -1621,7 +1720,9 @@ async fn one_push_session_fetches_the_event_and_its_media() {
         .media(
             Some(&event.sender),
             event.sender_display_name.as_deref(),
+            event.sender_avatar_url.as_deref(),
             Some(&event.content),
+            soon(),
         )
         .await;
     assert_eq!(
@@ -1631,6 +1732,227 @@ async fn one_push_session_fetches_the_event_and_its_media() {
 
     drop(session);
     remove_data_dir(&fixture.data_dir).await;
+}
+
+#[tokio::test]
+async fn a_push_sender_takes_the_avatar_resolved_with_the_event() {
+    let fixture = ColdFixture::new("fetched-avatar", media_room(None), None).await;
+    let thumbnails = mount_thumbnails(&fixture, 0..=2).await;
+    let session = session(&fixture).await;
+
+    let ghost = session
+        .media(
+            Some("@ghost:example.org"),
+            Some("Ghost"),
+            Some("mxc://example.org/cat"),
+            None,
+            soon(),
+        )
+        .await;
+    assert_eq!(
+        std::fs::read(ghost.sender.unwrap()).unwrap(),
+        thumbnails["cat"]
+    );
+    let member = session
+        .media(Some("@sender:example.org"), None, None, None, soon())
+        .await;
+    assert_eq!(
+        std::fs::read(member.sender.unwrap()).unwrap(),
+        thumbnails["face"]
+    );
+
+    drop(session);
+    remove_data_dir(&fixture.data_dir).await;
+}
+
+#[tokio::test]
+async fn a_nickname_avatar_wins_over_the_senders_own() {
+    let fixture = ColdFixture::new("nickname-avatar", media_room(None), None).await;
+    let thumbnails = mount_thumbnails(&fixture, 0..=2).await;
+    let client = fixture.client.as_ref().unwrap();
+    for (content, expected) in [
+        (
+            json!({"@sender:example.org": {"avatar_url": "mxc://example.org/cat"}}),
+            Some("cat"),
+        ),
+        (json!({"@sender:example.org": {"avatar_url": null}}), None),
+        (
+            json!({"@sender:example.org": {"avatar_url": {
+                "url": "mxc://example.org/secret", "v": "v2", "iv": "iv",
+                "hashes": {"sha256": "hash"}, "key": {"k": "key"},
+            }}}),
+            Some("face"),
+        ),
+    ] {
+        fixture
+            .server
+            .mock_sync()
+            .ok_and_run(client, |builder| {
+                builder.add_global_account_data(
+                    Raw::new(&json!({"type": "m.profile_overrides", "content": content}))
+                        .unwrap()
+                        .cast_unchecked::<ruma::events::AnyGlobalAccountDataEvent>(),
+                );
+            })
+            .await;
+        let session = session(&fixture).await;
+
+        let media = session
+            .media(
+                Some("@sender:example.org"),
+                None,
+                Some("mxc://example.org/face"),
+                None,
+                soon(),
+            )
+            .await;
+
+        assert_eq!(
+            media.sender.map(|path| std::fs::read(path).unwrap()),
+            expected.map(|name| thumbnails[name].clone())
+        );
+        assert_eq!(
+            media.sender_avatar_issue,
+            expected.is_none().then_some("no_url")
+        );
+        drop(session);
+    }
+    remove_data_dir(&fixture.data_dir).await;
+}
+
+#[tokio::test]
+async fn slow_room_and_message_pictures_keep_the_sender_avatar_and_room_name() {
+    use wiremock::{
+        Mock, ResponseTemplate,
+        matchers::{method, path},
+    };
+
+    let fixture = ColdFixture::new("slow-room-avatar", media_room(None), None).await;
+    for (media, delay) in [("face", 0), ("me", 0), ("lounge", 30), ("cat", 30)] {
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/_matrix/client/v1/media/thumbnail/example.org/{media}"
+            )))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(b"\x89PNG\r\n\x1a\n".as_slice())
+                    .set_delay(std::time::Duration::from_secs(delay)),
+            )
+            .mount(fixture.server.server())
+            .await;
+    }
+    let session = session(&fixture).await;
+
+    let content = json!({"msgtype": "m.image", "body": "cat.png", "url": "mxc://example.org/cat"});
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+
+    let media = tokio::time::timeout_at(
+        deadline,
+        session.media(
+            Some("@sender:example.org"),
+            None,
+            None,
+            Some(&content),
+            deadline,
+        ),
+    )
+    .await
+    .expect("the downloads must give up before the caller's deadline");
+
+    assert!(media.sender.is_some());
+    assert!(media.sender_avatar_issue.is_none());
+    assert!(media.room.is_none());
+    assert!(media.image.is_none());
+    assert!(media.room_name.is_some());
+
+    drop(session);
+    remove_data_dir(&fixture.data_dir).await;
+}
+
+#[tokio::test]
+async fn a_spent_push_budget_skips_the_downloads() {
+    use wiremock::{
+        Mock, ResponseTemplate,
+        matchers::{method, path},
+    };
+
+    let fixture = ColdFixture::new("spent-budget", media_room(None), None).await;
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/v1/media/thumbnail/example.org/face"))
+        .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(30)))
+        .mount(fixture.server.server())
+        .await;
+    let session = session(&fixture).await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
+
+    let media = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        session.media(Some("@sender:example.org"), None, None, None, deadline),
+    )
+    .await
+    .expect("time spent before the media step counts against it");
+
+    assert!(media.sender.is_none());
+    assert_eq!(media.sender_avatar_issue, Some("timeout"));
+
+    drop(session);
+    remove_data_dir(&fixture.data_dir).await;
+}
+
+#[tokio::test]
+async fn a_missing_sender_avatar_says_why() {
+    use wiremock::{
+        Mock, ResponseTemplate,
+        matchers::{method, path},
+    };
+
+    let fixture = ColdFixture::new("avatar-issue", media_room(None), None).await;
+    mount_thumbnails(&fixture, 0..).await;
+    for (media, response) in [
+        ("broken", ResponseTemplate::new(500)),
+        (
+            "text",
+            ResponseTemplate::new(200).set_body_string("not a picture"),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/_matrix/client/v1/media/thumbnail/example.org/{media}"
+            )))
+            .respond_with(response)
+            .mount(fixture.server.server())
+            .await;
+    }
+    let session = session(&fixture).await;
+
+    for (avatar, issue) in [
+        (None, "no_url"),
+        (Some("mxc://example.org/broken"), "fetch_failed"),
+        (Some("mxc://example.org/text"), "not_an_image"),
+    ] {
+        let media = session
+            .media(
+                Some("@ghost:example.org"),
+                Some("Ghost"),
+                avatar,
+                None,
+                soon(),
+            )
+            .await;
+        assert!(media.sender.is_none());
+        assert_eq!(media.sender_avatar_issue, Some(issue));
+        assert_eq!(
+            serde_json::to_value(&media).unwrap()["sender_avatar_issue"],
+            issue
+        );
+    }
+
+    drop(session);
+    remove_data_dir(&fixture.data_dir).await;
+}
+
+fn soon() -> tokio::time::Instant {
+    tokio::time::Instant::now() + std::time::Duration::from_secs(5)
 }
 
 async fn session(fixture: &ColdFixture) -> super::PushSession {
@@ -1779,7 +2101,7 @@ async fn push_sender_names_follow_plain_and_sealed_profile_overrides() {
                 COLD_ROOM,
                 Some("@sender:example.org"),
                 Some("Payload"),
-                None,
+                None
             )
             .await
             .sender_name,
@@ -1834,7 +2156,8 @@ async fn a_notification_reply_sends_the_text_then_reads_the_main_timeline() {
                 ),
                 (
                     "fi.mau.msc4461.per_message_profiles.v3",
-                    json!({"profiles": [{"id": "kris", "displayname": "Kris"}]}),
+                    json!({"profiles": [{"id": "kris", "displayname": "Kris",
+                        "avatar_url": "mxc://example.org/face"}]}),
                 ),
             ] {
                 wiremock::Mock::given(wiremock::matchers::method("GET"))
@@ -1849,6 +2172,7 @@ async fn a_notification_reply_sends_the_text_then_reads_the_main_timeline() {
             expected[crate::personas::PER_MESSAGE_PROFILE] =
                 json!({"id": "kris", "displayname": "Kris"});
         }
+        let thumbnails = mount_thumbnails(&fixture, 0..=1).await;
         mount_notified_event(&fixture, None).await;
         fixture
             .server
@@ -1888,15 +2212,22 @@ async fn a_notification_reply_sends_the_text_then_reads_the_main_timeline() {
             .mount()
             .await;
 
-        assert_eq!(
-            session(&fixture)
-                .await
-                .reply("on my way", "reply-1", "$notified", false)
-                .await
-                .as_deref(),
-            Some("on my way"),
-            "selected={selected}"
+        let sent = session(&fixture)
+            .await
+            .reply("on my way", "reply-1", "$notified", false)
+            .await
+            .unwrap();
+        assert_eq!(sent.text, "on my way", "selected={selected}");
+        let profile = sent.profile.map(|profile| {
+            let avatar = std::fs::read(profile.avatar.unwrap()).unwrap();
+            (profile.id, profile.name, avatar)
+        });
+        let expected = (
+            "kris".to_owned(),
+            "Kris".to_owned(),
+            thumbnails["face"].clone(),
         );
+        assert_eq!(profile, selected.then_some(expected), "selected={selected}");
 
         remove_data_dir(&fixture.data_dir).await;
     }
@@ -2011,29 +2342,49 @@ async fn saved_refresh_token(store: &FileSessionStore, store_dir: &std::path::Pa
             &account.session.credentials.device_id(),
         )
         .unwrap()
-        .unwrap_or_else(|| account.session.credentials.tokens())
+        .unwrap_or_else(|_| account.session.credentials.tokens())
         .refresh_token
         .unwrap()
 }
 
-async fn mount_oauth_refresh(server: &MatrixMockServer, expected: u64, delay: std::time::Duration) {
+/// Notifies once the token request reaches the server.
+struct Refresh(
+    std::sync::Arc<tokio::sync::Notify>,
+    wiremock::ResponseTemplate,
+);
+
+impl wiremock::Respond for Refresh {
+    fn respond(&self, _: &wiremock::Request) -> wiremock::ResponseTemplate {
+        self.0.notify_one();
+        self.1.clone()
+    }
+}
+
+async fn mount_oauth_refresh(
+    server: &MatrixMockServer,
+    expected: u64,
+    delay: std::time::Duration,
+) -> std::sync::Arc<tokio::sync::Notify> {
     use wiremock::{
         Mock, ResponseTemplate,
         matchers::{method, path},
     };
 
     server.oauth().mock_server_metadata().ok().mount().await;
+    let requested = std::sync::Arc::new(tokio::sync::Notify::new());
     Mock::given(method("POST"))
         .and(path("/oauth2/token"))
-        .respond_with(
+        .respond_with(Refresh(
+            requested.clone(),
             ResponseTemplate::new(200)
                 .set_body_json(json!({"access_token": "new-access", "expires_in": 300,
                     "refresh_token": "new-refresh", "token_type": "Bearer"}))
                 .set_delay(delay),
-        )
+        ))
         .expect(expected)
         .mount(server.server())
         .await;
+    requested
 }
 
 async fn mount_whoami(server: &MatrixMockServer) {
@@ -2130,7 +2481,7 @@ async fn a_cold_push_cut_short_still_saves_the_rotated_tokens() {
     server.mock_versions().ok().mount().await;
     let (_data_dir, store_dir, store) =
         seeded_cold_store(&oauth_session(&server), "cold-push-cut-short").await;
-    mount_oauth_refresh(&server, 1, std::time::Duration::from_millis(1500)).await;
+    let requested = mount_oauth_refresh(&server, 1, std::time::Duration::from_millis(500)).await;
     mount_whoami(&server).await;
 
     let cold_dir = store_dir.clone();
@@ -2139,16 +2490,18 @@ async fn a_cold_push_cut_short_still_saves_the_rotated_tokens() {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(super::settle_refreshes(tokio::time::timeout(
-                std::time::Duration::from_millis(500),
-                async {
-                    let client = restore_push_client(&cold_dir, &OAUTH_USER, &OAUTH_DEVICE)
-                        .await
-                        .unwrap();
-                    let _ = client.retry(|| client.whoami()).await;
-                },
-            )))
-            .unwrap_err();
+            .block_on(super::settle_refreshes(async {
+                // The push ends while its refresh is still on the wire.
+                tokio::select! {
+                    () = requested.notified() => {}
+                    () = async {
+                        let client = restore_push_client(&cold_dir, &OAUTH_USER, &OAUTH_DEVICE)
+                            .await
+                            .unwrap();
+                        let _ = client.retry(|| client.whoami()).await;
+                    } => panic!("the push finished before its refresh"),
+                }
+            }));
     })
     .await
     .unwrap();
@@ -2263,11 +2616,7 @@ impl SharedLogin {
     }
 
     async fn app_client(&self) -> matrix_sdk::Client {
-        let lease = crate::session::store_lease(&self.account.store_id).await;
-        self.core
-            .saved_account_client(&self.account, &lease)
-            .await
-            .unwrap()
+        self.core.open_saved_account(&self.account).await.unwrap()
     }
 
     async fn push_client(&self) -> super::PushClient {
@@ -2465,6 +2814,7 @@ fn only_mentions_and_direct_messages_want_a_banner() {
         sender_name: None,
         sender_avatar_url: None,
         body: "hi".to_owned(),
+        emotes: Vec::new(),
         mention,
         noisy: None,
     };
@@ -2473,4 +2823,427 @@ fn only_mentions_and_direct_messages_want_a_banner() {
     assert!(view(true, false, true).wants_banner());
     assert!(!view(true, false, false).wants_banner());
     assert!(!view(false, true, true).wants_banner());
+}
+
+const SLIDING_SYNC_PATH: &str = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync";
+const SYNCED: &str = "$synced";
+
+/// The push sync's connection answers with `response`; every other connection with nothing.
+async fn mount_push_sync(server: &MatrixMockServer, response: wiremock::ResponseTemplate) {
+    use wiremock::matchers::{body_partial_json, method, path, query_param};
+    wiremock::Mock::given(method("POST"))
+        .and(path(SLIDING_SYNC_PATH))
+        .and(body_partial_json(json!({"conn_id": "push-sync"})))
+        // A push must not report the user online.
+        .and(query_param("set_presence", "offline"))
+        .respond_with(response)
+        .with_priority(2)
+        .mount(server.server())
+        .await;
+    wiremock::Mock::given(method("POST"))
+        .and(path(SLIDING_SYNC_PATH))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({"pos": "0"})))
+        .mount(server.server())
+        .await;
+}
+
+fn synced_room(timeline: &serde_json::Value) -> wiremock::ResponseTemplate {
+    wiremock::ResponseTemplate::new(200).set_body_json(json!({
+        "pos": "1",
+        "rooms": {COLD_ROOM: {"initial": true, "timeline": timeline}}
+    }))
+}
+
+fn pushed_event() -> serde_json::Value {
+    json!([{
+        "type": "m.room.message", "event_id": SYNCED, "sender": "@bob:example.org",
+        "origin_server_ts": 1, "content": {"msgtype": "m.text", "body": "hello"}
+    }])
+}
+
+fn deadline_in(seconds: u64) -> tokio::time::Instant {
+    tokio::time::Instant::now() + std::time::Duration::from_secs(seconds)
+}
+
+async fn push_sync(
+    store_dir: &std::path::Path,
+    user_id: &str,
+    device_id: &str,
+    event_id: Option<&str>,
+    deadline: tokio::time::Instant,
+) -> bool {
+    let room_id = ruma::RoomId::parse(COLD_ROOM).unwrap();
+    let event_id = event_id.map(|id| EventId::parse(id).unwrap());
+    super::cold::sync_room(
+        store_dir,
+        user_id,
+        device_id,
+        &room_id,
+        event_id.as_deref(),
+        deadline,
+    )
+    .await
+}
+
+async fn app_finds(account: &crate::session::PersistedAccount, event_id: &EventId) -> bool {
+    let client = crate::session::restore_client(&account.store_id, &account.session, true)
+        .await
+        .unwrap();
+    crate::session::restore_credentials(&client, &account.session)
+        .await
+        .unwrap();
+    let room_id = ruma::RoomId::parse(COLD_ROOM).unwrap();
+    let (room, _drop) = client.event_cache().unwrap().room(&room_id).await.unwrap();
+    room.find_event(event_id).await.unwrap().is_some()
+}
+
+fn stalled() -> wiremock::ResponseTemplate {
+    wiremock::ResponseTemplate::new(200)
+        .set_body_json(json!({"pos": "1"}))
+        .set_delay(std::time::Duration::from_secs(60))
+}
+
+/// Resolves once the push sync holds the store.
+async fn store_taken(store_id: &str) {
+    while tokio::time::timeout(
+        std::time::Duration::from_millis(10),
+        crate::session::store_lease(store_id),
+    )
+    .await
+    .is_ok()
+    {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test]
+async fn a_cold_push_sync_leaves_the_pushed_event_in_the_event_cache_without_the_room_list() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let server = MatrixMockServer::new().await;
+    server.mock_versions().ok().mount().await;
+    let account = saved_login(&server, data_dir.path()).await;
+    mount_push_sync(&server, synced_room(&pushed_event())).await;
+
+    let completed = push_sync(
+        &cold_push_store_dir(data_dir.path()),
+        "@alice:example.org",
+        "A",
+        Some(SYNCED),
+        deadline_in(20),
+    )
+    .await;
+
+    assert!(completed);
+    for request in server.server().received_requests().await.unwrap() {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
+        if body["conn_id"] == "push-sync" {
+            assert!(
+                body["lists"]
+                    .as_object()
+                    .is_none_or(serde_json::Map::is_empty),
+                "only the pushed room is synced: {body}"
+            );
+        }
+    }
+    assert!(app_finds(&account, event_id!("$synced")).await);
+}
+
+#[tokio::test]
+async fn an_update_without_the_pushed_event_does_not_complete_a_push_sync() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let server = MatrixMockServer::new().await;
+    server.mock_versions().ok().mount().await;
+    let account = saved_login(&server, data_dir.path()).await;
+    // Another message and a receipt for it, but not the pushed event.
+    let receipt_only = wiremock::ResponseTemplate::new(200).set_body_json(json!({
+        "pos": "1",
+        "rooms": {COLD_ROOM: {"initial": true, "timeline": [{
+            "type": "m.room.message", "event_id": "$other", "sender": "@bob:example.org",
+            "origin_server_ts": 1, "content": {"msgtype": "m.text", "body": "earlier"}
+        }]}},
+        "extensions": {"receipts": {"rooms": {COLD_ROOM: {"type": "m.receipt", "content": {
+            "$other": {"m.read": {"@bob:example.org": {"ts": 1}}}
+        }}}}}
+    }));
+    mount_push_sync(&server, receipt_only).await;
+
+    let completed = push_sync(
+        &cold_push_store_dir(data_dir.path()),
+        "@alice:example.org",
+        "A",
+        Some(SYNCED),
+        deadline_in(6),
+    )
+    .await;
+
+    assert!(!completed);
+    assert!(app_finds(&account, event_id!("$other")).await);
+}
+
+#[tokio::test]
+async fn a_push_without_an_event_id_completes_on_the_rooms_first_timeline_update() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let server = MatrixMockServer::new().await;
+    server.mock_versions().ok().mount().await;
+    saved_login(&server, data_dir.path()).await;
+    mount_push_sync(&server, synced_room(&pushed_event())).await;
+
+    assert!(
+        push_sync(
+            &cold_push_store_dir(data_dir.path()),
+            "@alice:example.org",
+            "A",
+            None,
+            deadline_in(20),
+        )
+        .await
+    );
+}
+
+#[tokio::test]
+async fn a_push_sync_stops_and_frees_the_store_by_its_deadline() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let server = MatrixMockServer::new().await;
+    server.mock_versions().ok().mount().await;
+    let account = saved_login(&server, data_dir.path()).await;
+    mount_push_sync(&server, stalled()).await;
+    let deadline = deadline_in(8);
+
+    let completed = push_sync(
+        &cold_push_store_dir(data_dir.path()),
+        "@alice:example.org",
+        "A",
+        Some(SYNCED),
+        deadline,
+    )
+    .await;
+
+    assert!(!completed);
+    assert!(tokio::time::Instant::now() <= deadline + std::time::Duration::from_millis(500));
+    tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        crate::session::store_lease(&account.store_id),
+    )
+    .await
+    .expect("nothing holds the store once the sync returned");
+}
+
+#[tokio::test]
+async fn a_core_without_the_pushed_login_syncs_it_on_the_client_it_lends() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let server = MatrixMockServer::new().await;
+    server.mock_versions().ok().mount().await;
+    saved_login(&server, data_dir.path()).await;
+    mount_push_sync(&server, synced_room(&pushed_event())).await;
+    let core = core_of(data_dir.path());
+    core.update_app_active(false).await;
+
+    let completed = push_sync(
+        &cold_push_store_dir(data_dir.path()),
+        "@alice:example.org",
+        "A",
+        Some(SYNCED),
+        deadline_in(20),
+    )
+    .await;
+
+    assert!(completed);
+}
+
+#[tokio::test]
+async fn a_starting_core_ends_a_cold_push_sync_and_finds_the_store_free() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let server = MatrixMockServer::new().await;
+    server.mock_versions().ok().mount().await;
+    let account = saved_login(&server, data_dir.path()).await;
+    mount_push_sync(&server, stalled()).await;
+    let store_dir = cold_push_store_dir(data_dir.path());
+    let sync = tokio::spawn({
+        let store_dir = store_dir.clone();
+        async move {
+            push_sync(
+                &store_dir,
+                "@alice:example.org",
+                "A",
+                Some(SYNCED),
+                deadline_in(20),
+            )
+            .await
+        }
+    });
+    store_taken(&account.store_id).await;
+
+    let _core = core_of(data_dir.path());
+
+    tokio::time::timeout(
+        crate::push_sync::STOP_WAIT + std::time::Duration::from_secs(1),
+        crate::session::store_lease(&account.store_id),
+    )
+    .await
+    .expect("the push sync gives the store up within its stop wait");
+    assert!(!sync.await.unwrap(), "an ended sync does not count");
+}
+
+#[tokio::test]
+async fn a_push_arriving_during_a_cold_push_sync_ends_it() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let server = MatrixMockServer::new().await;
+    server.mock_versions().ok().mount().await;
+    let account = saved_login(&server, data_dir.path()).await;
+    mount_push_sync(&server, stalled()).await;
+    let store_dir = cold_push_store_dir(data_dir.path());
+    let sync = tokio::spawn({
+        let store_dir = store_dir.clone();
+        async move {
+            push_sync(
+                &store_dir,
+                "@alice:example.org",
+                "A",
+                Some(SYNCED),
+                deadline_in(20),
+            )
+            .await
+        }
+    });
+    store_taken(&account.store_id).await;
+
+    let host = tokio::time::timeout(
+        crate::push_sync::STOP_WAIT + std::time::Duration::from_secs(1),
+        cold_host(&store_dir, "@alice:example.org", "A"),
+    )
+    .await
+    .expect("the push gets its turn without waiting out the sync");
+    assert!(matches!(host.as_deref(), Some(PushHost::Own(_))));
+    drop(host);
+    assert!(!sync.await.unwrap());
+}
+
+#[tokio::test]
+async fn a_cold_push_sync_saves_the_tokens_it_refreshes() {
+    use wiremock::matchers::{header, method, path};
+
+    let server = MatrixMockServer::new().await;
+    server.mock_versions().ok().mount().await;
+    let (_data_dir, store_dir, store) =
+        seeded_cold_store(&oauth_session(&server), "cold-push-sync-refresh").await;
+    mount_oauth_refresh(&server, 1, std::time::Duration::ZERO).await;
+    wiremock::Mock::given(method("POST"))
+        .and(path(SLIDING_SYNC_PATH))
+        .and(header("authorization", "Bearer prev-access-token"))
+        .respond_with(wiremock::ResponseTemplate::new(401).set_body_json(json!({
+            "errcode": "M_UNKNOWN_TOKEN", "error": "expired"
+        })))
+        .with_priority(1)
+        .mount(server.server())
+        .await;
+    mount_push_sync(&server, synced_room(&pushed_event())).await;
+
+    let completed = push_sync(
+        &store_dir,
+        &OAUTH_USER,
+        &OAUTH_DEVICE,
+        Some(SYNCED),
+        deadline_in(20),
+    )
+    .await;
+
+    assert!(completed);
+    assert_eq!(saved_refresh_token(&store, &store_dir).await, "new-refresh");
+}
+
+#[tokio::test]
+async fn an_expired_push_sync_connection_is_reset_so_later_pushes_still_sync() {
+    use wiremock::matchers::{
+        body_partial_json, method, path, query_param, query_param_is_missing,
+    };
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let server = MatrixMockServer::new().await;
+    server.mock_versions().ok().mount().await;
+    let account = saved_login(&server, data_dir.path()).await;
+    mount_push_sync(&server, synced_room(&pushed_event())).await;
+    let store_dir = cold_push_store_dir(data_dir.path());
+    assert!(
+        push_sync(
+            &store_dir,
+            "@alice:example.org",
+            "A",
+            Some(SYNCED),
+            deadline_in(20)
+        )
+        .await
+    );
+
+    // The server forgets the connection whose position the first sync saved.
+    wiremock::Mock::given(method("POST"))
+        .and(path(SLIDING_SYNC_PATH))
+        .and(body_partial_json(json!({"conn_id": "push-sync"})))
+        .and(query_param("pos", "1"))
+        .respond_with(wiremock::ResponseTemplate::new(400).set_body_json(json!({
+            "errcode": "M_UNKNOWN_POS", "error": "unknown position"
+        })))
+        .with_priority(1)
+        .mount(server.server())
+        .await;
+    wiremock::Mock::given(method("POST"))
+        .and(path(SLIDING_SYNC_PATH))
+        .and(body_partial_json(json!({"conn_id": "push-sync"})))
+        .and(query_param_is_missing("pos"))
+        .respond_with(synced_room(&json!([{
+            "type": "m.room.message", "event_id": "$later", "sender": "@bob:example.org",
+            "origin_server_ts": 2, "content": {"msgtype": "m.text", "body": "later"}
+        }])))
+        .with_priority(1)
+        .mount(server.server())
+        .await;
+
+    assert!(
+        push_sync(
+            &store_dir,
+            "@alice:example.org",
+            "A",
+            Some("$later"),
+            deadline_in(20)
+        )
+        .await,
+        "the sync starts a new connection"
+    );
+    assert!(app_finds(&account, event_id!("$later")).await);
+}
+
+#[tokio::test]
+async fn a_job_waiting_for_the_lent_client_ends_its_push_sync() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let server = MatrixMockServer::new().await;
+    server.mock_versions().ok().mount().await;
+    let account = saved_login(&server, data_dir.path()).await;
+    mount_push_sync(&server, stalled()).await;
+    let core = core_of(data_dir.path());
+    core.update_app_active(false).await;
+    let store_dir = cold_push_store_dir(data_dir.path());
+    let sync = tokio::spawn(async move {
+        push_sync(
+            &store_dir,
+            "@alice:example.org",
+            "A",
+            Some(SYNCED),
+            deadline_in(20),
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !core.clients.is_lent(&account.account_id) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the push sync borrows the core's client");
+
+    tokio::time::timeout(
+        crate::push_sync::STOP_WAIT + std::time::Duration::from_secs(1),
+        core.clients.wait_until_returned(&account.account_id),
+    )
+    .await
+    .expect("the push sync hands the client back within its stop wait");
+    assert!(!sync.await.unwrap());
 }

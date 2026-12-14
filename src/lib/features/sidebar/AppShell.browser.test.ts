@@ -31,6 +31,7 @@ beforeEach(() => {
     crashed: null,
     deviceList: [],
     localNetworkBlocked: null,
+    localNetworkOffer: null,
     verification: null,
   });
   visit('/inbox');
@@ -72,6 +73,39 @@ test('phone landscape keeps compact navigation and clears the safe areas', async
   expect(inboxBox.height).toBeGreaterThanOrEqual(44);
   expect(inboxBox.bottom).toBeLessThanOrEqual(369);
   await expectNoA11yViolations(screen.container, { disableRules: ICONS_HIDDEN_BY_LAYOUT });
+});
+
+test('phone scrolling the page into view behind the open list cannot shift the drawer', async () => {
+  await page.viewport(412, 915);
+  visit('/direct');
+  const screen = await render(Harness, { core: shellCore });
+
+  await expect.poll(() => matchesAppLayout()).toBe(false);
+  await expect
+    .element(screen.getByRole('button', { name: 'Show conversation' }))
+    .toHaveAttribute('aria-pressed', 'true');
+  screen
+    .getByRole('button', { name: 'Page content' })
+    .element()
+    .scrollIntoView({ block: 'nearest' });
+  await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+
+  expect(document.querySelector('.drawer-viewport')?.scrollLeft).toBe(0);
+});
+
+test('tablet landscape keeps the sidebar tools above the bottom safe area', async () => {
+  await page.viewport(960, 600);
+  document.documentElement.style.setProperty('--safe-area-inset-bottom', '48px');
+  const screen = await render(Harness, { core: shellCore });
+
+  await expect.poll(() => matchesAppLayout()).toBe(true);
+  await expect.element(screen.getByRole('link', { name: 'Inbox' })).toBeVisible();
+  const tools = document.querySelectorAll('.desktop-tools :is(a, button)');
+  expect(tools.length).toBeGreaterThan(0);
+  for (const tool of tools) {
+    expect(tool.getBoundingClientRect().bottom).toBeLessThanOrEqual(552);
+  }
+  expect(document.querySelector('.desktop-tools')?.getBoundingClientRect().bottom).toBe(600);
 });
 
 test('tablet shows fixed desktop navigation with room for the drawer', async () => {

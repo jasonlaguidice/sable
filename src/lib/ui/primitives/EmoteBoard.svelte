@@ -22,6 +22,7 @@
   import TextInput from '#lib/ui/primitives/TextInput.svelte';
   import Tooltip from '#lib/ui/primitives/Tooltip.svelte';
   import { emojiGroupIcons, type BoardTab } from '#lib/ui/primitives/emote-board.js';
+  import { isComposingKey } from '#lib/ui/shortcuts/binding.js';
   import ClockCounterClockwiseIcon from 'phosphor-svelte/lib/ClockCounterClockwiseIcon';
   import {
     writeBoardSize,
@@ -31,10 +32,16 @@
   import { flushSync, tick, untrack } from 'svelte';
   import { VirtualWindow } from '#lib/ui/virtual-window.svelte.js';
 
-  import { emojiGroups, searchReactionEmoji, shortcodeFor } from '#lib/emoji/emoji.js';
-  import { RecentReactions } from '#lib/emoji/recents.svelte.js';
+  import {
+    emojiForShortcode,
+    emojiGroups,
+    searchReactionEmoji,
+    shortcodeFor,
+    shortcodeSearchKey,
+  } from '#lib/emoji/emoji.js';
+  import { useRecentReactions } from '#lib/emoji/recents.svelte.js';
   import { emoteRecents } from '#lib/model/model.js';
-  import { readRecentStickers, rememberSticker } from '#lib/emoji/recent-packs.svelte.js';
+  import { useStickerHistory } from '#lib/emoji/sticker-history.svelte.js';
 
   interface Props {
     roomId: string;
@@ -70,7 +77,8 @@
     onPickGif,
   }: Props = $props();
   const core = useCoreClient();
-  const history = new RecentReactions(core);
+  const history = useRecentReactions(core);
+  const stickerHistory = useStickerHistory(core);
 
   type PickerRow =
     | { id: string; kind: 'lead' }
@@ -96,7 +104,7 @@
   let packs = $state.raw<ImagePackView[]>([]);
   let loading = $state(true);
   let failed = $state(false);
-  let recent = $derived(tab === 'sticker' ? readRecentStickers() : []);
+  let recent = $derived(tab === 'sticker' ? stickerHistory.current : []);
   let preview = $state.raw<{ image: PackImageView; pack: ImagePackView } | null>(null);
   let activeCell = $state.raw<{ section: string; index: number }>({ section: '', index: 0 });
   let gridWidth = $state(0);
@@ -162,14 +170,14 @@
   let sections = $derived.by(() => {
     if (gifTab) return [];
     const usage = tab as ImageUsageView;
-    const needle = query.trim().toLowerCase();
+    const needle = shortcodeSearchKey(query.trim());
     return packs
       .map((pack) => ({
         pack,
         images: pack.images.filter(
           (image) =>
             image.usage.includes(usage) &&
-            (needle === '' || image.shortcode.toLowerCase().includes(needle))
+            (needle === '' || shortcodeSearchKey(image.shortcode).includes(needle))
         ),
       }))
       .filter((section) => section.images.length > 0);
@@ -355,29 +363,46 @@
     return { row, col: chosen.key === boardKey ? Math.min(chosen.col, length - 1) : 0 };
   });
 
+  let exactMatch = $derived.by(() => {
+    if (!showFreeText) return undefined;
+    const shortcode = query.trim().replace(/^:|:$/g, '').toLowerCase();
+    const image = matchedImages.find(
+      (match) => match.image.shortcode.toLowerCase() === shortcode
+    )?.image;
+    const source = image?.url ?? emojiForShortcode(shortcode);
+    if (source === null) return undefined;
+    for (const [row, items] of navRows.entries()) {
+      const col = rowCells(items).findIndex((cell) => (cell.image?.url ?? cell.emoji) === source);
+      if (col >= 0) return { row, col };
+    }
+    return undefined;
+  });
+  let enterAt = $derived(showFreeText && chosen.key !== boardKey ? exactMatch : selection);
+
   function rowCells(row: Extract<PickerRow, { kind: 'cells' | 'images' }>): Cell[] {
     return row.kind === 'cells' ? row.cells : row.images.map((image): Cell => ({ image }));
   }
 
-  function selectedCell(): Cell | undefined {
-    const row = navRows[selection.row];
-    return row ? rowCells(row)[selection.col] : undefined;
+  function enterCell(): Cell | undefined {
+    const at = enterAt;
+    const row = at && navRows[at.row];
+    return row ? rowCells(row)[at.col] : undefined;
   }
 
   let enterTarget = $derived.by(() => {
     if (!showFreeText || !searchFocused) return '';
-    const cell = chosen.key === boardKey ? selectedCell() : undefined;
+    const cell = enterCell();
     return cell ? cellLabel(cell) : i18n.t('composer.reactWithText', { text: query.trim() });
   });
 
   function isSelected(id: string, column: number): boolean {
-    if (showFreeText && chosen.key !== boardKey) return false;
-    return searchFocused && selection.row === navIndex.get(id) && selection.col === column;
+    const at = enterAt;
+    return searchFocused && at !== undefined && at.row === navIndex.get(id) && at.col === column;
   }
 
   function moveSelection(key: string): boolean {
     if (navRows.length === 0) return false;
-    let { row, col } = selection;
+    let { row, col } = enterAt ?? selection;
     const lengthOf = (index: number): number => rowCells(navRows[index]).length;
     if (key === 'ArrowLeft') {
       if (col > 0) col -= 1;
@@ -542,7 +567,7 @@
   }
 
   function searchKeydown(event: KeyboardEvent): void {
-    if (gifTab) return;
+    if (gifTab || isComposingKey(event)) return;
     if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) {
       if (event.key === 'Enter') submitQuery(event);
       return;
@@ -551,13 +576,12 @@
       event.preventDefault();
       return;
     }
-    submitQuery(event);
+    if (event.key === 'Enter') submitQuery(event);
   }
 
   /** A reaction key is any string, so an unmatched query is still a valid one. */
   function submitQuery(event: KeyboardEvent): void {
-    if (event.key !== 'Enter') return;
-    const cell = showFreeText && chosen.key !== boardKey ? undefined : selectedCell();
+    const cell = enterCell();
     if (cell) {
       event.preventDefault();
       if (event.shiftKey) {
@@ -593,7 +617,7 @@
   function pick(image: PackImageView, keepOpen: boolean): void {
     keepPickFocus(keepOpen, image.url);
     if (!reactions) {
-      if (tab === 'sticker') rememberSticker(image.url);
+      if (tab === 'sticker') stickerHistory.remember(image.url);
       else rememberEmoji(image.url);
     }
     onPick(image, tab as ImageUsageView, keepOpen);
@@ -955,11 +979,13 @@
     display: flex;
     flex-direction: column;
     height: min(28rem, 60dvh);
+    max-height: calc(var(--bits-floating-available-height, 100dvh) - 2 * var(--border-width));
     width: min(27rem, calc(100vw - 2rem));
   }
 
   .board.sheet {
     height: min(36rem, calc(100dvh - var(--keyboard-overlap) - 7rem));
+    min-height: 0;
     width: 100%;
   }
 

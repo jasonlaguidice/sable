@@ -5,12 +5,12 @@ use matrix_sdk::ruma::OwnedRoomId;
 use matrix_sdk::ruma::api::federation::discovery::get_server_version;
 use serde::{Deserialize, Serialize};
 
-use super::Handler;
+use super::{Handler, SessionHandler};
 use crate::protocol::{
-    HomeserverSoftwareView, OAuthMetadataView, OpenIdTokenView, RpcError, SessionInfo, SyncStatus,
-    TermsPolicyView,
+    HomeserverSoftwareView, OAuthMetadataView, OpenIdTokenView, RpcError, ServerSupportView,
+    SessionInfo, SyncStatus, TermsPolicyView,
 };
-use crate::{Core, ResultExt};
+use crate::{Core, ResultExt, SignedIn};
 
 domain! {
     restore,
@@ -25,7 +25,9 @@ domain! {
     access_token,
     open_id_token,
     sync_status,
+    retry_sync,
     server_features,
+    server_support,
     delayed_events_supported,
     qr_grant_supported,
     set_search_options,
@@ -36,6 +38,8 @@ domain! {
     integration_manager_terms,
     accept_integration_manager_terms,
     known_rooms,
+    network_proxy,
+    set_network_proxy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -142,16 +146,16 @@ pub struct HomeserverInfoOk {
     pub server: Option<HomeserverSoftwareView>,
 }
 
-impl Handler for HomeserverInfoParams {
+impl SessionHandler for HomeserverInfoParams {
     type Ok = HomeserverInfoOk;
 
-    async fn run(self, core: &Arc<Core>) -> Result<HomeserverInfoOk, RpcError> {
-        let client = core.client().await?;
+    async fn run(self, session: &SignedIn) -> Result<HomeserverInfoOk, RpcError> {
+        let client = session.client();
         let server = match client.send(get_server_version::v1::Request::new()).await {
             Ok(response) => response.server.map(software_view),
             Err(error) => {
                 tracing::debug!(%error, "the homeserver did not report its version");
-                delegated_server_software(&client).await
+                delegated_server_software(client).await
             }
         };
 
@@ -186,6 +190,7 @@ async fn delegated_server_software(client: &matrix_sdk::Client) -> Option<Homese
     ) -> Option<T> {
         let response = client
             .http_client()
+            .raw()
             .get(url)
             .send()
             .await
@@ -238,17 +243,16 @@ pub struct RequestOpenIdTokenOk {
     pub expires_in: u32,
 }
 
-impl Handler for RequestOpenIdTokenParams {
+impl SessionHandler for RequestOpenIdTokenParams {
     type Ok = RequestOpenIdTokenOk;
 
-    async fn run(self, core: &Arc<Core>) -> Result<RequestOpenIdTokenOk, RpcError> {
-        let response = core
+    async fn run(self, session: &SignedIn) -> Result<RequestOpenIdTokenOk, RpcError> {
+        let response = session
             .client()
-            .await?
             .account()
             .request_openid_token()
             .await
-            .or_failed(core, "request_openid_token")?;
+            .or_failed(session.core(), "request_openid_token")?;
 
         Ok(RequestOpenIdTokenOk {
             access_token: response.access_token,
@@ -265,8 +269,11 @@ pub struct AccessTokenParams {}
 impl Handler for AccessTokenParams {
     type Ok = Option<String>;
 
-    async fn run(self, core: &Arc<Core>) -> Result<Option<String>, RpcError> {
-        Ok(core.client().await?.access_token())
+    fn run(self, core: &Arc<Core>) -> impl Future<Output = Result<Option<String>, RpcError>> {
+        std::future::ready(
+            core.signed_in()
+                .map(|session| session.client().access_token()),
+        )
     }
 }
 
@@ -274,11 +281,11 @@ impl Handler for AccessTokenParams {
 #[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
 pub struct OpenIdTokenParams {}
 
-impl Handler for OpenIdTokenParams {
+impl SessionHandler for OpenIdTokenParams {
     type Ok = OpenIdTokenView;
 
-    async fn run(self, core: &Arc<Core>) -> Result<OpenIdTokenView, RpcError> {
-        core.openid_token().await
+    async fn run(self, session: &SignedIn) -> Result<OpenIdTokenView, RpcError> {
+        session.openid_token().await
     }
 }
 
@@ -289,10 +296,26 @@ pub struct SyncStatusParams {}
 impl Handler for SyncStatusParams {
     type Ok = SyncStatus;
 
-    async fn run(self, core: &Arc<Core>) -> Result<SyncStatus, RpcError> {
-        Ok(crate::watchers::sync_status(
-            core.sync_service().await?.state().get(),
-        ))
+    fn run(self, core: &Arc<Core>) -> impl Future<Output = Result<SyncStatus, RpcError>> {
+        std::future::ready(
+            core.signed_in()
+                .map(|session| core.shown_sync_status(session.sync_service().state().get())),
+        )
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
+pub struct RetrySyncParams {}
+
+impl SessionHandler for RetrySyncParams {
+    type Ok = ();
+
+    async fn run(self, session: &SignedIn) -> Result<(), RpcError> {
+        session
+            .until_ended(session.core().retry_sync(&session.sync_service()))
+            .await;
+        Ok(())
     }
 }
 
@@ -300,13 +323,14 @@ impl Handler for SyncStatusParams {
 #[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
 pub struct OauthMetadataParams {}
 
-impl Handler for OauthMetadataParams {
+impl SessionHandler for OauthMetadataParams {
     type Ok = Option<OAuthMetadataView>;
 
-    async fn run(self, core: &Arc<Core>) -> Result<Option<OAuthMetadataView>, RpcError> {
-        let client = core.client().await?;
-        Ok(core
-            .oauth_metadata(&client, "oauth_metadata")
+    async fn run(self, session: &SignedIn) -> Result<Option<OAuthMetadataView>, RpcError> {
+        let client = session.client();
+        Ok(session
+            .core()
+            .oauth_metadata(client, "oauth_metadata")
             .await?
             .as_ref()
             .map(crate::oauth_metadata::view))
@@ -317,11 +341,23 @@ impl Handler for OauthMetadataParams {
 #[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
 pub struct ServerFeaturesParams {}
 
-impl Handler for ServerFeaturesParams {
+impl SessionHandler for ServerFeaturesParams {
     type Ok = Vec<String>;
 
-    async fn run(self, core: &Arc<Core>) -> Result<Vec<String>, RpcError> {
-        core.server_features().await
+    async fn run(self, session: &SignedIn) -> Result<Vec<String>, RpcError> {
+        session.server_features().await
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
+pub struct ServerSupportParams {}
+
+impl SessionHandler for ServerSupportParams {
+    type Ok = ServerSupportView;
+
+    async fn run(self, session: &SignedIn) -> Result<ServerSupportView, RpcError> {
+        session.server_support().await
     }
 }
 
@@ -329,11 +365,11 @@ impl Handler for ServerFeaturesParams {
 #[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
 pub struct DelayedEventsSupportedParams {}
 
-impl Handler for DelayedEventsSupportedParams {
+impl SessionHandler for DelayedEventsSupportedParams {
     type Ok = bool;
 
-    async fn run(self, core: &Arc<Core>) -> Result<bool, RpcError> {
-        core.scheduling_supported().await
+    async fn run(self, session: &SignedIn) -> Result<bool, RpcError> {
+        session.scheduling_supported().await
     }
 }
 
@@ -341,11 +377,11 @@ impl Handler for DelayedEventsSupportedParams {
 #[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
 pub struct QrGrantSupportedParams {}
 
-impl Handler for QrGrantSupportedParams {
+impl SessionHandler for QrGrantSupportedParams {
     type Ok = bool;
 
-    async fn run(self, core: &Arc<Core>) -> Result<bool, RpcError> {
-        core.qr_grant_supported().await
+    async fn run(self, session: &SignedIn) -> Result<bool, RpcError> {
+        session.qr_grant_supported().await
     }
 }
 
@@ -368,29 +404,43 @@ impl Handler for SetSearchOptionsParams {
     type Ok = ();
 
     async fn run(self, core: &Arc<Core>) -> Result<(), RpcError> {
+        let session = core.signed_in().ok();
         let was_sharing = core
+            .settings
             .search_sharing
-            .enabled
             .swap(self.sharing, Ordering::Relaxed);
         if !self.sharing {
-            if was_sharing && let Ok(client) = core.client().await {
-                core.forget_search_sharing(&client).await;
+            if was_sharing && let Some(session) = &session {
+                session.forget_search_sharing().await;
             }
-            core.cancel_search_peers();
-            core.search_sharing.reset_session();
+            if let Some(session) = &session {
+                session.cancel_search_peers();
+                session.state().search_peers.reset();
+            }
         }
         core.search_network.set_unmetered_only(self.unmetered_only);
-        core.search_crawl.lock().await.tuning = self.tuning.clamped();
-        core.search_crawler_enabled
+        let tuning = self.tuning.clamped();
+        *core.settings.search_tuning.lock() = tuning;
+        if let Some(session) = &session {
+            session.state().search_crawl.lock().tuning = tuning;
+        }
+        core.settings
+            .search_crawler_enabled
             .store(self.crawler, Ordering::Relaxed);
-        core.server_search_enabled
+        core.settings
+            .server_search_enabled
             .store(self.server_search, Ordering::Relaxed);
-        core.search_index
-            .lock()
-            .await
-            .set_disk_budget_mb(self.disk_budget_mb);
-
-        core.refresh_search_peers().await;
+        if let Some(session) = &session {
+            session
+                .state()
+                .search_index
+                .lock()
+                .await
+                .set_disk_budget_mb(self.disk_budget_mb);
+        }
+        if let Some(session) = &session {
+            session.refresh_search_sharing().await;
+        }
 
         Ok(())
     }
@@ -440,7 +490,9 @@ impl Handler for SetReadRoomParams {
     type Ok = ();
 
     fn run(self, core: &Arc<Core>) -> impl Future<Output = Result<(), RpcError>> {
-        core.set_read_room(self.room_id);
+        if let Ok(session) = core.signed_in() {
+            session.set_read_room(self.room_id);
+        }
         std::future::ready(Ok(()))
     }
 }
@@ -452,11 +504,11 @@ pub struct IntegrationManagerUrlParams {
     pub room_id: OwnedRoomId,
 }
 
-impl Handler for IntegrationManagerUrlParams {
+impl SessionHandler for IntegrationManagerUrlParams {
     type Ok = String;
 
-    async fn run(self, core: &Arc<Core>) -> Result<String, RpcError> {
-        core.integration_manager_url(&self.room_id).await
+    async fn run(self, session: &SignedIn) -> Result<String, RpcError> {
+        session.integration_manager_url(&self.room_id).await
     }
 }
 
@@ -464,11 +516,11 @@ impl Handler for IntegrationManagerUrlParams {
 #[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
 pub struct IntegrationManagerTermsParams {}
 
-impl Handler for IntegrationManagerTermsParams {
+impl SessionHandler for IntegrationManagerTermsParams {
     type Ok = Vec<TermsPolicyView>;
 
-    async fn run(self, core: &Arc<Core>) -> Result<Vec<TermsPolicyView>, RpcError> {
-        core.integration_manager_terms().await
+    async fn run(self, session: &SignedIn) -> Result<Vec<TermsPolicyView>, RpcError> {
+        session.integration_manager_terms().await
     }
 }
 
@@ -478,11 +530,11 @@ pub struct AcceptIntegrationManagerTermsParams {
     pub urls: Vec<String>,
 }
 
-impl Handler for AcceptIntegrationManagerTermsParams {
+impl SessionHandler for AcceptIntegrationManagerTermsParams {
     type Ok = ();
 
-    async fn run(self, core: &Arc<Core>) -> Result<(), RpcError> {
-        core.accept_integration_manager_terms(self.urls).await
+    async fn run(self, session: &SignedIn) -> Result<(), RpcError> {
+        session.accept_integration_manager_terms(self.urls).await
     }
 }
 
@@ -493,13 +545,14 @@ pub struct KnownRoomsParams {}
 impl Handler for KnownRoomsParams {
     type Ok = Vec<String>;
 
-    async fn run(self, core: &Arc<Core>) -> Result<Vec<String>, RpcError> {
-        Ok(core
-            .known_room_ids()
-            .await?
-            .iter()
-            .map(ToString::to_string)
-            .collect())
+    fn run(self, core: &Arc<Core>) -> impl Future<Output = Result<Vec<String>, RpcError>> {
+        std::future::ready(core.signed_in().map(|session| {
+            session
+                .known_room_ids()
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        }))
     }
 }
 
@@ -521,4 +574,143 @@ mod tests {
         assert_eq!(federation_host("[::1]", None), "[::1]:8448");
         assert_eq!(federation_host("[::1]:8008", None), "[::1]:8008");
     }
+}
+
+#[derive(Debug, Serialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+pub struct SavedProxyView {
+    pub kind: ProxyKind,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub has_password: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+pub struct NetworkProxyView {
+    pub saved: Option<SavedProxyView>,
+    /// A saved proxy this device can no longer open, so every connection is blocked.
+    pub unreadable: bool,
+    /// Changed while signed in: the signed-in account keeps the old proxy until the app restarts.
+    pub restart_needed: bool,
+}
+
+#[cfg(target_family = "wasm")]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyKind {
+    Http,
+    Socks5,
+}
+
+#[cfg(not(target_family = "wasm"))]
+use crate::network_proxy::ProxyKind;
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
+pub struct NetworkProxyParams {}
+
+impl Handler for NetworkProxyParams {
+    type Ok = NetworkProxyView;
+
+    fn run(self, core: &Arc<Core>) -> impl Future<Output = Result<NetworkProxyView, RpcError>> {
+        std::future::ready(network_proxy(core))
+    }
+}
+
+#[cfg(target_family = "wasm")]
+fn network_proxy(_core: &Core) -> Result<NetworkProxyView, RpcError> {
+    Err(crate::protocol::RpcCode::Unsupported.into())
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn network_proxy(core: &Core) -> Result<NetworkProxyView, RpcError> {
+    if !crate::network_proxy::installed() {
+        return Err(crate::protocol::RpcCode::Unsupported.into());
+    }
+    let saved = crate::network_proxy::load(std::path::Path::new(&core.store_id));
+    Ok(NetworkProxyView {
+        unreadable: saved.is_err(),
+        saved: saved.ok().flatten().map(|settings| SavedProxyView {
+            kind: settings.kind,
+            host: settings.host,
+            port: settings.port,
+            username: settings.username,
+            has_password: !settings.password.is_empty(),
+        }),
+        restart_needed: crate::network_proxy::restart_needed(),
+    })
+}
+
+/// `password` left out keeps the saved one.
+#[derive(Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type))]
+pub struct ProxyInput {
+    pub kind: ProxyKind,
+    pub host: String,
+    pub port: u16,
+    #[serde(default)]
+    pub username: String,
+    pub password: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(feature = "typegen", derive(specta::Type), specta(inline))]
+pub struct SetNetworkProxyParams {
+    pub proxy: Option<ProxyInput>,
+}
+
+impl Handler for SetNetworkProxyParams {
+    type Ok = ();
+
+    fn run(self, core: &Arc<Core>) -> impl Future<Output = Result<(), RpcError>> {
+        std::future::ready(set_network_proxy(core, self.proxy))
+    }
+}
+
+#[cfg(target_family = "wasm")]
+fn set_network_proxy(_core: &Arc<Core>, _proxy: Option<ProxyInput>) -> Result<(), RpcError> {
+    Err(crate::protocol::RpcCode::Unsupported.into())
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn set_network_proxy(core: &Arc<Core>, proxy: Option<ProxyInput>) -> Result<(), RpcError> {
+    use crate::network_proxy::ProxySettings;
+    use crate::protocol::RpcCode;
+
+    if !crate::network_proxy::installed() {
+        return Err(RpcCode::Unsupported.into());
+    }
+    let data_dir = std::path::Path::new(&core.store_id);
+    let settings = match proxy {
+        None => None,
+        Some(input) => {
+            let host = input.host.trim().trim_start_matches('[').trim_end_matches(']');
+            if host.is_empty() || input.port == 0 {
+                return Err(RpcCode::InvalidUrl.into());
+            }
+            let password = input.password.unwrap_or_else(|| {
+                crate::network_proxy::load(data_dir)
+                    .ok()
+                    .flatten()
+                    .map(|saved| saved.password)
+                    .unwrap_or_default()
+            });
+            let settings = ProxySettings {
+                kind: input.kind,
+                host: host.to_owned(),
+                port: input.port,
+                username: input.username,
+                password,
+            };
+            if settings.url().is_err() {
+                return Err(RpcCode::InvalidUrl.into());
+            }
+            Some(settings)
+        }
+    };
+    crate::network_proxy::update(data_dir, settings, core.signed_in().is_ok())
+        .or_failed(core, "save proxy")
 }

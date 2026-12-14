@@ -168,13 +168,14 @@ pub(crate) async fn provision_stable(
     room: &Room,
     url: &str,
     server_name: Option<&ServerName>,
+    slot_id: &str,
     member_id: &str,
 ) -> Result<Provisioned, ProvisionError> {
     use matrix_sdk::ruma::api::client::rtc::livekit::get_token;
-    let mut request = get_token::msc4195::Request::new(
+    let mut request = get_token::v1::Request::new(
         url.to_owned(),
         room.room_id().to_owned(),
-        "m.call#room".to_owned(),
+        slot_id.to_owned(),
         member_id.to_owned(),
     );
     request.server_name = server_name.map(ToOwned::to_owned);
@@ -202,12 +203,18 @@ pub(crate) async fn provision_remote(
     if matrix2 {
         match provision_matrix2(room, service_url, device_id, member_id).await {
             Ok(provisioned) => Ok(provisioned),
-            Err(_) => provision(room, service_url, device_id).await,
+            Err(error) => {
+                tracing::warn!(%error, "get_token failed, falling back to sfu/get");
+                provision(room, service_url, device_id).await
+            }
         }
     } else {
         match provision(room, service_url, device_id).await {
             Ok(provisioned) => Ok(provisioned),
-            Err(_) => provision_matrix2(room, service_url, device_id, member_id).await,
+            Err(error) => {
+                tracing::warn!(%error, "sfu/get failed, falling back to get_token");
+                provision_matrix2(room, service_url, device_id, member_id).await
+            }
         }
     }
 }
@@ -264,7 +271,11 @@ struct JwtVideo {
     can_publish: Option<bool>,
 }
 
-fn jwt_claims(jwt: &str) -> Result<(String, bool), ProvisionError> {
+pub(crate) fn jwt_room(jwt: &str) -> Option<String> {
+    jwt_payload(jwt).ok().map(|payload| payload.video.room)
+}
+
+fn jwt_payload(jwt: &str) -> Result<JwtPayload, ProvisionError> {
     let Some(payload) = jwt.split('.').nth(1) else {
         return Err(ProvisionError::MalformedResponse);
     };
@@ -272,8 +283,11 @@ fn jwt_claims(jwt: &str) -> Result<(String, bool), ProvisionError> {
         .decode(payload)
         .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload))
         .map_err(|_| ProvisionError::MalformedResponse)?;
-    let payload: JwtPayload =
-        serde_json::from_slice(&decoded).map_err(|_| ProvisionError::MalformedResponse)?;
+    serde_json::from_slice(&decoded).map_err(|_| ProvisionError::MalformedResponse)
+}
+
+fn jwt_claims(jwt: &str) -> Result<(String, bool), ProvisionError> {
+    let payload = jwt_payload(jwt)?;
     if payload.sub.is_empty() || payload.video.room.is_empty() {
         return Err(ProvisionError::MalformedResponse);
     }

@@ -26,6 +26,7 @@ import { flushed } from '#lib/ui/flushed.js';
 import { parseBotCommand, type BotCommandInvocation } from './bot-commands';
 import type { ComposerContext } from '#lib/composer/composer-context.js';
 import { invalidatePacks } from '#lib/emoji/load-packs.js';
+import { pendingReport } from '#lib/features/feedback/report-problem.svelte.js';
 import { setPreference } from '#lib/settings/preferences.svelte.js';
 import { REORDER_DRAG_TYPE } from '#lib/ui/drag-list.js';
 import {
@@ -33,7 +34,9 @@ import {
   clearDraft,
   clearDrafts,
   readDraft,
+  readEdit,
   writeDraft,
+  writeEdit,
 } from '#lib/composer/composer-drafts.svelte.js';
 import { ComposerEditor } from './editor/composer-editor';
 import { composerSchema } from './editor/schema';
@@ -46,6 +49,7 @@ afterEach(() => {
   mediaConfig.mockReset();
   mediaConfig.mockResolvedValue({ upload_size: 100 * 1024 * 1024 });
   clearDrafts();
+  pendingReport.current = null;
   setPreference('composerForm', 'tall');
   setPreference('formattingToolbar', false);
   setPreference('composerFormatButton', true);
@@ -54,6 +58,7 @@ afterEach(() => {
   setPreference('sendAttachmentAsCaption', true);
   setPreference('sendAttachmentsAsGallery', true);
   setPreference('enterForNewline', 'send');
+  setPreference('botCommands', true);
 });
 
 const members: MemberView[] = [
@@ -137,8 +142,14 @@ function core(): CoreClient {
         mediaConfig,
         frequentReactions: () => Promise.resolve([]),
         rememberEmoji: () => Promise.resolve(null),
+        recentStickers: () => Promise.resolve([]),
+        rememberSticker: () => Promise.resolve(null),
       },
       room_state: { botCommands: () => Promise.resolve(botCommands) },
+      session: {
+        homeserverInfo: () =>
+          Promise.resolve({ homeserver: '', server: { name: 'continuwuity', version: null } }),
+      },
       personas: {
         list: () =>
           Promise.resolve({
@@ -162,7 +173,8 @@ interface ComposerProps {
     body: string,
     formatted: string | null,
     mentions: { user_ids: string[]; room: boolean }
-  ) => Promise<void>;
+  ) => Promise<unknown>;
+  onSendGif?: () => Promise<void>;
   onSendBotCommand?: (
     roomId: string,
     bot: string,
@@ -1368,6 +1380,41 @@ test('switching rooms saves the active draft under its original room', async () 
   expect(editorText()).toBe('half a thought');
 });
 
+test('leaving a room mid-edit keeps the edit apart from the draft and brings it back (#2407)', async () => {
+  const edit: ComposerContext = { kind: 'edit', eventId: '$one:example.org', body: 'original' };
+  let setContext: ((next: ComposerContext | null) => void) | undefined;
+  let switchRoom: ((roomId: string) => void) | undefined;
+  setup({
+    roomId: '!first:example.org',
+    context: edit,
+    registerContext: (set) => {
+      setContext = set;
+    },
+    registerRoom: (set) => {
+      switchRoom = set;
+    },
+  });
+  await flushed();
+
+  setContext?.(null);
+  switchRoom?.('!second:example.org');
+  await flushed();
+
+  expect(readDraft('!first:example.org')).toBeUndefined();
+  expect(readEdit('!first:example.org')?.context.eventId).toBe('$one:example.org');
+  expect(editorText()).toBe('');
+
+  const changed = composerSchema.node('doc', null, [
+    composerSchema.node('paragraph', null, [composerSchema.text('changed')]),
+  ]);
+  writeEdit('!first:example.org', { context: edit, doc: changed.toJSON() });
+  setContext?.(edit);
+  switchRoom?.('!first:example.org');
+  await flushed();
+
+  expect(editorText()).toBe('changed');
+});
+
 test('an unmount keeps the typed draft for the next mount', async () => {
   const draft = composerSchema.node('doc', null, [
     composerSchema.node('paragraph', null, [composerSchema.text('half a thought')]),
@@ -2057,6 +2104,7 @@ test('an edited scheduled message loads its text and saves through its own time'
   const send = vi.fn(async () => {});
   const schedule = vi.fn(async () => {});
   const dueTs = new Date('2099-09-20T14:30:00').getTime();
+  setPreference('clockFormat', '12');
   setup({
     roomId: '!room:example.org',
     onSend: send,
@@ -2065,7 +2113,7 @@ test('an edited scheduled message loads its text and saves through its own time'
       kind: 'schedule',
       eventId: 'delay',
       body: 'see you tomorrow',
-      scheduled: { source: 'server', dueTs },
+      scheduled: { dueTs },
     },
   });
   await flushed();
@@ -2519,6 +2567,35 @@ test('choosing a bot command suggestion opens its argument form', async () => {
   expect(screen.getByLabelText('days')).toBeTruthy();
 });
 
+test('choosing the second of two same-named bot commands sends it to that bot', async () => {
+  const client = core();
+  const shared = [
+    { sender: '@first:example.org', sender_name: 'First', sender_avatar: null },
+    { sender: '@second:example.org', sender_name: 'Second', sender_avatar: null },
+  ]
+    .map((bot) => parseBotCommand({ ...bot, content: { command: 'ping' } }))
+    .filter((command): command is BotCommand => command !== null);
+  Object.assign(client.rpc.room_state, { botCommands: () => Promise.resolve(shared) });
+  const onSendBotCommand = vi.fn(async () => {});
+  draftText('/pin');
+  setup({ roomId: '!room:example.org', onSendBotCommand }, client);
+
+  await press(await screen.findByRole('option', { name: /Second/ }));
+  submit();
+
+  await vi.waitFor(() => {
+    expect(onSendBotCommand).toHaveBeenCalledWith(
+      '!room:example.org',
+      '@second:example.org',
+      '/ping',
+      {
+        command: 'ping',
+        arguments: {},
+      }
+    );
+  });
+});
+
 test('an open bot command form and its values survive switching rooms', async () => {
   draftText('/wa');
   let switchRoom: ((roomId: string) => void) | undefined;
@@ -2540,6 +2617,87 @@ test('an open bot command form and its values survive switching rooms', async ()
 
   expect(screen.getByRole('form', { name: 'Arguments for /warn' })).toBeTruthy();
   expect(screen.getByLabelText('days')).toHaveProperty('value', '7');
+});
+
+const supportRooms = [
+  {
+    room_id: '!support:example.org',
+    canonical_alias: '#support:example.org',
+    is_tombstoned: false,
+    state: 'joined',
+  } as unknown as RoomListItemView,
+];
+
+function issueBot(): CoreClient {
+  const client = core();
+  const issue = parseBotCommand({
+    sender: '@sable-bot:example.org',
+    sender_name: 'sable-bot',
+    sender_avatar: null,
+    content: {
+      command: 'issue',
+      parameters: [
+        { key: 'title', schema: { schema_type: 'primitive', type: 'string' } },
+        { key: 'description', schema: { schema_type: 'primitive', type: 'string' } },
+      ],
+    },
+  });
+  Object.assign(client.rpc.room_state, { botCommands: () => Promise.resolve([issue]) });
+  return client;
+}
+
+test('a problem report opens the issue command in the support room with its diagnostics', async () => {
+  pendingReport.current = { room: '#support:example.org', description: 'Sable v1 on Linux' };
+  setup(
+    { roomId: '!support:example.org', onSendBotCommand: async () => {} },
+    issueBot(),
+    supportRooms
+  );
+
+  expect(await screen.findByRole('form', { name: 'Arguments for /issue' })).toBeTruthy();
+  expect(screen.getByLabelText('description')).toHaveProperty('value', 'Sable v1 on Linux');
+  expect(screen.getByLabelText('title')).toHaveProperty('value', '');
+  expect(pendingReport.current).toBeNull();
+});
+
+test('a problem report asked for while the support room is open opens the issue command', async () => {
+  setup(
+    { roomId: '!support:example.org', onSendBotCommand: async () => {} },
+    issueBot(),
+    supportRooms
+  );
+  await flushed();
+
+  pendingReport.current = { room: '#support:example.org', description: 'Sable v1 on Linux' };
+
+  expect(await screen.findByRole('form', { name: 'Arguments for /issue' })).toBeTruthy();
+  expect(screen.getByLabelText('description')).toHaveProperty('value', 'Sable v1 on Linux');
+});
+
+test('a problem report falls back to an /issue draft when no bot offers the command', async () => {
+  pendingReport.current = { room: '#support:example.org', description: 'Sable v1 on Linux' };
+  setup({ roomId: '!support:example.org', onSendBotCommand: async () => {} }, core(), supportRooms);
+
+  await vi.waitFor(() => {
+    expect(editorText()).toMatch(/^\/issue .*Sable v1 on Linux$/);
+  });
+  expect(screen.queryByRole('form', { name: 'Arguments for /issue' })).toBeNull();
+  expect(pendingReport.current).toBeNull();
+});
+
+test('a problem report waits for the support room', async () => {
+  const report = { room: '#support:example.org', description: 'Sable v1 on Linux' };
+  pendingReport.current = report;
+  setup(
+    { roomId: '!room:example.org', onSendBotCommand: async () => {} },
+    issueBot(),
+    supportRooms
+  );
+  await flushed();
+
+  expect(screen.queryByRole('form', { name: 'Arguments for /issue' })).toBeNull();
+  expect(editorText()).toBe('');
+  expect(pendingReport.current).toEqual(report);
 });
 
 test.each(['command', 'argument'])('formatting a bot %s keeps its invocation', async (part) => {
@@ -2901,6 +3059,122 @@ test.each([
   }
 );
 
+test('!admin is sent as a message when the homeserver is not continuwuity', async () => {
+  const onSend = vi.fn(async () => {});
+  const onSendBotCommand = vi.fn(async () => {});
+  draftText('!admin appservices register');
+  const client = core();
+  Object.defineProperty(client, 'session', { value: { user_id: '@me:example.org' } });
+  client.rpc.session.homeserverInfo = () =>
+    Promise.resolve({ homeserver: '', server: { name: 'Synapse', version: null } });
+  setup({ roomId: '!room:example.org', onSend, onSendBotCommand }, client, [
+    { room_id: '!room:example.org', canonical_alias: '#admins:example.org' } as RoomListItemView,
+  ]);
+  await flushed();
+
+  submit();
+
+  await vi.waitFor(() => {
+    expect(onSend).toHaveBeenCalled();
+  });
+  expect(onSendBotCommand).not.toHaveBeenCalled();
+});
+
+test('!admin is sent as a message when bot commands are turned off', async () => {
+  setPreference('botCommands', false);
+  const onSend = vi.fn(async () => {});
+  const onSendBotCommand = vi.fn(async () => {});
+  draftText('!admin appservices register');
+  const client = core();
+  Object.defineProperty(client, 'session', { value: { user_id: '@me:example.org' } });
+  setup({ roomId: '!room:example.org', onSend, onSendBotCommand }, client, [
+    { room_id: '!room:example.org', canonical_alias: '#admins:example.org' } as RoomListItemView,
+  ]);
+  await flushed();
+
+  submit();
+
+  await vi.waitFor(() => {
+    expect(onSend).toHaveBeenCalled();
+  });
+  expect(onSendBotCommand).not.toHaveBeenCalled();
+});
+
+test.each([true, false])(
+  '!admin suggestions open only when bot commands are on (%s)',
+  async (on) => {
+    setPreference('botCommands', on);
+    draftText('!adm');
+    const client = core();
+    Object.defineProperty(client, 'session', { value: { user_id: '@me:example.org' } });
+    setup({ roomId: '!room:example.org', onSendBotCommand: vi.fn(async () => {}) }, client, [
+      { room_id: '!room:example.org', canonical_alias: '#admins:example.org' } as RoomListItemView,
+    ]);
+    await flushed();
+    if (on) expect(await screen.findByRole('listbox')).toBeTruthy();
+    else expect(screen.queryByRole('listbox')).toBeNull();
+  }
+);
+
+test('turning bot commands off mid-draft closes the !admin suggestions', async () => {
+  draftText('!adm');
+  const client = core();
+  Object.defineProperty(client, 'session', { value: { user_id: '@me:example.org' } });
+  setup({ roomId: '!room:example.org', onSendBotCommand: vi.fn(async () => {}) }, client, [
+    { room_id: '!room:example.org', canonical_alias: '#admins:example.org' } as RoomListItemView,
+  ]);
+  expect(await screen.findByRole('listbox')).toBeTruthy();
+  setPreference('botCommands', false);
+  await vi.waitFor(() => {
+    expect(screen.queryByRole('listbox')).toBeNull();
+  });
+});
+
+test.each([false, true])('the command list stays closed while editing (%s)', async (editing) => {
+  if (!editing) draftText('/me');
+  setup({
+    roomId: '!room:example.org',
+    ...(editing && { context: { kind: 'edit', eventId: '$one:example.org', body: '/me' } }),
+  });
+  await flushed();
+  if (editing) expect(screen.queryByRole('listbox')).toBeNull();
+  else expect(await screen.findByRole('listbox')).toBeTruthy();
+});
+
+test('the GIF shortcut does nothing when GIF search is unavailable', async () => {
+  setup({ roomId: '!room:example.org', onSendGif: vi.fn(async () => {}) });
+  await flushed();
+  pressInEditor({ key: 'g', ctrlKey: true });
+  await flushed();
+  expect(screen.queryByPlaceholderText('Search GIFs')).toBeNull();
+});
+
+test('/gif reports that GIF search is unavailable', async () => {
+  const onSend = vi.fn(() => Promise.resolve({ kind: 'gifSearch' as const, query: 'cats' }));
+  draftText('/gif cats');
+  setup({ roomId: '!room:example.org', onSend, onSendGif: vi.fn(async () => {}) });
+  await flushed();
+  submit();
+  expect(await screen.findByText('GIF search is not available.')).toBeInTheDocument();
+  expect(screen.queryByPlaceholderText('Search GIFs')).toBeNull();
+});
+
+test('a bot command is sent as a message when bot commands are turned off', async () => {
+  setPreference('botCommands', false);
+  const onSend = vi.fn(async () => {});
+  const onSendBotCommand = vi.fn(async () => {});
+  draftText('/register');
+  setup({ roomId: '!room:example.org', onSend, onSendBotCommand });
+  await flushed();
+
+  submit();
+
+  await vi.waitFor(() => {
+    expect(onSend).toHaveBeenCalled();
+  });
+  expect(onSendBotCommand).not.toHaveBeenCalled();
+});
+
 test('a zero-parameter bot command preserves raw trailing input', async () => {
   const onSendBotCommand = vi.fn(async () => {});
   draftText('/register ```yaml\nid: bridge\n```');
@@ -3012,4 +3286,39 @@ test('a send that fails after leaving the room returns its text to that room, no
   switchRoom?.('!first:example.org');
   await flushed();
   expect(editorText()).toBe('meant for the first room');
+});
+
+test.each([
+  ['pending', () => new Promise<string[]>(() => {}), 'example.org'],
+  ['failed', () => Promise.reject(new Error('members unavailable')), 'example.org'],
+  ['empty', () => Promise.resolve([]), 'example.org'],
+  ['resolved', () => Promise.resolve(['busy.example']), 'busy.example'],
+])('a room mention sent with a %s via lookup stays routable', async (_, viaServers, server) => {
+  const client = Object.assign(core(), { session: { user_id: '@me:example.org' } });
+  Object.assign(client.rpc, { rooms: { viaServers } });
+  const onSend = vi.fn(async () => {});
+  draftText('#off');
+  setup({ roomId: '!room:example.org', onSend }, client, [
+    {
+      room_id: '!offtopic',
+      name: 'Offtopic',
+      display_name: 'Offtopic',
+      canonical_alias: null,
+      display_avatar_url: null,
+      state: 'joined',
+    } as unknown as RoomListItemView,
+  ]);
+
+  await press(await screen.findByRole('option', { name: /Offtopic/ }));
+  await flushed();
+  submit();
+
+  await vi.waitFor(() => {
+    expect(onSend).toHaveBeenCalledWith(
+      '!room:example.org',
+      expect.any(String),
+      expect.stringContaining(`matrix:roomid/offtopic?via=${server}"`),
+      expect.anything()
+    );
+  });
 });

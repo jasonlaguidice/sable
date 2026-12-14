@@ -44,10 +44,12 @@ object PushNotifier {
     private const val DIRECT_FLAG = "moe.sable.direct"
     private const val SENDER_NAME_KEY = "moe.sable.sender_name"
     private const val SENDER_AVATAR_KEY = "moe.sable.sender_avatar"
+    private const val SENDER_AVATAR_ISSUE_KEY = "moe.sable.sender_avatar_issue"
     private const val SENDER_PROFILE_KEY = "moe.sable.sender_profile"
     private const val ROOM_AVATAR_KEY = "moe.sable.room_avatar"
     private const val OWN_AVATAR_KEY = "moe.sable.own_avatar"
     private const val OWN_NAME_KEY = "moe.sable.own_name"
+    private const val REPLY_AS_KEY = "moe.sable.reply_as"
     private const val IMAGE_KEY = "moe.sable.image"
     private const val IMAGE_TYPE_KEY = "moe.sable.image_type"
     private const val RECEIVED_AT_KEY = "moe.sable.received_at"
@@ -325,23 +327,27 @@ object PushNotifier {
         val mediaContent = content?.takeIf { Build.VERSION.SDK_INT >= Build.VERSION_CODES.P }
             ?: content?.let { JSONObject(it.toString()).apply { remove("msgtype") } }
         val media = PushPayloadDecryptor.media(context, userId, deviceId, roomId, sender,
-            notification.optString("sender_display_name"), mediaContent) ?: return
+            notification.optString("sender_display_name"), notification.optString("sender_avatar_url"),
+            mediaContent) ?: return
         val fields = if (isInvite(notification)) {
             listOf("sender_name" to SENDER_NAME_KEY)
         } else {
             listOf(
                 "sender_name" to SENDER_NAME_KEY,
                 "sender" to SENDER_AVATAR_KEY,
+                "sender_avatar_issue" to SENDER_AVATAR_ISSUE_KEY,
                 "sender_profile" to SENDER_PROFILE_KEY,
                 "room" to ROOM_AVATAR_KEY,
                 "own_avatar" to OWN_AVATAR_KEY,
                 "own_name" to OWN_NAME_KEY,
+                "reply_as" to REPLY_AS_KEY,
                 "room_name" to "room_name",
             )
         }
         for ((field, key) in fields) {
             if (!media.isNull(field)) notification.put(key, media.getString(field))
         }
+        if (!isInvite(notification) && !media.isNull("direct")) notification.put(DIRECT_FLAG, media.getBoolean("direct"))
         media.optJSONObject("image")?.let {
             notification.put(IMAGE_KEY, it.getString("path"))
             notification.put(IMAGE_TYPE_KEY, it.getString("mimetype"))
@@ -531,7 +537,7 @@ object PushNotifier {
 
         var repeat = false
 
-        val direct = roomName.isEmpty() || notification.optBoolean(DIRECT_FLAG)
+        val direct = if (notification.has(DIRECT_FLAG)) notification.optBoolean(DIRECT_FLAG) else roomName.isEmpty()
         if (isInvite) {
             builder.setStyle(NotificationCompat.BigTextStyle().bigText(body))
         } else {
@@ -575,7 +581,13 @@ object PushNotifier {
         val intent = buildPushIntent(context, notifId, roomId, actionEventId, userId)
         builder.setContentIntent(PendingIntent.getActivity(context, notifId, intent, flags))
         if (!isInvite) {
-            val icon = avatar(notification, ROOM_AVATAR_KEY) ?: avatar(notification, SENDER_AVATAR_KEY)
+            // A 1:1 chat is its sender, nickname and per-message profile included; a group keeps
+            // its own picture for the conversation and the sender for each message's person.
+            val icon = if (direct) {
+                avatar(notification, SENDER_AVATAR_KEY)
+            } else {
+                avatar(notification, ROOM_AVATAR_KEY) ?: avatar(notification, SENDER_AVATAR_KEY)
+            }
             icon?.let { builder.setLargeIcon(it) }
             val person = person(sender.ifEmpty { UNKNOWN_SENDER }, notification).build()
             if (userId.isNotEmpty()) {
@@ -588,7 +600,9 @@ object PushNotifier {
         if (isInvite) {
             addActions(context, builder, notifId, roomId, actionEventId, userId, flags, PushActions.INVITE_TYPE, PushActions.invite)
         } else {
-            addActions(context, builder, notifId, roomId, actionEventId, userId, flags, PushActions.MESSAGE_TYPE, PushActions.message)
+            val replyAs = notification.optString(REPLY_AS_KEY).takeIf { it.isNotEmpty() }
+            addActions(context, builder, notifId, roomId, actionEventId, userId, flags, PushActions.MESSAGE_TYPE, PushActions.message,
+                replyAs?.let { "Reply as $it" })
         }
 
         val built = builder.build()
@@ -605,6 +619,8 @@ object PushNotifier {
                 "noisy=${isNoisy(notification)}",
                 "notifyOnce=${state.notifyOnce}",
                 "alertedAgoMs=${alertedAt?.let { now - it }}",
+                "senderAvatar=${if (notification.has(SENDER_AVATAR_KEY)) "shown" else
+                    notification.optString(SENDER_AVATAR_ISSUE_KEY).ifEmpty { "unresolved" }}",
             ),
         )
     }
@@ -704,6 +720,7 @@ object PushNotifier {
         flags: Int,
         actionTypeId: String,
         actions: List<PushAction>,
+        inputLabel: String? = null,
     ) {
         for (action in actions) {
             val actionIntent = buildPushIntent(context, notifId, roomId, eventId, userId, action.id, actionTypeId)
@@ -729,15 +746,24 @@ object PushNotifier {
             action.semantic?.let { actionBuilder.setSemanticAction(it).setShowsUserInterface(false) }
             if (action.input) {
                 actionBuilder.addRemoteInput(
-                    RemoteInput.Builder(NotificationIntents.REMOTE_INPUT).setLabel(action.title).build()
+                    RemoteInput.Builder(NotificationIntents.REMOTE_INPUT).setLabel(inputLabel ?: action.title).build()
                 )
             }
             builder.addAction(actionBuilder.build())
         }
     }
 
-    /** Re-posting the conversation is also what ends the reply's progress spinner. */
-    internal fun showReply(context: Context, notificationId: Int, text: String, sent: Boolean) {
+    /** Keyed like an incoming message from [userId] as that profile. */
+    internal fun profilePerson(userId: String, profile: SentProfile): Person =
+        Person.Builder().setName(profile.name).setKey("$userId|${profile.id}").apply {
+            profile.avatar?.let { BitmapFactory.decodeFile(it) }?.let { setIcon(IconCompat.createWithBitmap(it)) }
+        }.build()
+
+    /**
+     * Re-posting the conversation is also what ends the reply's progress spinner. [sender] is the
+     * profile the reply was sent as; null shows it as the account.
+     */
+    internal fun showReply(context: Context, notificationId: Int, text: String, sent: Boolean, sender: Person? = null) {
         val active = context.getSystemService(NotificationManager::class.java)
             .activeNotifications.firstOrNull { it.id == notificationId && it.tag == null } ?: return
         val shown = NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(active.notification) ?: return
@@ -745,13 +771,16 @@ object PushNotifier {
         val encrypted = messages.lastOrNull()?.extras?.getBoolean(ENCRYPTED_KEY, true) ?: true
         val body = if (ConversationHistory.hides(PushPolicy(context), encrypted)) "New message" else text
         val reply = NotificationCompat.MessagingStyle.Message(
-            if (sent) body else "Not sent: $body", System.currentTimeMillis(), null as Person?,
+            if (sent) body else "Not sent: $body", System.currentTimeMillis(), sender,
         ).also {
             it.extras.putBoolean(ENCRYPTED_KEY, encrypted)
             it.extras.putBoolean(ConversationHistory.FAILED_KEY, !sent)
         }
+        // An untitled 1:1 chat is named after its latest sender other than the user, which the profile would be.
+        val title = shown.conversationTitle
+            ?: active.notification.extras.getCharSequence(NotificationCompat.EXTRA_TITLE)?.takeIf { sender != null }
         val style = NotificationCompat.MessagingStyle(shown.user)
-            .setConversationTitle(shown.conversationTitle)
+            .setConversationTitle(title)
             .setGroupConversation(shown.isGroupConversation)
         (messages + reply).takeLast(ConversationHistory.LIMIT).forEach { style.addMessage(it) }
         val notification = NotificationCompat.Builder(context, active.notification)

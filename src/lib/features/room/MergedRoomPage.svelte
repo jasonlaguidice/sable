@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
+  import { MediaQuery } from 'svelte/reactivity';
   import { resolve } from '$app/paths';
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
@@ -16,6 +17,7 @@
   import { i18n } from '#lib/i18n.js';
   import { useCoreClient } from '#lib/core/context.js';
   import { setPageState } from '#lib/platform/page-state.js';
+  import { afterOverlayPops, holdOverlayBack } from '#lib/platform/overlay-back.svelte.js';
   import { usePersonaStore } from '#lib/personas/personas.svelte.js';
   import {
     markMergeRead,
@@ -23,6 +25,11 @@
     mergeHasUnread,
   } from '#lib/features/merge/merge-actions.js';
   import { childEventBefore, childRoomIdForEvent } from '#lib/rooms/merge-event-lookup.js';
+  import {
+    clearMergeThreadParams,
+    parseMergeThreadTarget,
+    type MergeThreadTarget,
+  } from '#lib/features/merge/merge-thread-link.js';
 
   import { combineMergeMembers } from '#lib/rooms/merge-member-list.js';
   import { MergeMemberLoader } from '#lib/rooms/merge-members.svelte.js';
@@ -33,10 +40,9 @@
   import { buildMergeSourceBadges } from '#lib/features/merge/merge-source-badges.js';
   import { MergeTargetController } from '#lib/rooms/merge-target.svelte.js';
   import { mergeTypingUsers } from '#lib/rooms/merge-typing.js';
-  import { matrixToUrl, roomSectionPath } from '#lib/rooms/permalink.js';
+  import { copyRoomLink, roomSectionPath } from '#lib/rooms/permalink.js';
   import { useRoomList } from '#lib/rooms/room-list.svelte.js';
   import { preferences } from '#lib/settings/preferences.svelte.js';
-  import { toasts } from '#lib/ui/toasts.svelte.js';
   import Avatar from '#lib/ui/primitives/Avatar.svelte';
   import DialogFrame from '#lib/ui/primitives/DialogFrame.svelte';
   import IconButton from '#lib/ui/primitives/IconButton.svelte';
@@ -47,10 +53,12 @@
   import type { MatrixLink } from '#lib/rooms/matrix-link.js';
   import PageTitle from '#lib/ui/primitives/PageTitle.svelte';
   import { mediaViewerState } from '#lib/ui/media/media-viewer-state.svelte.js';
+  import { BREAKPOINTS } from '#lib/ui/breakpoints.js';
   import MembersDrawer from './members/MembersDrawer.svelte';
   import MentionProfile from './members/MentionProfile.svelte';
   import MergeHeaderMenu from './MergeHeaderMenu.svelte';
   import MergeInfoDialog from './MergeInfoDialog.svelte';
+  import MergedThreadPanel from './MergedThreadPanel.svelte';
   import type { ReplyVersion } from './messages/reply-preview.js';
   import MergeTargetPicker from '#lib/features/composer/MergeTargetPicker.svelte';
   import { PinnedEvents, providePinnedEvents } from './timeline/pinned-events.svelte.js';
@@ -148,22 +156,23 @@
     void goto(target);
   }
 
-  function copyEventLink(eventId: string): void {
-    void writeEventLink(eventId);
-  }
-
-  async function writeEventLink(eventId: string): Promise<void> {
-    const roomId = childRoomIdForEvent(timeline.items, timeline.itemRoomIds, eventId);
+  // A thread reply is not a timeline item, so the reply's own child room
+  // arrives as the third argument instead of being resolved from the feed.
+  function copyEventLink(
+    eventId: string,
+    format?: 'matrix' | 'external',
+    childRoomId?: string
+  ): void {
+    const roomId =
+      childRoomId ?? childRoomIdForEvent(timeline.items, timeline.itemRoomIds, eventId);
     if (!roomId) return;
-    try {
-      const room = roomList.rooms.find((candidate) => candidate.room_id === roomId);
-      const alias = room?.canonical_alias ?? null;
-      const via = alias ? [] : await core.rpc.rooms.viaServers({ room_id: roomId });
-      await navigator.clipboard.writeText(matrixToUrl(alias ?? roomId, via, eventId));
-    } catch (error) {
-      console.debug('[sable merged room] copy link failed', error);
-      toasts.error(i18n.t('errors.copyFailed'));
-    }
+    const room = roomList.rooms.find((candidate) => candidate.room_id === roomId);
+    void copyRoomLink(
+      core,
+      { room_id: roomId, canonical_alias: room?.canonical_alias ?? null },
+      eventId,
+      format
+    );
   }
 
   function markUnreadFrom(eventId: string): void {
@@ -190,6 +199,136 @@
     return () => {
       void active.stop(timelineOwner);
     };
+  });
+
+  // A thread is addressed by its root event plus the child room that hosts
+  // it; the panel reads its state from that child, so the pair is enough to
+  // open one.
+  let thread = $state<MergeThreadTarget | null>(null);
+  let threadEventId = $state<string | null>(null);
+
+  // Thread presentation matches RoomView: a side panel on wide windows when
+  // the preference asks for panels, otherwise a view covering the feed.
+  const sidePanels = new MediaQuery(BREAKPOINTS.sidePanels);
+  let desktop = $derived(sidePanels.current);
+  let threadInPanel = $derived(desktop && preferences.threadPresentation === 'panel');
+
+  // Opens the thread of rootEventId in the child room that carries the root.
+  // A root the merged feed does not carry opens nothing: there is no
+  // fallback to the primary child or the send target.
+  function openThread(rootEventId: string, targetEventId: string | null = null): void {
+    const roomId = childRoomIdForEvent(timeline.items, timeline.itemRoomIds, rootEventId);
+    if (roomId === null) return;
+    thread = { roomId, rootEventId };
+    threadEventId = targetEventId;
+  }
+
+  // ?thread=<root>&threadRoom=<child> addresses a thread from outside the
+  // page, such as a sidebar thread row or a notification. A threadRoom that
+  // is not a current child, and a bare thread param, address nothing.
+  let linkedThread = $derived(parseMergeThreadTarget(page.url.searchParams, childRoomIds));
+  let openedLinkedThread: string | null = null;
+  let handledLinkedThread: string | null = null;
+
+  // Back pops the overlay stack first; once that settles, the params of the
+  // thread being closed leave the URL, so back and reload land on the
+  // conversation instead of reopening the thread.
+  function clearLinkedThread(): void {
+    if (linkedThread === null) return;
+    const { href } = page.url;
+    void afterOverlayPops().then(() => {
+      if (href !== page.url.href) return;
+      const url = new URL(href);
+      clearMergeThreadParams(url);
+      // eslint-disable-next-line svelte/no-navigation-without-resolve -- rewrites the query of the current URL
+      return goto(url, {
+        replace: true,
+        reset: false,
+        state: page.state,
+        persistState: page.state.mobileDrawer !== undefined,
+      });
+    });
+  }
+
+  // Closing drops the thread, its focused reply and the URL marker; the
+  // params leave the URL with them.
+  function closeThread(): void {
+    thread = null;
+    threadEventId = null;
+    openedLinkedThread = null;
+    clearLinkedThread();
+  }
+
+  // The back gesture closes an open thread instead of navigating away.
+  holdOverlayBack(() => thread !== null, closeThread);
+
+  // This instance persists between merges, so a new merge id drops the open
+  // thread, its focused reply and both URL markers. Declared before the
+  // linked-thread effect below, or a merge change wipes the marker of the
+  // thread the URL addresses before that effect can open it.
+  $effect(() => {
+    void mergeId;
+    untrack(() => {
+      thread = null;
+      threadEventId = null;
+      openedLinkedThread = null;
+      handledLinkedThread = null;
+    });
+  });
+
+  // The thread addressed by the URL opens once per distinct target; a child
+  // room and a root together identify a target, and the key tracks which
+  // target the URL already handled and which one arrived with the URL. When
+  // the params leave the URL, the thread they opened closes with them.
+  $effect(() => {
+    const target = linkedThread;
+    if (target !== null) {
+      const key = `${target.roomId}\n${target.rootEventId}`;
+      if (handledLinkedThread === key) return;
+      handledLinkedThread = key;
+      openedLinkedThread = key;
+      untrack(() => {
+        thread = { roomId: target.roomId, rootEventId: target.rootEventId };
+        threadEventId = null;
+      });
+    } else {
+      handledLinkedThread = null;
+      if (openedLinkedThread === null) return;
+      const previous = openedLinkedThread;
+      openedLinkedThread = null;
+      untrack(() => {
+        if (thread !== null && `${thread.roomId}\n${thread.rootEventId}` === previous) {
+          closeThread();
+        }
+      });
+    }
+  });
+
+  // Closing the panel, or moving to a different thread, also takes the
+  // addressed thread's params out of the URL: they describe a thread that
+  // nobody is reading any more.
+  $effect(() => {
+    const current = thread;
+    if (
+      openedLinkedThread !== null &&
+      (current === null || `${current.roomId}\n${current.rootEventId}` !== openedLinkedThread)
+    ) {
+      openedLinkedThread = null;
+      untrack(() => {
+        clearLinkedThread();
+      });
+    }
+  });
+
+  // A thread whose child room leaves the merge closes as well; the URL is
+  // only rewritten when it still carries a thread pair.
+  $effect(() => {
+    const current = thread;
+    if (current !== null && !childRoomIds.includes(current.roomId)) {
+      untrack(() => {
+        closeThread();
+      });
+    }
   });
 
   let membersLoading = $state(false);
@@ -302,8 +441,8 @@
     return timeline.paginateBackward(25);
   }
 
-  async function requestFuture(): Promise<void> {
-    await timeline.paginateForward(25);
+  function requestFuture(): Promise<boolean> {
+    return timeline.paginateForward(25);
   }
 
   // Send-target picker's active target
@@ -514,6 +653,9 @@
     onDelete: conversation.redact,
     onReply,
     onEdit,
+    onOpenThread: (rootEventId) => {
+      openThread(rootEventId);
+    },
     onOpenMedia: (eventId) => mediaViewerState.open(eventId, () => timeline.items, jumpToEvent),
     onVotePoll: conversation.votePoll,
     onEndPoll: conversation.endPoll,
@@ -595,125 +737,157 @@
 <PageTitle title={pageTitle} />
 
 <main class="merged-room" aria-label={i18n.t('timeline.label')} data-inset-owner="top bottom">
-  <header class="merged-room-header">
-    <IconButton
-      class="back-button"
-      variant="ghost"
-      size="small"
-      label={i18n.t('timeline.back')}
-      onclick={goBack}
-    >
-      <BackIcon />
-    </IconButton>
-    <Avatar
-      class="merged-room-avatar"
-      id={mergeId}
-      src={mergeAvatar}
-      name={mergeName}
-      size="small"
-    />
-    <div class="merged-room-identity">
-      <h1>{mergeName}</h1>
-    </div>
-    <div class="merged-room-actions">
+  <!-- The conversation column. A covering thread panel replaces it, and this
+       column goes hidden and inert underneath. -->
+  <div
+    class={['merged-column', { 'thread-covered': thread !== null && !threadInPanel }]}
+    inert={thread !== null && !threadInPanel}
+  >
+    <header class="merged-room-header">
       <IconButton
-        class="search-button"
+        class="back-button"
         variant="ghost"
         size="small"
-        label={i18n.t('common.searchMessages')}
-        onclick={openSearch}
+        label={i18n.t('timeline.back')}
+        onclick={goBack}
       >
-        <MagnifyingGlassIcon />
+        <BackIcon />
       </IconButton>
-      <IconButton
-        class="merge-info-button"
-        variant="ghost"
+      <Avatar
+        class="merged-room-avatar"
+        id={mergeId}
+        src={mergeAvatar}
+        name={mergeName}
         size="small"
-        label={i18n.t('mergeInfo.open')}
-        onclick={() => {
-          infoOpen = true;
+      />
+      <div class="merged-room-identity">
+        <h1>{mergeName}</h1>
+      </div>
+      <div class="merged-room-actions">
+        <IconButton
+          class="search-button"
+          variant="ghost"
+          size="small"
+          label={i18n.t('common.searchMessages')}
+          onclick={openSearch}
+        >
+          <MagnifyingGlassIcon />
+        </IconButton>
+        <IconButton
+          class="merge-info-button"
+          variant="ghost"
+          size="small"
+          label={i18n.t('mergeInfo.open')}
+          onclick={() => {
+            infoOpen = true;
+          }}
+        >
+          <InfoIcon />
+        </IconButton>
+        <MergeHeaderMenu
+          {unread}
+          onMarkRead={markConversationRead}
+          onMarkUnread={markConversationUnread}
+          onMembers={() => {
+            membersOpen = true;
+          }}
+        />
+      </div>
+    </header>
+    {#key mergeId}
+      <TimelineList
+        bind:this={timelineList}
+        {timeline}
+        itemRoomIds={timeline.itemRoomIds}
+        {sourceBadges}
+        membersFor={memberLoader.membersFor}
+        encryptedFor={childEncrypted}
+        backgroundRoomId={merge?.primary}
+        {focusEventId}
+        onRequestHistory={requestHistory}
+        onRequestFuture={requestFuture}
+        onRead={markRead}
+        callbacks={timelineCallbacks}
+        onJumpToEvent={jumpToEvent}
+        readOnly={permissions ? !permissions.can_post : false}
+        canRedactOthers={permissions?.can_redact_others ?? false}
+        currentUserId={core.session?.user_id ?? null}
+        scrollLocked={profileOpen || receiptsOpen}
+        {typingUsers}
+        footTrailingVisible={showReceiptFooter && timelineAtBottom && latestReadBy.length > 0}
+        bind:nearLatest={timelineAtBottom}
+      >
+        {#snippet footTrailing()}
+          {#if showReceiptFooter}
+            <RoomReadReceipts
+              bind:open={receiptsOpen}
+              readers={latestReadBy}
+              members={receiptMembers}
+              visible={timelineAtBottom}
+              onMemberProfile={openReceiptProfile}
+            />
+          {/if}
+        {/snippet}
+      </TimelineList>
+    {/key}
+    {#if merge}
+      <div class="composer-dock" onfocusin={(event) => timelineList?.composerFocused(event)}>
+        {#key mergeId}
+          <ScheduledMessages roomId={activeTargetRoomId} roomIds={childRoomIds} />
+          <ConversationComposer
+            bind:this={composer}
+            {conversation}
+            roomId={activeTargetRoomId}
+            onSchedule={conversation.schedule}
+            roomName={activeTargetRoomName}
+            draftScope={mergeId}
+            readOnly={permissions ? !permissions.can_post : false}
+            encrypted={activeTargetRoom?.encrypted ?? null}
+            onDeleteEdited={(eventId, reason) => {
+              conversation.redact(eventId, reason);
+            }}
+            {onEditLast}
+          >
+            {#snippet targetPicker()}
+              <MergeTargetPicker
+                children={merge.children}
+                rooms={roomList.rooms}
+                activeRoomId={activeTargetRoomId}
+                autoFollow={merge.autoFollow}
+                onPick={pickTarget}
+                onToggleAutoFollow={(enabled) => {
+                  mergedRooms.setAutoFollow(mergeId, enabled);
+                }}
+              />
+            {/snippet}
+          </ConversationComposer>
+        {/key}
+      </div>
+    {/if}
+  </div>
+
+  {#if thread !== null}
+    {@const current = thread}
+    {#key current.roomId + '\n' + current.rootEventId}
+      <!-- Replies act on the thread's own child room, so the handlers get
+           it as an argument instead of resolving it from the merged feed. -->
+      <MergedThreadPanel
+        roomId={current.roomId}
+        rootEventId={current.rootEventId}
+        focusEventId={threadEventId}
+        sidePanel={threadInPanel}
+        rootMessage={timeline.items.find((item) => item.event_id === current.rootEventId) ?? null}
+        members={memberLoader.membersFor(current.roomId)}
+        onClose={closeThread}
+        onSenderProfile={(userId: string, anchor: HTMLElement) => {
+          openProfile(userId, anchor, current.roomId);
         }}
-      >
-        <InfoIcon />
-      </IconButton>
-      <MergeHeaderMenu
-        {unread}
-        onMarkRead={markConversationRead}
-        onMarkUnread={markConversationUnread}
-        onMembers={() => {
-          membersOpen = true;
+        onMatrixLink={handleMatrixLink}
+        onCopyLink={(eventId: string, format?: 'matrix' | 'external') => {
+          copyEventLink(eventId, format, current.roomId);
         }}
       />
-    </div>
-  </header>
-  {#key mergeId}
-    <TimelineList
-      bind:this={timelineList}
-      {timeline}
-      itemRoomIds={timeline.itemRoomIds}
-      {sourceBadges}
-      membersFor={memberLoader.membersFor}
-      encryptedFor={childEncrypted}
-      {focusEventId}
-      onRequestHistory={requestHistory}
-      onRequestFuture={requestFuture}
-      onRead={markRead}
-      callbacks={timelineCallbacks}
-      onJumpToEvent={jumpToEvent}
-      readOnly={permissions ? !permissions.can_post : false}
-      canRedactOthers={permissions?.can_redact_others ?? false}
-      currentUserId={core.session?.user_id ?? null}
-      scrollLocked={profileOpen || receiptsOpen}
-      {typingUsers}
-      footTrailingVisible={showReceiptFooter && timelineAtBottom && latestReadBy.length > 0}
-      bind:nearLatest={timelineAtBottom}
-    >
-      {#snippet footTrailing()}
-        {#if showReceiptFooter}
-          <RoomReadReceipts
-            bind:open={receiptsOpen}
-            readers={latestReadBy}
-            members={receiptMembers}
-            visible={timelineAtBottom}
-            onMemberProfile={openReceiptProfile}
-          />
-        {/if}
-      {/snippet}
-    </TimelineList>
-  {/key}
-  {#if merge}
-    <div class="composer-dock" onfocusin={(event) => timelineList?.composerFocused(event)}>
-      {#key mergeId}
-        <ScheduledMessages roomId={activeTargetRoomId} roomIds={childRoomIds} />
-        <ConversationComposer
-          bind:this={composer}
-          {conversation}
-          roomId={activeTargetRoomId}
-          onSchedule={conversation.schedule}
-          roomName={activeTargetRoomName}
-          draftScope={mergeId}
-          readOnly={permissions ? !permissions.can_post : false}
-          encrypted={activeTargetRoom?.encrypted ?? null}
-          onDeleteEdited={(eventId, reason) => {
-            conversation.redact(eventId, reason);
-          }}
-          {onEditLast}
-        >
-          {#snippet targetPicker()}
-            <MergeTargetPicker
-              children={merge.children}
-              rooms={roomList.rooms}
-              activeRoomId={activeTargetRoomId}
-              autoFollow={merge.autoFollow}
-              onPick={pickTarget}
-              onToggleAutoFollow={(enabled) => {
-                mergedRooms.setAutoFollow(mergeId, enabled);
-              }}
-            />
-          {/snippet}
-        </ConversationComposer>
-      {/key}
-    </div>
+    {/key}
   {/if}
 </main>
 
@@ -758,11 +932,28 @@
     background: var(--surface-container);
     display: flex;
     flex: 1;
+    flex-direction: row;
+    height: 100%;
+    min-height: 0;
+    min-width: 0;
+    position: relative;
+  }
+
+  .merged-column {
+    display: flex;
+    flex: 1;
     flex-direction: column;
     height: 100%;
     min-height: 0;
     min-width: 0;
     position: relative;
+  }
+
+  .merged-column.thread-covered {
+    inset: 0;
+    pointer-events: none;
+    position: absolute;
+    visibility: hidden;
   }
 
   .composer-dock {

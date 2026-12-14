@@ -10,8 +10,8 @@ use matrix_sdk::ruma::events::AnyMessageLikeEventContent;
 use matrix_sdk::ruma::serde::Raw;
 use serde_json::value::RawValue;
 
-use crate::Core;
 use crate::ResultExt;
+use crate::SignedIn;
 use crate::protocol::{RpcCode, RpcError};
 
 /// Serialises key sharing so two schedules never distribute one session twice.
@@ -19,7 +19,7 @@ static KEY_SHARING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const LABEL: &str = "schedule_encrypt";
 
-impl Core {
+impl SignedIn {
     /// Encrypts `content` for `room` with its current Megolm session and
     /// returns the `m.room.encrypted` content. Devices that join the room
     /// after this call cannot read the message.
@@ -29,13 +29,13 @@ impl Core {
         content: &RawValue,
     ) -> Result<Box<RawValue>, RpcError> {
         let _sharing = KEY_SHARING.lock().await;
-        let client = self.client().await?;
+        let client = self.client().clone();
         let base = self.base_client().await?;
 
         if !room.are_members_synced() {
             room.sync_members()
                 .await
-                .map_err(|error| self.rpc_error(LABEL, &error))?;
+                .map_err(|error| self.core().rpc_error(LABEL, &error))?;
         }
         let members = self.active_room_members(&client, room).await?;
 
@@ -49,9 +49,9 @@ impl Core {
         let encrypted = machine
             .encrypt_room_event_raw(room.room_id(), "m.room.message", &plain)
             .await
-            .or_failed(self, LABEL)?;
+            .or_failed(self.core(), LABEL)?;
 
-        RawValue::from_string(encrypted.content.json().get().to_owned()).or_failed(self, LABEL)
+        RawValue::from_string(encrypted.content.json().get().to_owned()).or_failed(self.core(), LABEL)
     }
 
     /// The members whose devices the room key has to reach.
@@ -64,7 +64,7 @@ impl Core {
             .state_store()
             .get_user_ids(room.room_id(), RoomMemberships::ACTIVE)
             .await
-            .or_failed(self, LABEL)
+            .or_failed(self.core(), LABEL)
     }
 
     /// Looks up the device keys of the members whose keys are unknown or stale.
@@ -81,7 +81,7 @@ impl Core {
             .store()
             .load_tracked_users()
             .await
-            .or_failed(self, LABEL)?;
+            .or_failed(self.core(), LABEL)?;
         let unknown = members.iter().filter(|member| {
             tracked
                 .iter()
@@ -101,11 +101,11 @@ impl Core {
         let response = client
             .send(request)
             .await
-            .map_err(|error| self.rpc_error(LABEL, &error))?;
+            .map_err(|error| self.core().rpc_error(LABEL, &error))?;
         machine
             .mark_request_as_sent(&id, &response)
             .await
-            .or_failed(self, LABEL)
+            .or_failed(self.core(), LABEL)
     }
 
     /// Opens the Olm sessions that the room key travels inside of.
@@ -120,7 +120,7 @@ impl Core {
         let Some((id, request)) = machine
             .get_missing_sessions(members.iter().map(|member| &**member))
             .await
-            .or_failed(self, LABEL)?
+            .or_failed(self.core(), LABEL)?
         else {
             return Ok(());
         };
@@ -128,11 +128,11 @@ impl Core {
         let response = client
             .send(request)
             .await
-            .map_err(|error| self.rpc_error(LABEL, &error))?;
+            .map_err(|error| self.core().rpc_error(LABEL, &error))?;
         machine
             .mark_request_as_sent(&id, &response)
             .await
-            .or_failed(self, LABEL)
+            .or_failed(self.core(), LABEL)
     }
 
     /// Distributes the current room key, dropping it again when the delivery
@@ -146,7 +146,7 @@ impl Core {
         let requests = base
             .share_room_key(room.room_id())
             .await
-            .or_failed(self, LABEL)?;
+            .or_failed(self.core(), LABEL)?;
 
         for request in requests {
             let outgoing = send_event_to_device::v3::Request::new_raw(
@@ -157,7 +157,7 @@ impl Core {
             let sent = client
                 .send(outgoing)
                 .await
-                .map_err(|error| self.rpc_error(LABEL, &error));
+                .map_err(|error| self.core().rpc_error(LABEL, &error));
 
             let machine = base.olm_machine().await;
             let machine = machine.as_ref().ok_or(RpcCode::NotLoggedIn)?;
@@ -166,13 +166,13 @@ impl Core {
                     machine
                         .mark_request_as_sent(&request.txn_id, &response)
                         .await
-                        .or_failed(self, LABEL)?;
+                        .or_failed(self.core(), LABEL)?;
                 }
                 Err(error) => {
                     machine
                         .discard_room_key(room.room_id())
                         .await
-                        .or_failed(self, LABEL)?;
+                        .or_failed(self.core(), LABEL)?;
                     return Err(error);
                 }
             }
@@ -201,13 +201,13 @@ mod tests {
         matchers::{header, method, path, path_regex},
     };
 
-    use crate::{Core, session::Session, store::MemorySessionStore};
+    use crate::{Core, store::MemorySessionStore};
 
     const SECRET: &str = "the plaintext that must stay off the wire";
     const OWN_TOKEN: &str = "1234";
 
     /// A `Core` whose account is `client`, registered under `store_id` so
-    /// that `Core::base_client` resolves.
+    /// that `SignedIn::base_client` resolves.
     async fn core_for(
         server: &MatrixMockServer,
         client: &matrix_sdk::Client,
@@ -223,14 +223,44 @@ mod tests {
         core.persist("a1", store_id, &persisted, None)
             .await
             .unwrap();
-        *core.session.write().await = Some(Session {
-            account_id: "a1".to_owned(),
-            client: client.clone(),
-            sync_service: Arc::new(SyncService::builder(client.clone()).build().await.unwrap()),
-            homeserver: server.server().uri(),
-            oauth: false,
-        });
+        crate::test_support::set_session(
+            &core,
+            Some(crate::session::Session {
+                account_id: "a1".to_owned(),
+                client: client.clone(),
+                sync_service: Arc::new(
+                    SyncService::builder(client.clone()).build().await.unwrap(),
+                ),
+                homeserver: server.server().uri(),
+                oauth: false,
+                state: Arc::default(),
+            }),
+        );
         core
+    }
+
+    /// Mounts the `/versions` and homeserver capabilities responses that
+    /// advertise delayed event support.
+    async fn mount_delayed_event_support(server: &MatrixMockServer) {
+        Mock::given(method("GET"))
+            .and(path("/_matrix/client/versions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"versions": ["v1.13"], "unstable_features": {"org.matrix.msc4140": true}}),
+            ))
+            .mount(server.server())
+            .await;
+        server
+            .mock_get_homeserver_capabilities()
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "capabilities": {
+                    "org.matrix.msc4140.delayed_events": {
+                        "max_delay_ms": 86_400_000,
+                        "max_scheduled": 10
+                    }
+                }
+            })))
+            .mount()
+            .await;
     }
 
     fn body_of(request: &wiremock::Request) -> Value {
@@ -322,13 +352,7 @@ mod tests {
         );
         let client = crate::session::mock_account_client(&server, &store_id).await;
         client.reset_supported_versions().await.unwrap();
-        Mock::given(method("GET"))
-            .and(path("/_matrix/client/versions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(
-                json!({"versions": ["v1.13"], "unstable_features": {"org.matrix.msc4140": true}}),
-            ))
-            .mount(server.server())
-            .await;
+        mount_delayed_event_support(&server).await;
 
         let factory = EventFactory::new().room(&room_id).sender(own_id);
         server
@@ -371,7 +395,8 @@ mod tests {
             .await;
 
         let core = core_for(&server, &client, &store, &store_id).await;
-        let delay_id = core
+        let session = core.signed_in().unwrap();
+        let delay_id = session
             .schedule_message(
                 &room_id,
                 RoomMessageEventContent::text_plain(SECRET),

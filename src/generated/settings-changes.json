@@ -1,13 +1,18 @@
 {
-  "v26.11.4": {
+  "v26.12.3": {
     "added": [
-      "hideSentBeforeJoined"
+      "confirmCallSwitch",
+      "messageLongSwipeAction",
+      "messageSwipeEndAction",
+      "messageLongSwipeEndAction",
+      "doubleTapAction"
     ],
     "changed": []
   },
-  "v26.11.3": {
+  "v26.12.2": {
     "added": [
-      "bannerFit"
+      "inputMode",
+      "compactEmbeds"
     ],
     "changed": []
   }

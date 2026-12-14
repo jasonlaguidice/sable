@@ -25,7 +25,6 @@ export type CompletedPushNotification = PushNotification & { callExpiresAtMs?: n
 export function isRtcInvite(notification: Pick<PushNotification, 'type'>): boolean {
   return (
     notification.type === 'm.rtc.invite' ||
-    notification.type === 'm.rtc.notification' ||
     notification.type === 'org.matrix.msc4075.rtc.notification'
   );
 }
@@ -49,10 +48,12 @@ export function readPushFetch(value: unknown): PushFetchView | null {
       content: event.content ?? null,
       sender: event.sender,
       sender_display_name: text(event.sender_display_name) ?? null,
+      sender_avatar_url: text(event.sender_avatar_url) ?? null,
       room_name: text(event.room_name) ?? '',
       room_avatar_url: text(event.room_avatar_url) ?? null,
       encrypted: event.encrypted === true,
       noisy: event.noisy === true,
+      mention: event.mention === true,
     },
   };
 }
@@ -182,7 +183,6 @@ async function prepareRtcInvite(
               ['m.room.power_levels', ''],
               ['m.room.create', ''],
               ['org.matrix.msc3401.call.member', '*'],
-              ['m.call.member', '*'],
             ],
           },
         },

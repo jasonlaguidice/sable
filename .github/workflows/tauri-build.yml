@@ -218,8 +218,9 @@ jobs:
         with:
           ref: ${{ needs.setup-release.outputs.ref }}
           persist-credentials: false
-      # The Dockerfile only copies `dist`, so the image reuses the bundle
-      # build-web already produced for the desktop packages.
+      # The Dockerfile takes its bundle from the named `dist` build context,
+      # so the image reuses what build-web already produced for the desktop
+      # packages.
       - name: Download web assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -248,6 +249,7 @@ jobs:
           for attempt in 1 2 3; do
             if docker buildx build . \
               --file packaging/docker/Dockerfile \
+              --build-context dist=dist \
               --platform "linux/$ARCH" \
               --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
               --label "org.opencontainers.image.revision=$REVISION" \
@@ -402,15 +404,48 @@ jobs:
         shell: bash
         env:
           PLATFORM: ${{ matrix.platform }}
-        run: pnpm --dir electron package "$PLATFORM"
+        run: |
+          sign_args=()
+          if [ "$RUNNER_OS" = macOS ]; then
+            if [ -n "${APPLE_CERTIFICATE:-}" ]; then
+              # electron-builder takes the key's path, not its ID, from APPLE_API_KEY.
+              export APPLE_API_KEY="$APPLE_API_KEY_PATH"
+              export CSC_KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+              sign_args=(-c.mac.identity=NXLJ6G3CP7 -c.mac.hardenedRuntime=true -c.forceCodeSigning=true)
+            else
+              case "$VERSION" in
+                *-nightly.*) unset APPLE_API_ISSUER APPLE_API_KEY_ID ;;
+                *) echo 'APPLE_CERTIFICATE is required to build a stable macOS release.' >&2; exit 1 ;;
+              esac
+            fi
+          fi
+          if [ "$RUNNER_OS" = Windows ]; then
+            # Git Bash's perl lacks modules that OpenSSL's Configure loads.
+            export OPENSSL_SRC_PERL='C:/Strawberry/perl/bin/perl.exe'
+          fi
+          pnpm --dir electron package "$PLATFORM" "${sign_args[@]}"
+      - name: Remove the signing keychain
+        if: ${{ always() && runner.os == 'macOS' && env.APPLE_CERTIFICATE != '' }}
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
       - name: Upload native addon symbols
-        if: ${{ runner.os == 'Linux' }}
-        run: node scripts/ci/upload-sentry-symbols.mjs electron/dist
+        shell: bash
+        run: |
+          args=()
+          if [ "$RUNNER_OS" = Linux ]; then
+            shopt -s nullglob
+            executables=(electron/release/linux*-unpacked/sable{,-nightly})
+            if [ "${#executables[@]}" -eq 1 ]; then
+              args=(--electron "${executables[0]}")
+            else
+              echo "::warning::Expected one Electron executable, found ${#executables[@]}; Electron symbols are not mirrored"
+            fi
+          fi
+          node scripts/ci/upload-sentry-symbols.mjs "${args[@]}" electron/dist
       - name: Verify native core shutdown
-        if: ${{ runner.os == 'Linux' }}
+        if: ${{ runner.os != 'Windows' }}
         run: SABLE_NODE_ADDON="$PWD/electron/dist/sable_node.node" node --test crates/sable-node/tests/native-lifecycle.mjs
       - name: Verify native core shutdown in Electron
-        if: ${{ runner.os == 'Linux' }}
+        if: ${{ runner.os != 'Windows' }}
         run: ELECTRON_RUN_AS_NODE=1 SABLE_NODE_ADDON="$PWD/electron/dist/sable_node.node" pnpm --dir electron exec electron --test "$PWD/crates/sable-node/tests/native-lifecycle.mjs"
       - name: Publish Electron bundles and update metadata
         shell: bash

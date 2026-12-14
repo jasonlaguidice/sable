@@ -203,6 +203,27 @@ describe('attachVia', () => {
     expect(doc && serializeComposer(doc).body).toBe('#Sable later');
   });
 
+  test('replaces only the placeholder server', () => {
+    const editor = open();
+    for (const server of ['own.example', 'chosen.example']) {
+      editor.insert(
+        composerSchema.nodes.mention.create({
+          userId: '!abc:example.org',
+          name: '#Sable',
+          via: [server],
+        })
+      );
+    }
+
+    editor.attachVia('!abc:example.org', ['busy.example'], 'own.example');
+    const doc = editor.doc();
+    const formatted = doc && serializeComposer(doc).formatted;
+
+    expect(formatted).toContain('via=busy.example');
+    expect(formatted).toContain('via=chosen.example');
+    expect(formatted).not.toContain('via=own.example');
+  });
+
   test('does not become its own undo step', () => {
     const editor = open();
     editor.insert(roomMention());
@@ -1178,6 +1199,17 @@ describe('block editing', () => {
   });
 });
 
+test('newline breaks the line without submitting', () => {
+  const submit = vi.fn();
+  const editor = openWith({ onSubmit: submit });
+  editor.setText('hi');
+
+  editor.newline();
+
+  expect(submit).not.toHaveBeenCalled();
+  expect(editor.doc()?.firstChild?.lastChild?.type.name).toBe('hard_break');
+});
+
 test('the enter key hint follows the preference', () => {
   const editor = open();
   expect(surface().getAttribute('enterkeyhint')).toBe('send');
@@ -1903,6 +1935,20 @@ describe('soft breaks leave a heading and a quote', () => {
 
     const doc = editor.doc();
     expect(doc && serializeComposer(doc).formatted).toBe('<h1>Title</h1><p>body</p>');
+  });
+
+  test('shift+enter in a collapsible section title moves to its body', () => {
+    preferences.richTextComposer = true;
+    const editor = open();
+    editor.format('details');
+    type(editor, 'Title');
+    press(editor, 'Enter', true);
+    type(editor, 'hidden');
+
+    const doc = editor.doc();
+    expect(doc && serializeComposer(doc).formatted).toBe(
+      '<details><summary>Title</summary><p>hidden</p></details>'
+    );
   });
 
   test('a second shift+enter on the blank last line of a quote leaves it', () => {

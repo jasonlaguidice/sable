@@ -19,19 +19,23 @@
   import DialogFrame from '#lib/ui/primitives/DialogFrame.svelte';
   import FormField from '#lib/ui/primitives/FormField.svelte';
   import IconButton from '#lib/ui/primitives/IconButton.svelte';
+  import SearchField from '#lib/ui/primitives/SearchField.svelte';
   import SettingsRow from '#lib/ui/primitives/SettingsRow.svelte';
   import SettingsSection from '#lib/ui/primitives/SettingsSection.svelte';
   import Switcher from '#lib/ui/primitives/Switcher.svelte';
   import Switch from '#lib/ui/primitives/Switch.svelte';
   import TextArea from '#lib/ui/primitives/TextArea.svelte';
   import TextInput from '#lib/ui/primitives/TextInput.svelte';
+  import { isComposingKey } from '#lib/ui/shortcuts/binding.js';
   import { holdUnsaved } from '#lib/ui/unsaved-guard.js';
+  import { VirtualWindow } from '#lib/ui/virtual-window.svelte.js';
   import { uprightImageBytes } from '#lib/ui/upright-jpeg.js';
 
   import {
     ALL_USAGES,
     emptyDraft,
     invalidShortcode,
+    matchingImages,
     normalizeShortcode,
     packDraft,
     shortcodeWithoutExtension,
@@ -45,6 +49,9 @@
   import { readImageInfo } from './read-image-info.js';
 
   import '#lib/ui/primitives/settings-row.css';
+
+  const ESTIMATED_ROW_HEIGHT = 56;
+  const OVERSCAN_ROWS = 8;
 
   interface PendingImage {
     file: File;
@@ -69,6 +76,7 @@
   let avatarUploading = $state(false);
   let failed = $state(false);
   let renaming = $state<string | null>(null);
+  let focused = $state<string | null>(null);
   let renameDraft = $state('');
   let bodyDraft = $state('');
   let pending = $state<PendingImage[]>([]);
@@ -83,6 +91,26 @@
     dirty ? invalidShortcode([...current.images, ...pending], saved.images) : null
   );
   let leaving = $state.raw<{ proceed: () => void; stay?: () => void } | null>(null);
+
+  let query = $state('');
+  let shownImages = $derived(matchingImages(current.images, query));
+
+  const imageWindow = new VirtualWindow(() => ({
+    count: shownImages.length,
+    key: (index) => shownImages[index].shortcode,
+    estimate: ESTIMATED_ROW_HEIGHT,
+    overscan: OVERSCAN_ROWS,
+    keep: shownImages.findIndex((image) => image.shortcode === (renaming ?? focused)),
+  }));
+
+  // The editor is hosted in several scroll areas, so the list finds the one around it.
+  function scrollAncestor(list: HTMLElement) {
+    let parent = list.parentElement;
+    while (parent && !/auto|scroll/.test(getComputedStyle(parent).overflowY)) {
+      parent = parent.parentElement;
+    }
+    return parent ? imageWindow.scroller(parent) : undefined;
+  }
 
   holdUnsaved({
     dirty: () => canEdit && dirty && leaving === null,
@@ -467,7 +495,8 @@
               disabled={busy}
               {@attach focusWhenAdded(entry.preview)}
               onkeydown={(event: KeyboardEvent) => {
-                if (event.key === 'Enter' && rejected === null) void apply();
+                if (event.key === 'Enter' && !isComposingKey(event) && rejected === null)
+                  void apply();
               }}
             />
             <IconButton
@@ -487,9 +516,32 @@
     {/if}
 
     {#if current.images.length > 0}
-      <ul class="settings-rows">
-        {#each current.images as image (image.shortcode)}
-          <SettingsRow title=":{image.shortcode}:" description={image.body ?? undefined}>
+      <div class="settings-form">
+        <SearchField bind:value={query} label={i18n.t('emotes.searchImages')} />
+      </div>
+      {#if shownImages.length === 0}
+        <p class="status settings-form">{i18n.t('emotes.noImageMatches')}</p>
+      {/if}
+      <ul
+        class="settings-rows"
+        style:padding-block="{imageWindow.spaceBefore}px {imageWindow.spaceAfter}px"
+        {@attach scrollAncestor}
+        {@attach imageWindow.start}
+      >
+        {#each imageWindow.items as { index } (shownImages[index]?.shortcode)}
+          {@const image = shownImages[index]}
+          <SettingsRow
+            title=":{image.shortcode}:"
+            description={image.body ?? undefined}
+            data-index={index}
+            onfocusin={() => {
+              focused = image.shortcode;
+            }}
+            onfocusout={() => {
+              focused = null;
+            }}
+            {@attach imageWindow.measure}
+          >
             {#snippet before()}
               <MediaImage
                 source={image.url}
@@ -525,7 +577,7 @@
                   bind:value={renameDraft}
                   aria-label={i18n.t('emotes.shortcode')}
                   onkeydown={(event: KeyboardEvent) => {
-                    if (event.key === 'Enter') {
+                    if (event.key === 'Enter' && !isComposingKey(event)) {
                       commitRename(image);
                       if (rejected === null) void apply();
                     }
@@ -537,7 +589,7 @@
                   aria-label={i18n.t('emotes.body')}
                   placeholder={i18n.t('emotes.body')}
                   onkeydown={(event: KeyboardEvent) => {
-                    if (event.key === 'Enter') {
+                    if (event.key === 'Enter' && !isComposingKey(event)) {
                       commitRename(image);
                       if (rejected === null) void apply();
                     }

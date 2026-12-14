@@ -2,13 +2,14 @@
 
 import { afterEach, expect, test, vi } from 'vitest';
 
-import type { TimelineItemView } from '#src/generated/protocol';
+import type { TimelineItemView, UrlPreviewView } from '#src/generated/protocol';
+import { previewWhitelistEntry } from '#lib/features/room/media/link-preview.js';
 
 import type { CoreClient } from '#lib/core/client.svelte.js';
 import type { PersonaStore } from '#lib/personas/personas.svelte.js';
 import type { RoomTimeline } from '#lib/rooms/timeline.svelte.js';
 
-import { clearDrafts } from '#lib/composer/composer-drafts.svelte.js';
+import { clearDrafts, writeEdit } from '#lib/composer/composer-drafts.svelte.js';
 import { ScheduledOriginalKept } from '#lib/features/composer/send-failure.js';
 import { setPreference } from '#lib/settings/preferences.svelte.js';
 import { composerSchema } from '#lib/features/composer/editor/schema.js';
@@ -42,7 +43,8 @@ function setup(
   store: Partial<PersonaStore> = {},
   beforeSend?: () => Promise<void>,
   threadRoot: string | null = null,
-  canRedactOwn?: () => boolean
+  canRedactOwn?: () => boolean,
+  findItem?: (eventId: string) => TimelineItemView | undefined
 ) {
   const sendMessage = vi.fn((..._args: unknown[]) => Promise.resolve());
   const editMessage = vi.fn((..._args: unknown[]) => Promise.resolve());
@@ -59,8 +61,10 @@ function setup(
   const schedule = vi.fn(() => Promise.resolve('delay'));
   const sendGesture = vi.fn(() => Promise.resolve());
   const toggleReaction = vi.fn(() => Promise.resolve());
-  const urlPreview = vi.fn(() => Promise.resolve(null));
+  const urlPreview = vi.fn((): Promise<UrlPreviewView | null> => Promise.resolve(null));
+  const preparePreviewImages = vi.fn(() => Promise.resolve(null));
   const setTyping = vi.fn((..._args: unknown[]) => Promise.resolve());
+  const prepareToEncrypt = vi.fn((..._args: unknown[]) => Promise.resolve());
   const core = {
     session: { user_id: userId },
     media: {
@@ -79,7 +83,9 @@ function setup(
         sendGesture,
         react: toggleReaction,
         urlPreview,
+        preparePreviewImages,
         setTyping,
+        prepareToEncrypt,
       },
       account: {},
     },
@@ -115,7 +121,9 @@ function setup(
     sendGesture,
     toggleReaction,
     urlPreview,
+    preparePreviewImages,
     setTyping,
+    prepareToEncrypt,
     timeline,
     conversation: new Conversation({
       core,
@@ -125,6 +133,7 @@ function setup(
       beforeSend,
       threadRoot,
       canRedactOwn,
+      findItem,
     }),
   };
 }
@@ -148,7 +157,13 @@ test('quick reactions resume live before choosing the latest message', async () 
     { ...item('$pending', '@kris:example.org'), event_id: null },
     withRowFields({
       ...item('$redacted', '@ana:example.org'),
-      content: { kind: 'redacted', reason: null, redacted_by: null },
+      content: {
+        kind: 'redacted',
+        reason: null,
+        redacted_by: null,
+        redaction_id: null,
+        pruned: false,
+      },
     }),
   ];
   live.resolve(undefined);
@@ -179,6 +194,24 @@ test('typing is announced to a room id', async () => {
   const fixture = setup([], '@kris:example.org');
   await fixture.conversation.setTyping(ROOM, true);
   expect(fixture.setTyping).toHaveBeenCalledWith({ room_id: ROOM, typing: true });
+});
+
+test('typing prepares the room key once a minute per room', async () => {
+  vi.useFakeTimers();
+  try {
+    const fixture = setup([], '@kris:example.org');
+    await fixture.conversation.setTyping(ROOM, true);
+    await fixture.conversation.setTyping(ROOM, true);
+    await fixture.conversation.setTyping(ROOM, false);
+    expect(fixture.prepareToEncrypt).toHaveBeenCalledTimes(1);
+    expect(fixture.prepareToEncrypt).toHaveBeenCalledWith({ room_id: ROOM });
+
+    vi.advanceTimersByTime(60_000);
+    await fixture.conversation.setTyping(ROOM, true);
+    expect(fixture.prepareToEncrypt).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 test('quick reactions do nothing in an empty room', async () => {
@@ -333,6 +366,21 @@ test('a reply survives leaving the room and coming back', () => {
 
   const returned = setup(items, '@kris:example.org');
   expect(returned.conversation.context?.eventId).toBe('$one:example.org');
+
+  returned.conversation.clearContext();
+  expect(setup(items, '@kris:example.org').conversation.context).toBeNull();
+});
+
+test('a saved edit comes back ahead of a reply and ends with the edit', () => {
+  const items = [item('$one:example.org', '@ana:example.org')];
+  setup(items, '@kris:example.org').conversation.reply('$one:example.org');
+  writeEdit(ROOM, {
+    context: { kind: 'edit', eventId: '$mine:example.org', body: 'x' },
+    doc: null,
+  });
+
+  const returned = setup(items, '@kris:example.org');
+  expect(returned.conversation.context?.kind).toBe('edit');
 
   returned.conversation.clearContext();
   expect(setup(items, '@kris:example.org').conversation.context).toBeNull();
@@ -631,6 +679,24 @@ test('editing a pending message uses its transaction ID', async () => {
   );
 });
 
+test('an edit started while sending targets the event once it is sent', async () => {
+  const pending = {
+    ...item('local-id', '@kris:example.org'),
+    event_id: null,
+    transaction_id: 'transaction-1',
+  };
+  const fixture = setup([pending], '@kris:example.org');
+  fixture.conversation.edit('transaction-1', 'typo');
+  fixture.timeline.items = [{ ...pending, event_id: '$sent', transaction_id: null }];
+  await fixture.conversation.sendMessage(ROOM, 'corrected');
+  expect(fixture.editMessage).toHaveBeenCalledWith(
+    ROOM,
+    '$sent',
+    'corrected',
+    expect.objectContaining({ transaction_id: null })
+  );
+});
+
 test('editing a file caption replaces the caption and keeps the attachment', async () => {
   const file = withRowFields({
     ...item('$file', '@kris:example.org'),
@@ -771,6 +837,46 @@ test('keeps an edited message kind and persona when returning to live drops its 
     '$original',
     'after',
     expect.objectContaining({ kind: 'emote', persona: original.per_message_profile })
+  );
+});
+
+test('editing a message shown from outside the timeline keeps its title, kind and persona', async () => {
+  const post = withRowFields({
+    ...item('$post', '@kris:example.org'),
+    content: {
+      kind: 'message',
+      body: 'waves',
+      html: 'waves',
+      msgtype: 'emote',
+      edited: false,
+      jumbo: null,
+    },
+    forum_title: 'Release notes',
+    per_message_profile: { display_name: 'Ghost', avatar_url: null },
+  } as TimelineItemView);
+  const { conversation, editMessage } = setup(
+    [],
+    '@kris:example.org',
+    {},
+    undefined,
+    null,
+    undefined,
+    (eventId) => (eventId === '$post' ? post : undefined)
+  );
+
+  conversation.edit('$post', 'waves');
+  expect(conversation.forumTitle).toBe('Release notes');
+  await conversation.sendMessage(ROOM, 'waves back');
+
+  expect(editMessage).toHaveBeenCalledWith(
+    ROOM,
+    '$post',
+    'waves back',
+    expect.objectContaining({
+      kind: 'emote',
+      persona: post.per_message_profile,
+      forum_title: 'Release notes',
+    })
   );
 });
 
@@ -985,7 +1091,7 @@ function rescheduling(
 test('saving an edited server-side schedule books the new one before cancelling the old', async () => {
   const { conversation, cancel, calls } = rescheduling();
   const dueTs = Date.now() + 60_000;
-  conversation.editScheduled('old', 'typo', null, { source: 'server', dueTs });
+  conversation.editScheduled('old', 'typo', null, { dueTs });
 
   await conversation.schedule(ROOM, 'fixed', null, dueTs + 60_000);
 
@@ -997,7 +1103,7 @@ test('saving an edited server-side schedule books the new one before cancelling 
 
 test('a failed reschedule keeps the original and the edit', async () => {
   const { conversation, cancel } = rescheduling(() => Promise.reject(new Error('offline')));
-  conversation.editScheduled('old', 'typo', null, { source: 'server', dueTs: null });
+  conversation.editScheduled('old', 'typo', null, { dueTs: null });
 
   await expect(conversation.schedule(ROOM, 'fixed', null, Date.now() + 60_000)).rejects.toThrow(
     'offline'
@@ -1011,7 +1117,7 @@ test('an original that cannot be cancelled is reported, not dropped silently', a
   const { conversation, schedule } = rescheduling(undefined, () =>
     Promise.reject(new Error('gone'))
   );
-  conversation.editScheduled('old', 'typo', null, { source: 'server', dueTs: null });
+  conversation.editScheduled('old', 'typo', null, { dueTs: null });
 
   await expect(
     conversation.schedule(ROOM, 'fixed', null, Date.now() + 60_000)
@@ -1041,7 +1147,7 @@ test('a reply the SDK has not filled asks the core for its details once', async 
     session: { user_id: '@kris:example.org' },
     rpc: { timeline: { fetchEventDetails } },
   } as unknown as CoreClient;
-  const timeline = { items: [reply, filled] } as unknown as RoomTimeline;
+  const timeline = { items: [reply, filled], subscriptionId: 7 } as unknown as RoomTimeline;
   const conversation = new Conversation({
     core,
     personas: {} as PersonaStore,
@@ -1058,6 +1164,7 @@ test('a reply the SDK has not filled asks the core for its details once', async 
     room_id: ROOM,
     event_id: '$reply:example.org',
     thread_root: null,
+    subscription: 7,
   });
 });
 
@@ -1126,6 +1233,17 @@ test('editing steps forward to the next own message and leaves after the last', 
 });
 
 const LINKS = '<p><a href="https://a.example/">a</a> <a href="https://b.example/">b</a></p>';
+
+test('a link preview shown in the composer has its images prepared for the send', async () => {
+  setPreference('encryptedUrlPreviews', true);
+  const fixture = setup([], '@kris:example.org');
+  const preview = previewWhitelistEntry('https://a.example/');
+  fixture.urlPreview.mockResolvedValueOnce(preview);
+
+  await fixture.conversation.loadLinkPreview('https://a.example/');
+
+  expect(fixture.preparePreviewImages).toHaveBeenCalledWith({ room_id: ROOM, previews: [preview] });
+});
 
 test('a dismissed link is not previewed and the dismissal is spent by the send', async () => {
   setPreference('encryptedUrlPreviews', true);

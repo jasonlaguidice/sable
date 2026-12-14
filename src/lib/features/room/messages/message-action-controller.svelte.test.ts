@@ -3,12 +3,18 @@ import { expect, test, vi } from 'vitest';
 import type { CoreClient } from '#lib/core/client.svelte.js';
 import type { TimelineItemView, UrlPreviewView } from '#src/generated/protocol';
 import { toasts } from '#lib/ui/toasts.svelte.js';
+import { preferences } from '#lib/settings/preferences.svelte.js';
 import { MessageActionExecutor } from './message-action-controller.svelte.js';
 import { withRowFields } from '#lib/features/room/timeline/row-fixtures.js';
 
 const writeClipboard = vi.fn((_text?: string) => Promise.resolve());
 vi.mock('#lib/platform/clipboard.js', () => ({
   copyText: (text: string) => writeClipboard(text),
+}));
+
+const server = vi.hoisted(() => ({ unredacted: false }));
+vi.mock('#lib/core/server-support.svelte.js', () => ({
+  serverSupport: () => ({ unredacted_events: server.unredacted }),
 }));
 
 function message(): TimelineItemView {
@@ -71,13 +77,15 @@ function fixture() {
     encryption: string | null;
   }>();
   const removeLinkPreviews = vi.fn(() => Promise.resolve());
+  const sendRedaction = vi.fn(() => Promise.resolve('$redaction'));
   const deps = {
     core: {
+      session: { user_id: '@mod:example.org' },
       commands: {
         imagePacks: vi.fn(),
       },
       rpc: {
-        messages: { removeLinkPreviews },
+        messages: { removeLinkPreviews, sendRedaction },
         timeline: { eventSource: vi.fn(() => source.promise) },
       },
     } as unknown as CoreClient,
@@ -85,12 +93,14 @@ function fixture() {
     pinnedEvents: { has: vi.fn(() => false), toggle: vi.fn(async () => {}) },
     bookmarks: { has: vi.fn(() => false), toggle: vi.fn(async () => {}) },
     dialogs: { open: vi.fn() },
+    isDirect: vi.fn(() => false),
   };
   return {
     context,
     deps,
     source,
     removeLinkPreviews,
+    sendRedaction,
     executor: new MessageActionExecutor(() => context, deps),
   };
 }
@@ -169,4 +179,66 @@ test('copying message text writes to clipboard and shows confirmation toast', as
   await Promise.resolve();
   expect(writeClipboard).toHaveBeenCalledWith('hello');
   expect(toasts.items.at(-1)?.message).toBe('Copied');
+});
+
+test('a direct chat does not offer deleted content to the people in it', () => {
+  const { context, deps, executor } = fixture();
+  context.item.is_own = false;
+  context.item.content = {
+    kind: 'redacted',
+    reason: null,
+    redacted_by: null,
+    redaction_id: null,
+    pruned: false,
+  };
+  context.canRedactOthers = true;
+  server.unredacted = true;
+  expect(executor.actions.onViewRedacted).toBeDefined();
+  deps.isDirect.mockReturnValue(true);
+  expect(executor.actions.onViewRedacted).toBeUndefined();
+  server.unredacted = false;
+});
+
+test('developer tools offer deleted content without the redact level when the server supports it', () => {
+  const { context, executor } = fixture();
+  context.item.is_own = false;
+  context.item.content = {
+    kind: 'redacted',
+    reason: null,
+    redacted_by: null,
+    redaction_id: null,
+    pruned: false,
+  };
+  server.unredacted = true;
+  expect(executor.actions.onViewRedacted).toBeUndefined();
+  preferences.developerTools = true;
+  expect(executor.actions.onViewRedacted).toBeDefined();
+  server.unredacted = false;
+  expect(executor.actions.onViewRedacted).toBeUndefined();
+  context.canRedactOthers = true;
+  context.item.redacted_on_ban = true;
+  expect(executor.actions.onViewRedacted).toBeDefined();
+  preferences.developerTools = false;
+});
+
+test('a deletion reason is removed by redacting its redaction, by whoever may redact it', () => {
+  const { context, sendRedaction, executor } = fixture();
+  context.item.is_own = false;
+  context.item.content = {
+    kind: 'redacted',
+    reason: 'rude',
+    redacted_by: '@mod:example.org',
+    redaction_id: '$redaction',
+    pruned: false,
+  };
+  executor.actions.onRemoveRedactionReason?.();
+  expect(sendRedaction).toHaveBeenCalledWith({ room_id: '!room', event_id: '$redaction' });
+
+  context.item.content.redacted_by = null;
+  expect(executor.actions.onRemoveRedactionReason).toBeUndefined();
+  context.canRedactOthers = true;
+  expect(executor.actions.onRemoveRedactionReason).toBeDefined();
+
+  context.item.content.reason = null;
+  expect(executor.actions.onRemoveRedactionReason).toBeUndefined();
 });

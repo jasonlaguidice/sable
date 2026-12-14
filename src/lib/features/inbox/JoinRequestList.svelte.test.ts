@@ -2,8 +2,11 @@
 
 import { render, screen, within } from '@testing-library/svelte';
 import { userEvent } from '@testing-library/user-event';
+import { tick } from 'svelte';
 import { beforeEach, expect, test, vi } from 'vitest';
 import type {
+  CoreEvent,
+  InviteHistoryView,
   MemberView,
   RoomPermissionsView,
   RoomListItemView,
@@ -28,7 +31,7 @@ Object.assign(core.rpc.members, {
   permissions: vi.fn<(params: { room_id: string }) => Promise<RoomPermissionsView>>(),
   denyKnock: vi.fn<(params: { room_id: string; user_id: string }) => Promise<null>>(),
 });
-Object.assign(core.rpc.rooms, { invite: vi.fn<() => Promise<null>>() });
+Object.assign(core.rpc.rooms, { invite: vi.fn<() => Promise<InviteHistoryView>>() });
 const roomList = new RoomList(core as unknown as CoreClient);
 const room = {
   room_id: '!room:example.org',
@@ -69,7 +72,7 @@ beforeEach(() => {
   });
   core.rpc.members.permissions.mockReset().mockResolvedValue(permissions);
   core.rpc.members.list.mockReset().mockResolvedValue([alice]);
-  core.rpc.rooms.invite.mockReset().mockResolvedValue(null);
+  core.rpc.rooms.invite.mockReset().mockResolvedValue('not_shared');
   core.rpc.members.denyKnock.mockReset().mockResolvedValue(null);
   roomList.rooms = [room];
 });
@@ -105,7 +108,7 @@ test('approves room requests and denies space requests', async () => {
   });
 });
 
-test('loads all requests with one RPC on mount and each room-list update', async () => {
+test('loads all requests with one RPC, and again only when the rooms change', async () => {
   roomList.rooms = [room, space];
   render(JoinRequestList);
   await screen.findByText('Alice');
@@ -114,11 +117,52 @@ test('loads all requests with one RPC on mount and each room-list update', async
   expect(core.rpc.members.list).not.toHaveBeenCalled();
 
   roomList.rooms = [{ ...room }, { ...space }];
+  await tick();
+  expect(core.rpc.members.joinRequests).toHaveBeenCalledOnce();
+
+  roomList.rooms = [room];
   await vi.waitFor(() => {
     expect(core.rpc.members.joinRequests).toHaveBeenCalledTimes(2);
   });
   expect(core.rpc.members.permissions).not.toHaveBeenCalled();
   expect(core.rpc.members.list).not.toHaveBeenCalled();
+});
+
+test('does not reload when a new message reorders the rooms', async () => {
+  roomList.rooms = [room, space];
+  render(JoinRequestList);
+  await screen.findByText('Alice');
+
+  const latest = { event_id: '$new' } as RoomListItemView['latest_event'];
+  roomList.rooms = [{ ...space, latest_event: latest }, room];
+  await tick();
+  expect(core.rpc.members.joinRequests).toHaveBeenCalledOnce();
+
+  roomList.rooms = [{ ...space, join_rule: 'invite' }, room];
+  await vi.waitFor(() => {
+    expect(core.rpc.members.joinRequests).toHaveBeenCalledTimes(2);
+  });
+});
+
+test('loads again when someone asks to join a room', async () => {
+  let emit!: (event: CoreEvent) => void;
+  core.subscribeEvents.mockImplementationOnce((listener) => {
+    emit = listener;
+    return () => {};
+  });
+  render(JoinRequestList);
+  await screen.findByText('Alice');
+
+  emit({
+    type: 'members_changed',
+    room_id: room.room_id,
+    member: { ...alice, user_id: '@bob:example.org', membership: 'join' },
+  });
+  emit({ type: 'members_changed', room_id: room.room_id, member: alice });
+
+  await vi.waitFor(() => {
+    expect(core.rpc.members.joinRequests).toHaveBeenCalledTimes(2);
+  });
 });
 
 test('sorts newest requests first and keeps room-list order for equal timestamps', async () => {
@@ -204,7 +248,7 @@ test('refreshes live requests without restoring an answered request from stale s
   await userEvent.click(screen.getByRole('button', { name: 'Approve' }));
   await screen.findByText('No pending join requests.');
 
-  roomList.rooms = [{ ...room }];
+  roomList.rooms = [room, space];
   await vi.waitFor(() => {
     expect(core.rpc.members.joinRequests).toHaveBeenCalledTimes(2);
   });
@@ -214,7 +258,7 @@ test('refreshes live requests without restoring an answered request from stale s
     rooms: [{ room_id: room.room_id, members: [{ ...alice, member_ts: 2 }], permissions }],
     failed: false,
   });
-  roomList.rooms = [{ ...room }];
+  roomList.rooms = [room];
   await screen.findByText('Alice');
 });
 
@@ -234,7 +278,7 @@ test('ignores an older response after the room list changes', async () => {
   await vi.waitFor(() => {
     expect(core.rpc.members.joinRequests).toHaveBeenCalledTimes(1);
   });
-  roomList.rooms = [{ ...room }];
+  roomList.rooms = [room, space];
   await screen.findByText('Alice');
   older.resolve({ rooms: [], failed: true });
   await older.promise;

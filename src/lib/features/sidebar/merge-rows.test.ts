@@ -5,7 +5,7 @@ import type { Merge, MergedRoom } from '#lib/rooms/merged-rooms.svelte.js';
 
 import { mergeUnread } from '#lib/rooms/merge-unread.js';
 import { withCounts } from '#lib/rooms/summary-fixtures.js';
-import { roomUnread } from '#lib/rooms/unread.js';
+import { NO_UNREAD, roomUnread } from '#lib/rooms/unread.js';
 
 import {
   buildMergeRow,
@@ -26,6 +26,7 @@ function room(overrides: Partial<RoomListItemView>): RoomListItemView {
     avatar_url: null,
     is_direct: true,
     direct_targets: [],
+    group_members: [],
     join_rule: 'invite',
     tags: [],
     state: 'joined',
@@ -38,7 +39,9 @@ function room(overrides: Partial<RoomListItemView>): RoomListItemView {
     supports_restricted: true,
     supports_knock_restricted: true,
     space_children: [],
+    can_manage_children: false,
     bridge: null,
+    media_previews: null,
     unread: 0,
     highlight: 0,
     marked_unread: false,
@@ -64,7 +67,17 @@ function merge(id: string, overrides: Partial<Merge> = {}): MergedRoom {
 }
 
 function latestAt(timestamp: number): RoomListItemView['latest_event'] {
-  return { sender: null, body: 'hi', timestamp, sending: false, event_id: null };
+  return {
+    sender: null,
+    own: false,
+    sender_label: null,
+    kind: 'text',
+    body: 'hi',
+    emotes: [],
+    timestamp,
+    sending: false,
+    event_id: null,
+  };
 }
 
 test('mergedChildRoomIds unions children across every merge', () => {
@@ -235,15 +248,26 @@ interface Entry {
   id: string;
   name: string;
   timestamp: number;
+  unread: boolean;
 }
 
-function entry(id: string, name: string, timestamp: number): Entry {
-  return { id, name, timestamp };
+function entry(id: string, name: string, timestamp: number, unread = false): Entry {
+  return { id, name, timestamp, unread };
 }
 
-function placement(id: string, name: string, timestamp: number) {
-  const row = { id, name, timestamp } as MergeRow;
-  return { row, item: entry(id, name, timestamp) };
+function placement(id: string, name: string, timestamp: number, unread = false) {
+  const counts = unread ? { unread: 1, highlight: 0, marked: false } : NO_UNREAD;
+  const row: MergeRow = {
+    id,
+    name,
+    avatarUrl: null,
+    primaryRoom: null,
+    counts,
+    notifications: 'all',
+    timestamp,
+    childCount: 2,
+  };
+  return { row, item: entry(id, name, timestamp, unread) };
 }
 
 function place(
@@ -298,6 +322,66 @@ test('the name sorts place a merge by its own name, case and accents aside', () 
 
   expect(place('name-asc', ascending, placement('m', 'Émile', 0))).toEqual(['a', 'c', 'm', 'z']);
   expect(place('name-desc', descending, placement('m', 'Émile', 0))).toEqual(['z', 'm', 'c', 'a']);
+});
+
+test('unread-first places an unread merge ahead of every read entry', () => {
+  const ordered = [entry('a', 'New', 100), entry('b', 'Mid', 40), entry('c', 'Old', 5)];
+
+  expect(place('unread-first', ordered, placement('m', 'Merged', 50, true))).toEqual([
+    'm',
+    'a',
+    'b',
+    'c',
+  ]);
+});
+
+test('unread-first keeps an unread merge in the unread block, by recency', () => {
+  const ordered = [
+    entry('u1', 'Unread1', 100, true),
+    entry('u2', 'Unread2', 20, true),
+    entry('r', 'Read', 50),
+  ];
+
+  expect(place('unread-first', ordered, placement('m', 'Merged', 40, true))).toEqual([
+    'u1',
+    'm',
+    'u2',
+    'r',
+  ]);
+});
+
+test('unread-first places a read merge after every unread entry, by recency among reads', () => {
+  const ordered = [entry('u', 'Unread', 10, true), entry('a', 'Alice', 50), entry('b', 'Bob', 5)];
+
+  expect(place('unread-first', ordered, placement('m', 'Merged', 40))).toEqual([
+    'u',
+    'a',
+    'm',
+    'b',
+  ]);
+});
+
+test('unread-first orders two merges by unread state before recency', () => {
+  const ordered = [entry('u', 'Unread', 100, true), entry('r', 'Read', 50)];
+
+  expect(
+    place(
+      'unread-first',
+      ordered,
+      placement('mu', 'UnreadMerge', 20, true),
+      placement('mr', 'ReadMerge', 60)
+    )
+  ).toEqual(['u', 'mu', 'mr', 'r']);
+});
+
+test('an entry tying with a merge under unread-first keeps its place ahead of it', () => {
+  const ordered = [entry('a', 'A', 50, true), entry('b', 'B', 10, true)];
+
+  expect(place('unread-first', ordered, placement('m', 'Merged', 50, true))).toEqual([
+    'a',
+    'm',
+    'b',
+  ]);
 });
 
 test('placing no merges leaves the order untouched', () => {

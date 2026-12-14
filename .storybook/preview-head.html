@@ -1,6 +1,14 @@
 <style>
-  .sb-show-main {
-    background: var(--bg-container);
-    color: var(--bg-on-container);
+  @layer {
+    .docs-story {
+      background: var(--bg-container) !important;
+      color: var(--bg-on-container) !important;
+    }
+  }
+  :root {
+    /* from timeline-layout.ts, default values */
+    --timeline-media-max: 25rem;
+    --timeline-media-min: 8rem;
+    --timeline-sticker-width: 9.5rem;
   }
 </style>

@@ -1,57 +1,104 @@
 <script lang="ts">
+  import PlusIcon from 'phosphor-svelte/lib/PlusIcon';
+
   import { useCoreClient } from '#lib/core/context.js';
   import { RoomPacks } from '#lib/emoji/room-packs.svelte.js';
   import { i18n } from '#lib/i18n.js';
   import { shortcodeFor } from '#lib/emoji/emoji.js';
-  import { RecentReactions } from '#lib/emoji/recents.svelte.js';
+  import { useRecentReactions } from '#lib/emoji/recents.svelte.js';
   import { quickReactions } from '#lib/model/model.js';
   import MediaImage from '#lib/ui/MediaImage.svelte';
+  import Tooltip from '#lib/ui/primitives/Tooltip.svelte';
 
   import { isCustomReaction, reactionEmoteLabel } from './reaction-emote-label.js';
 
   interface Props {
     count: number;
     onReact: (emoji: string) => void;
+    onAdd?: () => void;
     roomId?: string;
     roomy?: boolean;
+    toolbar?: boolean;
+    divider?: boolean;
   }
 
-  let { count, onReact, roomId, roomy = false }: Props = $props();
+  let {
+    count,
+    onReact,
+    onAdd,
+    roomId,
+    roomy = false,
+    toolbar = false,
+    divider = true,
+  }: Props = $props();
   const core = useCoreClient();
-  const history = new RecentReactions(core);
+  const history = useRecentReactions(core);
   const packs = new RoomPacks(core, () => roomId);
   let recents = $derived(quickReactions(history.current, count));
 </script>
 
-{#if recents.length > 0}
-  <div class={['quick-strip', { roomy }]} role="group" aria-label={i18n.t('timeline.addReaction')}>
+{#if recents.length > 0 || onAdd}
+  <div
+    class={['quick-strip', { roomy, toolbar }]}
+    role="group"
+    aria-label={i18n.t('timeline.addReaction')}
+  >
     {#each recents as emoji (emoji)}
-      {@const label = reactionEmoteLabel(emoji, packs.current, i18n.t('timeline.customEmote'))}
+      {@const custom = isCustomReaction(emoji)}
+      {@const label = custom
+        ? reactionEmoteLabel(emoji, packs.current, i18n.t('timeline.customEmote'))
+        : (shortcodeFor(emoji) ?? emoji)}
+      {#snippet reaction(props: Record<string, unknown>)}
+        <button
+          {...props}
+          type="button"
+          class="quick-reaction"
+          aria-label={label}
+          onclick={() => {
+            onReact(emoji);
+          }}
+        >
+          <span class={['quick-reaction-glyph', { custom }]}>
+            {#if custom}
+              <MediaImage
+                class="quick-reaction-image"
+                source={emoji}
+                alt={label}
+                width={64}
+                height={64}
+                original
+                emoticon
+              />
+            {:else}
+              {emoji}
+            {/if}
+          </span>
+        </button>
+      {/snippet}
+      {#if toolbar}
+        <Tooltip {label}>
+          {#snippet trigger({ props })}
+            {@render reaction(props)}
+          {/snippet}
+        </Tooltip>
+      {:else}
+        {@render reaction({})}
+      {/if}
+    {/each}
+    {#if onAdd}
       <button
         type="button"
-        class="quick-reaction"
-        aria-label={isCustomReaction(emoji) ? label : (shortcodeFor(emoji) ?? emoji)}
-        onclick={() => {
-          onReact(emoji);
-        }}
+        class="quick-reaction quick-add"
+        aria-label={i18n.t('timeline.addReaction')}
+        onclick={onAdd}
       >
-        {#if isCustomReaction(emoji)}
-          <MediaImage
-            class="quick-reaction-image"
-            source={emoji}
-            alt={label}
-            width={64}
-            height={64}
-            original
-            emoticon
-          />
-        {:else}
-          {emoji}
-        {/if}
+        <PlusIcon aria-hidden="true" />
       </button>
-    {/each}
+    {/if}
   </div>
-  <div class="quick-line"></div>
+  {#if divider}
+    <div class="quick-line"></div>
+  {/if}
 {/if}
 
 <style>
@@ -89,6 +136,20 @@
     background: var(--surface-var-container-hover);
   }
 
+  .quick-add {
+    display: inline-flex;
+  }
+
+  .quick-add :global(svg) {
+    height: 1.125rem;
+    width: 1.125rem;
+  }
+
+  .quick-strip.roomy .quick-add :global(svg) {
+    height: 1.5rem;
+    width: 1.5rem;
+  }
+
   .quick-reaction :global(.quick-reaction-image) {
     display: block;
     height: 1.125rem;
@@ -110,6 +171,65 @@
   .quick-strip.roomy .quick-reaction :global(.quick-reaction-image) {
     height: 1.5rem;
     width: calc(1.5rem * var(--media-ratio));
+  }
+
+  .quick-strip.toolbar {
+    display: contents;
+  }
+
+  .quick-strip.toolbar .quick-reaction {
+    align-items: center;
+    background: transparent;
+    border-radius: var(--radius-inner);
+    display: inline-flex;
+    height: var(--control-height-300);
+    justify-content: center;
+    min-width: var(--control-height-300);
+    padding-inline: calc((var(--control-height-300) - var(--icon-size-small)) / 2);
+    text-box: normal;
+  }
+
+  .quick-strip.toolbar .quick-reaction :global(.quick-reaction-image) {
+    height: var(--icon-size-small);
+    width: calc(var(--icon-size-small) * var(--media-ratio));
+  }
+
+  .quick-strip.toolbar .quick-reaction:hover {
+    background: var(--surface-container-hover);
+  }
+
+  .quick-reaction-glyph {
+    display: inline-block;
+  }
+
+  .quick-reaction-glyph.custom {
+    display: block;
+  }
+
+  .quick-strip.toolbar .quick-reaction-glyph {
+    align-items: center;
+    display: flex;
+    font-size: var(--size-x100);
+    height: var(--icon-size-small);
+    justify-content: center;
+    width: var(--icon-size-small);
+  }
+
+  .quick-strip.toolbar .quick-reaction-glyph.custom {
+    width: auto;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    :global(html:not([data-reduced-motion='on'])) .quick-strip.toolbar .quick-reaction-glyph {
+      transition: scale var(--motion-fast) var(--motion-easing-standard);
+    }
+
+    :global(html:not([data-reduced-motion='on']))
+      .quick-strip.toolbar
+      .quick-reaction:is(:hover, :focus-visible)
+      .quick-reaction-glyph {
+      scale: 1.2;
+    }
   }
 
   .quick-line {

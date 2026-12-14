@@ -13,8 +13,11 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.text.format.DateFormat
 import android.util.Log
 import android.util.Base64
 import android.webkit.WebView
@@ -27,11 +30,17 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import androidx.core.content.FileProvider
 import androidx.core.content.pm.ShortcutManagerCompat
+import androidx.core.text.util.LocalePreferences
+import androidx.core.text.util.LocalePreferences.FirstDayOfWeek
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.webkit.ProxyConfig
+import androidx.webkit.ProxyController
+import androidx.webkit.WebViewFeature
 import java.io.File
 import java.io.FileOutputStream
+import java.util.Calendar
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.FutureTask
@@ -50,6 +59,7 @@ class MainActivity : TauriActivity() {
   private external fun nativeInitSystemBars()
   private external fun nativeSentryConsent(enabled: Boolean)
   private external fun nativeNetworkChanged(available: Boolean, unmetered: Boolean)
+  private external fun nativeProxyRelay(filesDir: String): String?
   private var networkCallback: ConnectivityManager.NetworkCallback? = null
   private var fullscreenClient: FullscreenChromeClient? = null
   private var mainWebView: WebView? = null
@@ -69,6 +79,7 @@ class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     // Before Tauri starts the core, which reads saved logins.
     Secrets.install(this)
+    nativeProxyRelay(filesDir.absolutePath)?.let(::routeWebViewThrough)
     val reporting = getSharedPreferences("sentry", MODE_PRIVATE).getBoolean("enabled", false)
     NativeSentry.apply(this, reporting)
     enableEdgeToEdge()
@@ -90,40 +101,72 @@ class MainActivity : TauriActivity() {
     heldAnswer?.let { CallAnswer.answerAfterUnlock(this, it, ::deliverIntent) }
   }
 
+  private fun routeWebViewThrough(proxy: String?) {
+    if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+      if (proxy != null) Log.e("Sable", "This WebView cannot use a proxy, its requests connect directly")
+      return
+    }
+    val controller = ProxyController.getInstance()
+    if (proxy == null) {
+      controller.clearProxyOverride(mainExecutor) {}
+    } else {
+      controller.setProxyOverride(ProxyConfig.Builder().addProxyRule(proxy).build(), mainExecutor) {}
+    }
+  }
+
+  private fun unmetered(capabilities: NetworkCapabilities) =
+    capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+      capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) &&
+      !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+
+  @Volatile private var defaultNetwork: Network? = null
+
+  private fun reportActiveNetwork() {
+    val connectivity = getSystemService(ConnectivityManager::class.java)
+    val network = connectivity.activeNetwork
+    val capabilities = network?.let(connectivity::getNetworkCapabilities)
+    if (network != null) defaultNetwork = network
+    nativeNetworkChanged(network != null, capabilities != null && unmetered(capabilities))
+  }
+
+  // A callback missed while the process was frozen would leave sync waiting for a network that is back.
+  override fun onResume() {
+    super.onResume()
+    runCatching { reportActiveNetwork() }
+  }
+
   private fun startNetworkMonitor() {
     val connectivity = getSystemService(ConnectivityManager::class.java)
     
     val callback = object : ConnectivityManager.NetworkCallback() {
-      private var current: Network? = null
-
       override fun onAvailable(network: Network) {
         if (instance !== this@MainActivity) return
-        current = network
+        defaultNetwork = network
         nativeNetworkChanged(available = true, unmetered = false)
       }
 
       override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
         if (instance !== this@MainActivity) return
-        if (network != current) return
-        nativeNetworkChanged(
-          true,
-          capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-          capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) &&
-          !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
-        )
+        if (network != defaultNetwork) return
+        nativeNetworkChanged(true, unmetered(capabilities))
       }
 
       override fun onLost(network: Network) {
         if (instance !== this@MainActivity) return
-        if (network != current) return
-        current = null
+        if (network != defaultNetwork) return
+        defaultNetwork = null
         nativeNetworkChanged(available = false, unmetered = false)
       }
     }
     
     runCatching {
-      nativeNetworkChanged(connectivity.activeNetwork != null, false)
-      connectivity.registerDefaultNetworkCallback(callback)
+      reportActiveNetwork()
+      // On the main thread where it can be, so a report from onResume never lands after a newer callback.
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        connectivity.registerDefaultNetworkCallback(callback, Handler(Looper.getMainLooper()))
+      } else {
+        connectivity.registerDefaultNetworkCallback(callback)
+      }
       networkCallback = callback
     }.onFailure { error ->
       Log.w("SableNetwork", "Could not monitor network cost", error)
@@ -132,7 +175,10 @@ class MainActivity : TauriActivity() {
 
   override fun onWebViewCreate(webView: WebView) {
     mainWebView = webView
+    // The page plays its own long-press feedback; the WebView's would be a second buzz.
+    webView.isHapticFeedbackEnabled = false
     webView.addJavascriptInterface(SystemTheme(), "__sableAndroidSystemTheme")
+    webView.addJavascriptInterface(SystemTimeFormat(), "__sableAndroidTimeFormat")
     onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
       override fun handleOnBackPressed() {
         webView.evaluateJavascript(
@@ -156,6 +202,23 @@ class MainActivity : TauriActivity() {
     @JavascriptInterface
     fun isDarkMode(): Boolean =
       resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+  }
+
+  @Keep
+  private inner class SystemTimeFormat {
+    @JavascriptInterface
+    fun is24HourFormat(): Boolean = DateFormat.is24HourFormat(this@MainActivity)
+
+    /** 0 is Sunday. LocalePreferences sees the Android 14 regional override that Calendar ignores. */
+    @JavascriptInterface
+    fun firstDayOfWeek(): Int {
+      val days = listOf(
+        FirstDayOfWeek.SUNDAY, FirstDayOfWeek.MONDAY, FirstDayOfWeek.TUESDAY, FirstDayOfWeek.WEDNESDAY,
+        FirstDayOfWeek.THURSDAY, FirstDayOfWeek.FRIDAY, FirstDayOfWeek.SATURDAY
+      )
+      val day = days.indexOf(LocalePreferences.getFirstDayOfWeek())
+      return if (day >= 0) day else Calendar.getInstance().firstDayOfWeek - Calendar.SUNDAY
+    }
   }
 
   override fun onConfigurationChanged(newConfig: Configuration) {
@@ -197,7 +260,10 @@ class MainActivity : TauriActivity() {
     val action = intent?.action ?: return
     if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
 
-    val batchDir = File(File(dataDir, "share_inbox"), "${System.currentTimeMillis()}-${UUID.randomUUID()}")
+    val batchId = "${System.currentTimeMillis()}-${UUID.randomUUID()}"
+    val stagingRoot = File(dataDir, "share_staging")
+    stagingRoot.deleteRecursively()
+    val batchDir = File(stagingRoot, batchId)
     batchDir.mkdirs()
     val items = JSONArray()
 
@@ -233,6 +299,13 @@ class MainActivity : TauriActivity() {
           ?.let { (userId, roomId) -> put("target", JSONObject().put("userId", userId).put("roomId", roomId)) }
       }.toString()
     )
+    val inbox = File(dataDir, "share_inbox").apply { mkdirs() }
+    if (!batchDir.renameTo(File(inbox, batchId))) {
+      Log.w("ShareTarget", "could not publish share batch $batchId")
+      batchDir.deleteRecursively()
+      return
+    }
+    mainWebView?.evaluateJavascript("window.dispatchEvent(new Event('sable:share-received'))", null)
   }
 
   /** Any app can send this activity a shortcut id, so only trust the ones published here. */
@@ -300,6 +373,20 @@ class MainActivity : TauriActivity() {
   // Partial access counts: asking again would reopen the system's photo selection every time.
   private fun readsMedia(): Boolean = mediaPermissions().any {
     ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+  }
+
+  // A refusal reads as unasked: Android only reports what is granted.
+  private fun mediaAccess(): String {
+    val granted = { permission: String ->
+      ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+    }
+    return when {
+      !readsMedia() -> "unasked"
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+        !granted(Manifest.permission.READ_MEDIA_IMAGES) &&
+        !granted(Manifest.permission.READ_MEDIA_VIDEO) -> "limited"
+      else -> "granted"
+    }
   }
 
   private fun recentMedia(limit: Int): JSONArray {
@@ -463,9 +550,10 @@ class MainActivity : TauriActivity() {
     @Keep
     @JvmStatic
     @Suppress("unused")
-    fun recentMediaNative(limit: Int): String {
+    fun recentMediaNative(limit: Int, request: Boolean): String {
       val activity = checkNotNull(instance) { "Activity is unavailable" }
-      if (!activity.readsMedia()) {
+      // With only some photos allowed, asking again reopens the system's selection.
+      if (request && activity.mediaAccess() != "granted") {
         val asked = CompletableFuture<Unit>()
         activity.runOnUiThread {
           runCatching {
@@ -475,9 +563,9 @@ class MainActivity : TauriActivity() {
           }.onFailure { asked.completeExceptionally(it) }
         }
         asked.get(2, TimeUnit.MINUTES)
-        check(activity.readsMedia()) { "Media access was denied" }
       }
-      return activity.recentMedia(limit).toString()
+      val items = if (activity.readsMedia()) activity.recentMedia(limit) else JSONArray()
+      return JSONObject().put("access", activity.mediaAccess()).put("items", items).toString()
     }
 
     @Keep
@@ -519,6 +607,14 @@ class MainActivity : TauriActivity() {
           shownBarsBehavior = null
         }
       }
+    }
+
+    @Keep
+    @JvmStatic
+    @Suppress("unused")
+    fun setWebViewProxyNative(proxy: String?) {
+      val activity = instance ?: return
+      activity.runOnUiThread { activity.routeWebViewThrough(proxy) }
     }
 
     @Keep

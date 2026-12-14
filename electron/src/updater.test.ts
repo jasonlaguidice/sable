@@ -18,7 +18,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock('electron', () => ({ app: mocks.app, ipcMain: { handle: mocks.handle } }));
 vi.mock('electron-updater', () => ({ autoUpdater: mocks }));
 
-import { registerUpdater, setUpdateChannel, supportsAutoUpdate } from './updater';
+import { registerUpdater, supportsAutoUpdate } from './updater';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -43,9 +43,8 @@ beforeEach(() => {
 
 test('package-managed Linux installs do not configure or check the self-update feed', async () => {
   expect(supportsAutoUpdate()).toBe(false);
-  setUpdateChannel('stable');
-  expect(mocks.setFeedURL).not.toHaveBeenCalled();
   registerUpdater(() => true);
+  expect(mocks.setFeedURL).not.toHaveBeenCalled();
   const handler = mocks.handle.mock.calls.find(([channel]) => channel === 'sable-update-check');
   expect(handler).toBeDefined();
   expect(await handler?.[1]({ senderFrame: {} })).toBeNull();
@@ -55,6 +54,11 @@ test('package-managed Linux installs do not configure or check the self-update f
 test('AppImages install their own updates', () => {
   vi.stubEnv('APPIMAGE', '/home/user/Sable.AppImage');
   expect(supportsAutoUpdate()).toBe(true);
+});
+
+test('FreeBSD does not offer self updates', () => {
+  vi.stubGlobal('process', { ...process, platform: 'freebsd' });
+  expect(supportsAutoUpdate()).toBe(false);
 });
 
 test('Flatpak and development builds do not offer self updates', () => {
@@ -73,9 +77,8 @@ test.each(['darwin', 'win32'])('%s retains updates without Linux metadata', (pla
 test('MAS builds do not configure or check for updates', async () => {
   vi.stubGlobal('process', { ...process, platform: 'darwin', mas: true });
   expect(supportsAutoUpdate()).toBe(false);
-  setUpdateChannel('stable');
-  expect(mocks.setFeedURL).not.toHaveBeenCalled();
   registerUpdater(() => true);
+  expect(mocks.setFeedURL).not.toHaveBeenCalled();
   const handler = mocks.handle.mock.calls.find(([channel]) => channel === 'sable-update-check');
   expect(handler).toBeDefined();
   expect(await handler?.[1]({ senderFrame: {} })).toBeNull();
@@ -83,12 +86,15 @@ test('MAS builds do not configure or check for updates', async () => {
 });
 
 test.each([
-  ['stable', 'latest'],
-  ['nightly', 'nightly'],
-] as const)('the %s channel reads its manifests from the update bucket', (channel, feed) => {
+  ['2.0.0', 'latest'],
+  ['2.0.1-nightly.261102225045.g31a82d40d5f4', 'nightly'],
+])('the %s build reads its manifests from the update bucket', async (version, feed) => {
   // An AppImage is the one Linux shape electron-updater can self-update through.
   vi.stubEnv('APPIMAGE', '/home/user/Sable.AppImage');
-  setUpdateChannel(channel);
+  vi.resetModules();
+  mocks.app.getVersion = () => version;
+  const updater = await import('./updater');
+  updater.registerUpdater(() => true);
   expect(mocks.setFeedURL).toHaveBeenCalledWith({
     provider: 'generic',
     url: `https://updates.example/file/bucket/${feed}/`,
@@ -99,8 +105,9 @@ test.each([
 
 test('a build without an update location does not update itself', () => {
   vi.stubGlobal('__SABLE_UPDATE_BASE_URL__', '');
+  vi.stubEnv('APPIMAGE', '/home/user/Sable.AppImage');
   expect(supportsAutoUpdate()).toBe(false);
-  setUpdateChannel('stable');
+  registerUpdater(() => true);
   expect(mocks.setFeedURL).not.toHaveBeenCalled();
 });
 

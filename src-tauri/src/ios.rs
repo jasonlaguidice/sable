@@ -1,7 +1,7 @@
 use std::{
     ffi::{CString, OsStr},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
@@ -75,6 +75,67 @@ pub(crate) async fn open_in_app_auth_url(
         Ok(())
     } else {
         Err("authentication browser could not be presented".into())
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn top_bar_insets(
+    window: tauri::WebviewWindow,
+) -> Result<Option<[f64; 3]>, String> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    window
+        .with_webview(move |webview| {
+            let insets = AnyClass::get(c"SableSafeArea").and_then(|class| {
+                // SAFETY: with_webview runs on the main thread and inner() is the live WKWebView
+                let view: &AnyObject = unsafe { &*webview.inner().cast::<AnyObject>() };
+                // SAFETY: SableSafeArea declares topBarInsetsIn: as (UIView) returning a non-nil NSArray of NSNumber
+                let values: &AnyObject = unsafe { msg_send![class, topBarInsetsIn: view] };
+                // SAFETY: NSArray.count returns NSUInteger
+                let count: usize = unsafe { msg_send![values, count] };
+                (count == 3).then(|| {
+                    std::array::from_fn(|index| {
+                        // SAFETY: index is below count, so objectAtIndex: returns an NSNumber
+                        let value: &AnyObject = unsafe { msg_send![values, objectAtIndex: index] };
+                        // SAFETY: each element is an NSNumber
+                        unsafe { msg_send![value, doubleValue] }
+                    })
+                })
+            });
+            let _ = sender.send(insets);
+        })
+        .map_err(|error| error.to_string())?;
+    receiver
+        .await
+        .map_err(|_| "safe area is unavailable".into())
+}
+
+#[tauri::command]
+pub(crate) async fn share_url(window: tauri::WebviewWindow, url: String) -> Result<(), String> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    window
+        .with_webview(move |webview| {
+            let shown = match (
+                AnyClass::get(c"SableLinkShare"),
+                NSURL::URLWithString(&NSString::from_str(&url)),
+            ) {
+                (Some(class), Some(url)) => {
+                    // SAFETY: with_webview runs on the main thread and view_controller() is the live UIViewController owned by the webview
+                    let controller: &AnyObject =
+                        unsafe { &*webview.view_controller().cast::<AnyObject>() };
+                    // SAFETY: SableLinkShare declares presentURL:from: as (NSURL, UIViewController) returning BOOL, both arguments are live objects
+                    let shown: objc2::runtime::Bool =
+                        unsafe { msg_send![class, presentURL: &*url, from: controller] };
+                    shown.as_bool()
+                }
+                _ => false,
+            };
+            let _ = sender.send(shown);
+        })
+        .map_err(|error| error.to_string())?;
+    if receiver.await.map_err(|_| "share sheet is unavailable")? {
+        Ok(())
+    } else {
+        Err("share sheet could not be presented".into())
     }
 }
 
@@ -375,7 +436,9 @@ fn media_resource(asset: &PHAsset) -> Option<(Retained<PHAssetResource>, String)
 }
 
 fn recent_media_blocking(limit: usize) -> Result<Vec<RecentMedia>, String> {
-    authorize_blocking(PHAccessLevel::ReadWrite)?;
+    if !matches!(media_access(), "granted" | "limited") {
+        return Ok(Vec::new());
+    }
     autoreleasepool(|_| {
         let newest = NSSortDescriptor::sortDescriptorWithKey_ascending(
             Some(&NSString::from_str("creationDate")),
@@ -521,11 +584,36 @@ fn media_file_blocking(id: &str) -> Result<Vec<u8>, String> {
     result
 }
 
+fn media_access() -> &'static str {
+    // SAFETY: a class method that only reads the current authorization and is callable from any thread
+    match unsafe { PHPhotoLibrary::authorizationStatusForAccessLevel(PHAccessLevel::ReadWrite) } {
+        PHAuthorizationStatus::Authorized => "granted",
+        PHAuthorizationStatus::Limited => "limited",
+        PHAuthorizationStatus::NotDetermined => "unasked",
+        _ => "denied",
+    }
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct RecentMediaList {
+    access: &'static str,
+    items: Vec<RecentMedia>,
+}
+
 #[tauri::command]
-pub(crate) async fn recent_media(limit: usize) -> Result<Vec<RecentMedia>, String> {
-    tauri::async_runtime::spawn_blocking(move || recent_media_blocking(limit))
-        .await
-        .map_err(|error| error.to_string())?
+pub(crate) async fn recent_media(limit: usize, request: bool) -> Result<RecentMediaList, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if request {
+            // A refusal is reported through `access`, not as a failure.
+            let _ = authorize_blocking(PHAccessLevel::ReadWrite);
+        }
+        Ok(RecentMediaList {
+            access: media_access(),
+            items: recent_media_blocking(limit)?,
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -726,12 +814,21 @@ pub(crate) fn relayout_on_keyboard_hide(window: &tauri::WebviewWindow) {
     // SAFETY: UIKit notification names are immutable constants initialized when the framework loads
     let name = unsafe { UIKeyboardDidHideNotification };
     observe_notification(name, move || {
-        let _ = window.with_webview(|webview| {
-            // SAFETY: with_webview runs on the main thread and inner() is the live WKWebView
-            let webview: &AnyObject = unsafe { &*webview.inner().cast::<AnyObject>() };
-            // SAFETY: setNeedsLayout takes no arguments and returns void
-            let _: () = unsafe { msg_send![webview, setNeedsLayout] };
+        let window = window.clone();
+        // Dropping the webview resigns first responder and posts this notification synchronously
+        // while tauri holds its window map, so with_webview has to wait for the next main loop turn.
+        let block = RcBlock::new(move || {
+            let _ = window.with_webview(|webview| {
+                // SAFETY: with_webview runs on the main thread and inner() is the live WKWebView
+                let webview: &AnyObject = unsafe { &*webview.inner().cast::<AnyObject>() };
+                // SAFETY: setNeedsLayout takes no arguments and returns void
+                let _: () = unsafe { msg_send![webview, setNeedsLayout] };
+            });
         });
+        // SAFETY: +mainQueue returns the non-nil main NSOperationQueue
+        let queue: &AnyObject = unsafe { msg_send![objc2::class!(NSOperationQueue), mainQueue] };
+        // SAFETY: addOperationWithBlock: takes a block returning void, copies it and runs it later on the main queue
+        let _: () = unsafe { msg_send![queue, addOperationWithBlock: &*block] };
     });
 }
 
@@ -856,10 +953,18 @@ impl BackgroundTask {
 
     /// Call on the main thread so the expiration handler cannot run before the identifier is stored.
     pub(crate) fn begin(name: &str) -> Self {
+        Self::start(name, |task| move || end_background_task(&task))
+    }
+
+    /// Ending the task on expiry would let iOS suspend the app before the stores close.
+    pub(crate) fn begin_until_dropped(name: &str, on_expiry: impl Fn() + 'static) -> Self {
+        Self::start(name, |_| on_expiry)
+    }
+
+    fn start<F: Fn() + 'static>(name: &str, on_expiry: impl FnOnce(Arc<AtomicUsize>) -> F) -> Self {
         // SAFETY: UIBackgroundTaskInvalid is an immutable constant initialized when UIKit loads
         let task = Arc::new(AtomicUsize::new(unsafe { UIBackgroundTaskInvalid }));
-        let expired = task.clone();
-        let handler = RcBlock::new(move || end_background_task(&expired));
+        let handler = RcBlock::new(on_expiry(task.clone()));
         let name = NSString::from_str(name);
         // SAFETY: beginBackgroundTaskWithName:expirationHandler: takes (NSString, void block) and returns a UIBackgroundTaskIdentifier (NSUInteger), the block is copied
         let identifier: usize = unsafe {
@@ -889,6 +994,38 @@ fn end_background_task(task: &AtomicUsize) {
         // SAFETY: identifier came from beginBackgroundTask and the swap above ensures it is ended only once
         let _: () = unsafe { msg_send![shared_application(), endBackgroundTask: identifier] };
     }
+}
+
+#[link(name = "AudioToolbox", kind = "framework")]
+unsafe extern "C" {
+    fn AudioServicesCreateSystemSoundID(url: &NSURL, sound: *mut u32) -> i32;
+    fn AudioServicesPlaySystemSound(sound: u32);
+}
+
+#[tauri::command]
+pub(crate) fn play_notification_chime() -> Result<(), String> {
+    static CHIME: OnceLock<Result<u32, String>> = OnceLock::new();
+    let sound = CHIME
+        .get_or_init(|| {
+            let url = objc2_foundation::NSBundle::mainBundle()
+                .URLForResource_withExtension(
+                    Some(&NSString::from_str("msg")),
+                    Some(&NSString::from_str("caf")),
+                )
+                .ok_or_else(|| "msg.caf is missing from the app bundle".to_owned())?;
+            let mut sound = 0;
+            // SAFETY: NSURL is toll-free bridged to CFURL and `sound` is a valid out pointer
+            let status = unsafe { AudioServicesCreateSystemSoundID(&url, &raw mut sound) };
+            if status == 0 {
+                Ok(sound)
+            } else {
+                Err(format!("AudioServicesCreateSystemSoundID: {status}"))
+            }
+        })
+        .clone()?;
+    // SAFETY: the sound came from AudioServicesCreateSystemSoundID and is never disposed
+    unsafe { AudioServicesPlaySystemSound(sound) };
+    Ok(())
 }
 
 #[tauri::command]

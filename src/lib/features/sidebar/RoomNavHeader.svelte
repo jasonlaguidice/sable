@@ -6,7 +6,10 @@
   import { i18n } from '#lib/i18n.js';
   import LockSimpleIcon from 'phosphor-svelte/lib/LockSimpleIcon';
   import DotsThreeVerticalIcon from 'phosphor-svelte/lib/DotsThreeVerticalIcon';
+  import { mergeProps } from 'bits-ui';
   import ActionMenu from '#lib/ui/primitives/ActionMenu.svelte';
+  import PanelHeaderButton from '#lib/ui/primitives/PanelHeaderButton.svelte';
+  import Tooltip from '#lib/ui/primitives/Tooltip.svelte';
   import Avatar from '#lib/ui/primitives/Avatar.svelte';
   import ResizeHandle from '#lib/ui/primitives/ResizeHandle.svelte';
   import { preferences, setPreference } from '#lib/settings/preferences.svelte.js';
@@ -22,6 +25,7 @@
     onNavigate?: (href: string) => void;
     titleIcon: Component;
     collapsed: boolean;
+    actions?: Snippet;
     menuItems: Snippet;
   }
 
@@ -33,12 +37,14 @@
     onNavigate,
     titleIcon: TitleIcon,
     collapsed,
+    actions,
     menuItems,
   }: Props = $props();
 
   const core = useCoreClient();
   let activeSpaceId = $derived(activeSpace?.room_id ?? null);
   let activeRoomId = $derived(activeRoom?.room_id ?? null);
+  let menuLabel = $derived(i18n.t(activeSpace ? 'nav.spaceListOptions' : 'nav.listOptions'));
 
   let spaceBanner = $state<string | null>(null);
   let roomBanner = $state<string | null>(null);
@@ -99,25 +105,29 @@
   <header class={['room-nav-header', { collapsed, 'on-banner': bannerShown }]}>
     <h2 aria-label={collapsed ? title : undefined}>
       {#if collapsed}
-        <ActionMenu label={i18n.t('nav.listOptions')} side="right" align="start">
-          {#snippet trigger({ props })}
-            <button
-              {...props}
-              type="button"
-              class="room-nav-badge selection-open"
-              aria-label={i18n.t('nav.listOptions')}
-            >
-              {#if activeSpace}
-                <Avatar
-                  id={activeSpace.room_id}
-                  src={activeSpace.display_avatar_url}
-                  name={title}
-                  size="small"
-                />
-              {:else}
-                <TitleIcon />
-              {/if}
-            </button>
+        <ActionMenu label={menuLabel} side="right" align="start">
+          {#snippet trigger({ props: menuProps })}
+            <Tooltip label={menuLabel} side="right">
+              {#snippet trigger({ props })}
+                <button
+                  {...mergeProps(props, menuProps)}
+                  type="button"
+                  class="room-nav-badge selection-open"
+                  aria-label={menuLabel}
+                >
+                  {#if activeSpace}
+                    <Avatar
+                      id={activeSpace.room_id}
+                      src={activeSpace.display_avatar_url}
+                      name={title}
+                      size="small"
+                    />
+                  {:else}
+                    <TitleIcon />
+                  {/if}
+                </button>
+              {/snippet}
+            </Tooltip>
           {/snippet}
           {@render menuItems()}
         </ActionMenu>
@@ -145,16 +155,12 @@
             <LockSimpleIcon />
           </span>
         {/if}
-        <ActionMenu label={i18n.t('nav.listOptions')}>
+        {@render actions?.()}
+        <ActionMenu label={menuLabel}>
           {#snippet trigger({ props })}
-            <button
-              {...props}
-              type="button"
-              class="room-nav-menu selection-open"
-              aria-label={i18n.t('nav.listOptions')}
-            >
+            <PanelHeaderButton {...props} class="room-nav-menu selection-open" label={menuLabel}>
               <DotsThreeVerticalIcon />
-            </button>
+            </PanelHeaderButton>
           {/snippet}
           {@render menuItems()}
         </ActionMenu>
@@ -214,12 +220,15 @@
     top: 0;
   }
 
-  .room-nav-header.on-banner :global(.room-nav-menu) {
+  .room-nav-header.on-banner :global(.room-nav-menu),
+  .room-nav-header.on-banner :global(.room-sort-button) {
     color: inherit;
   }
 
   .room-nav-header.on-banner :global(.room-nav-menu:hover),
-  .room-nav-header.on-banner :global(.room-nav-menu[data-state='open']) {
+  .room-nav-header.on-banner :global(.room-nav-menu[data-state='open']),
+  .room-nav-header.on-banner :global(.room-sort-button:hover),
+  .room-nav-header.on-banner :global(.room-sort-button[data-state='open']) {
     background: var(--media-scrim-hover);
     color: inherit;
   }
@@ -283,39 +292,21 @@
     width: var(--size-x200);
   }
 
-  :global(.room-nav-menu) {
-    align-items: center;
-    background: transparent;
-    border: 0;
-    border-radius: var(--radius);
-    color: var(--surface-var-on-container);
-    cursor: pointer;
-    display: inline-flex;
-    flex: none;
-    height: 1.75rem;
-    justify-content: center;
-    padding: 0;
-    width: 1.75rem;
-  }
-
-  :global(.room-nav-menu:hover) {
-    background: var(--bg-container-hover);
-    color: var(--bg-on-container);
-  }
-
-  :global(.room-nav-menu:focus-visible) {
-    outline: var(--focus-ring-width) solid var(--focus-ring);
-    outline-offset: var(--focus-ring-offset);
-  }
-
-  :global(.room-nav-menu svg) {
-    height: var(--icon-size-small);
-    width: var(--icon-size-small);
-  }
-
   .room-nav-header.collapsed {
     justify-content: center;
     padding: 0;
+    position: relative;
+  }
+
+  .room-nav-header.collapsed::after {
+    background: var(--bg-container-line);
+    block-size: var(--border-width);
+    content: '';
+    inset-block-end: 0;
+    inset-inline: 0;
+    margin: 0 auto;
+    position: absolute;
+    width: 1.5rem;
   }
 
   .room-nav-header.collapsed h2 {

@@ -4,7 +4,7 @@
 
   import RoomOptionsMenu from './RoomOptionsMenu.svelte';
   import type { Component } from 'svelte';
-  import type { BridgeView, RoomListItemView } from '#src/generated/protocol';
+  import type { BridgeView, GroupMemberView, RoomListItemView } from '#src/generated/protocol';
   import { resolve } from '$app/paths';
   import { afterNavigate, goto } from '$app/navigation';
   import { page } from '$app/state';
@@ -15,7 +15,7 @@
   import { findRoomByPathId, roomPathParam, useRoomList } from '#lib/rooms/room-list.svelte.js';
   import { addUnread } from '#lib/rooms/spaces.js';
   import type { UnreadCount } from '#lib/rooms/unread.js';
-  import { NO_UNREAD, roomUnread, type RoomUnread } from '#lib/rooms/unread.js';
+  import { NO_UNREAD, type RoomUnread } from '#lib/rooms/unread.js';
   import {
     folderName,
     mergeSpaces,
@@ -34,10 +34,12 @@
     isJoinedRoomPath,
     spaceNavigationHref,
   } from './space-paths.js';
+  import { provideRail } from './rail-destinations.js';
   import { preferences } from '#lib/settings/preferences.svelte.js';
   import { cursorAnchor, type CursorAnchor } from '#lib/ui/cursor-anchor.js';
   import { createDragList, type DropState } from '#lib/ui/drag-list.js';
   import { longPress, mouseContextMenu } from '#lib/ui/long-press.svelte.js';
+  import { overlayScrollbar } from '#lib/ui/overlay-scrollbar.js';
   import Avatar from '#lib/ui/primitives/Avatar.svelte';
   import { toInitials } from '#lib/ui/primitives/initials.js';
   import Tooltip from '#lib/ui/primitives/Tooltip.svelte';
@@ -52,6 +54,7 @@
   import PlusIcon from 'phosphor-svelte/lib/PlusIcon';
   import UsersIcon from 'phosphor-svelte/lib/UsersIcon';
   import BridgeBadge from './BridgeBadge.svelte';
+  import GroupAvatar from './GroupAvatar.svelte';
   import RailCallMark from './RailCallMark.svelte';
   import RailCreateMenu from './RailCreateMenu.svelte';
   import RailDisplayMenu from './RailDisplayMenu.svelte';
@@ -73,6 +76,7 @@
     icon?: Component;
     initial?: string;
     avatar?: string | null;
+    group?: GroupMemberView[];
     navigateHref?: string;
     unread?: UnreadCount;
     dm?: boolean;
@@ -95,7 +99,7 @@
     unspacedUnread?: UnreadCount;
     directRooms?: readonly RoomListItemView[];
     directUnread?: UnreadCount;
-    unreadFor?: RoomUnread;
+    unreadFor: RoomUnread;
     mobile?: boolean;
     compact?: boolean;
     onNavigate?: (href: string) => void;
@@ -125,7 +129,7 @@
     unspacedUnread = NO_UNREAD,
     directRooms = [],
     directUnread = NO_UNREAD,
-    unreadFor = roomUnread,
+    unreadFor,
     mobile = false,
     compact = false,
     onNavigate,
@@ -238,6 +242,7 @@
         roomId: room.room_id,
         initial: toInitials(name),
         avatar: room.avatar_url,
+        group: room.group_members,
         label: name,
         unread: unreadFor(room),
         dm: true,
@@ -299,6 +304,7 @@
   }
 
   let alertListPopoverAnchor = $state.raw<HTMLElement | null>(null);
+  let railThumb = $state.raw<HTMLElement>();
 
   let displayAnchor = $state.raw<CursorAnchor | null>(null);
   let displayOpen = $state(false);
@@ -475,6 +481,21 @@
     return landing ? item.href : (item.navigateHref ?? item.href);
   }
 
+  // Spaces in a collapsed folder stay reachable; the folder tile shows as current while one is open.
+  function railDestinations() {
+    const spaceIds = entries.flatMap((entry) =>
+      entry.kind === 'space' ? [entry.room_id] : entry.content
+    );
+    return [...items.filter((item) => item.section !== undefined), ...spaceItems(spaceIds)].map(
+      (item) => ({ href: item.navigateHref ?? item.href, active: isActive(item) })
+    );
+  }
+
+  $effect(() => {
+    // A desktop rail tab is a plain link, so this follows the same history as clicking it.
+    if (!mobile) return provideRail({ destinations: railDestinations, navigate: navigateTo });
+  });
+
   function navigate(item: RailItem, event: MouseEvent): void {
     const href = item.navigateHref ?? item.href;
     if (onNavigate) {
@@ -581,6 +602,8 @@
 {#snippet itemBody(item: RailItem, active: boolean)}
   {#if item.icon}
     <span class="icon" aria-hidden="true"><item.icon weight={active ? 'fill' : 'regular'} /></span>
+  {:else if item.group && item.group.length > 0}
+    <GroupAvatar members={item.group} --group-avatar-size="var(--avatar-size-400)" />
   {:else}
     {@const avatar =
       item.space && item.roomId ? spacesById.get(item.roomId)?.display_avatar_url : item.avatar}
@@ -861,13 +884,14 @@
   oncontextmenu={mouseContextMenu(openDisplayMenu)}
 >
   <div
-    class="rail-scroll"
+    class="rail-scroll scrollbar-hidden"
     role="tree"
     data-focus-region="spaces"
     aria-orientation="vertical"
     aria-label={i18n.t('nav.navigation')}
     {@attach mobile ? noAttachment : monitor}
     {@attach rovingFocus({ tree: true })}
+    {@attach overlayScrollbar(railThumb)}
   >
     <ul class="rail-stack" role="presentation">
       {#each [...items, ...directItems] as item (item.roomId ?? item.href)}
@@ -913,6 +937,7 @@
       </li>
     </ul>
   </div>
+  <div class="rail-thumb" aria-hidden="true" bind:this={railThumb}></div>
   {#if !mobile && compact}
     {#if alertListPopoverAnchor}
       <ResponsivePopover
@@ -1047,6 +1072,7 @@
     flex: 0 0 var(--navigation-rail-width);
     flex-direction: column;
     min-height: 0;
+    position: relative;
     -webkit-touch-callout: none;
     user-select: none;
     width: var(--navigation-rail-width);
@@ -1056,6 +1082,15 @@
     flex: 1;
     min-height: 0;
     overflow: hidden auto;
+  }
+
+  .rail-thumb {
+    background: var(--surface-container-line);
+    border-radius: var(--radius-pill);
+    inset-block-start: 0;
+    inset-inline-end: calc(var(--border-width) * 2);
+    position: absolute;
+    width: calc(0.5rem - var(--border-width) * 4);
   }
 
   .rail-separator {
@@ -1139,6 +1174,11 @@
     outline: var(--border-width) solid var(--bg-container-line);
     outline-offset: calc(var(--border-width) * -1);
     padding: var(--space-100);
+  }
+
+  .folder-preview :global(.avatar-root) {
+    aspect-ratio: 1;
+    height: auto;
   }
 
   .folder-open {

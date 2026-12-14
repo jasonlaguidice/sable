@@ -19,6 +19,7 @@ use serde_with::{DefaultOnError, MapSkipError, VecSkipError, serde_as};
 
 use crate::Core;
 use crate::ResultExt;
+use crate::SignedIn;
 use crate::profiles::pronoun_sets;
 use crate::protocol::PersonaAlternateAvatarView;
 use crate::protocol::{
@@ -26,7 +27,7 @@ use crate::protocol::{
     PersonaTriggerView, PersonaView, PluralkitImportView, PronounView, RpcCode, RpcError,
 };
 
-const CATALOG_V3: &str = "fi.mau.msc4461.per_message_profiles.v3";
+pub(crate) const CATALOG_V3: &str = "fi.mau.msc4461.per_message_profiles.v3";
 const CATALOG_V2: &str = "fi.mau.msc4461.per_message_profiles.v2";
 const SELECTION_PREFIX: &str = "fyi.cisnt.permessageprofile";
 
@@ -664,6 +665,19 @@ impl AssociationIn {
     }
 }
 
+fn account_selection(content: Option<&Value>) -> Option<PersonaSelectionView> {
+    AccountSelectionIn::deserialize(content?)
+        .ok()?
+        .association?
+        .into_view()
+}
+
+struct SelectionDocuments {
+    catalog: Option<Value>,
+    account: Option<Value>,
+    rooms: Option<Value>,
+}
+
 fn room_associations(content: &Value) -> BTreeMap<String, RoomAssociation> {
     #[serde_as]
     #[derive(Deserialize)]
@@ -684,6 +698,95 @@ fn room_associations(content: &Value) -> BTreeMap<String, RoomAssociation> {
 #[derive(Serialize)]
 struct RoomAssociationsOut {
     associations: BTreeMap<String, RoomAssociation>,
+}
+
+const DEFAULT_PROFILE_ID: &str = "default_profile_id";
+
+fn default_profile_id(content: Option<&Value>) -> Option<String> {
+    content?
+        .get(DEFAULT_PROFILE_ID)?
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// The document to write, or `None` when it already holds `id`.
+fn with_default_profile_id(content: Option<&Value>, id: Option<&str>) -> Option<Value> {
+    if default_profile_id(content).as_deref() == id {
+        return None;
+    }
+    let mut object = content
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    match id {
+        Some(id) => object.insert(DEFAULT_PROFILE_ID.to_owned(), Value::from(id)),
+        None => object.remove(DEFAULT_PROFILE_ID),
+    };
+    Some(Value::Object(object))
+}
+
+fn repointed_default(content: Option<&Value>, from: &str, to: Option<&str>) -> Option<Value> {
+    if from.is_empty() || default_profile_id(content).as_deref() != Some(from) {
+        return None;
+    }
+    with_default_profile_id(content, to)
+}
+
+fn default_for(association: &RoomAssociation) -> &str {
+    match association {
+        RoomAssociation::Persona(selection) => &selection.persona_id,
+        RoomAssociation::Account | RoomAssociation::Disabled => "",
+    }
+}
+
+fn default_association(id: &str) -> RoomAssociation {
+    if id.is_empty() {
+        return RoomAssociation::Account;
+    }
+    RoomAssociation::Persona(PersonaSelectionView {
+        persona_id: id.to_owned(),
+        alternate_avatar_id: None,
+        valid_until: None,
+    })
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn merged_association(
+    default: Option<&str>,
+    legacy: Option<RoomAssociation>,
+) -> Option<RoomAssociation> {
+    legacy.or_else(|| default.map(default_association))
+}
+
+fn merged_account(
+    default: Option<&str>,
+    legacy: Option<PersonaSelectionView>,
+) -> Option<PersonaSelectionView> {
+    legacy.or_else(|| match default_association(default?) {
+        RoomAssociation::Persona(selection) => Some(selection),
+        RoomAssociation::Account | RoomAssociation::Disabled => None,
+    })
+}
+
+fn account_default_to_write(
+    legacy: Option<&PersonaSelectionView>,
+    default: Option<&str>,
+) -> Option<String> {
+    let legacy = legacy?;
+    (default != Some(legacy.persona_id.as_str())).then(|| legacy.persona_id.clone())
+}
+
+fn room_defaults_to_write(
+    legacy: &BTreeMap<String, RoomAssociation>,
+    defaults: &BTreeMap<String, Option<String>>,
+) -> Vec<(String, String)> {
+    defaults
+        .iter()
+        .filter_map(|(room_id, default)| {
+            let id = default_for(legacy.get(room_id)?);
+            (default.as_deref() != Some(id)).then(|| (room_id.clone(), id.to_owned()))
+        })
+        .collect()
 }
 
 const MAX_FIELD_BYTES: usize = 255;
@@ -952,26 +1055,38 @@ async fn proxying_enabled(client: &matrix_sdk::Client) -> bool {
 }
 
 #[cfg(not(target_family = "wasm"))]
+async fn reply_account_data(
+    client: &matrix_sdk::Client,
+    event_type: GlobalAccountDataEventType,
+    fetch: bool,
+) -> matrix_sdk::Result<Option<Value>> {
+    let raw = if fetch {
+        client.account().fetch_account_data(event_type).await?
+    } else {
+        client.account().account_data_raw(event_type).await?
+    };
+    raw.map(|raw| raw.deserialize_as::<Value>().map_err(Into::into))
+        .transpose()
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn reply_catalog(
+    client: &matrix_sdk::Client,
+    fetch: bool,
+) -> matrix_sdk::Result<Option<Value>> {
+    match reply_account_data(client, CATALOG_V3.into(), fetch).await? {
+        Some(catalog) => Ok(Some(catalog)),
+        None => reply_account_data(client, CATALOG_V2.into(), fetch).await,
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
 pub(crate) async fn notification_reply(
     client: &matrix_sdk::Client,
     room_id: &ruma::RoomId,
     body: &str,
 ) -> matrix_sdk::Result<(String, Option<PerMessageProfileView>)> {
-    async fn data(
-        client: &matrix_sdk::Client,
-        event_type: GlobalAccountDataEventType,
-    ) -> matrix_sdk::Result<Option<Value>> {
-        client
-            .account()
-            .fetch_account_data(event_type)
-            .await?
-            .map(|raw| raw.deserialize_as::<Value>().map_err(Into::into))
-            .transpose()
-    }
-    let catalog = match data(client, CATALOG_V3.into()).await? {
-        Some(catalog) => Some(catalog),
-        None => data(client, CATALOG_V2.into()).await?,
-    };
+    let catalog = reply_catalog(client, true).await?;
     let personas = catalog
         .as_ref()
         .map(personas_from_catalog)
@@ -981,19 +1096,58 @@ pub(crate) async fn notification_reply(
     {
         return Ok((text, Some(persona_profile(persona, alternate))));
     }
+    let profile = room_profile(client, room_id, catalog.as_ref(), &personas, true).await?;
+    Ok((body.to_owned(), profile))
+}
 
-    let associations = data(client, selection_event("roomassociation"))
+/// What a reply without a shorthand goes out as, read from the stored account data.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) async fn stored_reply_profile(
+    client: &matrix_sdk::Client,
+    room_id: &ruma::RoomId,
+) -> matrix_sdk::Result<Option<PerMessageProfileView>> {
+    let catalog = reply_catalog(client, false).await?;
+    let personas = catalog
+        .as_ref()
+        .map(personas_from_catalog)
+        .unwrap_or_default();
+    room_profile(client, room_id, catalog.as_ref(), &personas, false).await
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn room_profile(
+    client: &matrix_sdk::Client,
+    room_id: &ruma::RoomId,
+    catalog: Option<&Value>,
+    personas: &[PersonaView],
+    fetch: bool,
+) -> matrix_sdk::Result<Option<PerMessageProfileView>> {
+    let mut associations = reply_account_data(client, selection_event("roomassociation"), fetch)
         .await?
         .as_ref()
         .map(room_associations)
         .unwrap_or_default();
+    let room_default = match client.get_room(room_id) {
+        Some(room) if !room.is_space() => room
+            .account_data(CATALOG_V3.into())
+            .await?
+            .and_then(|raw| raw.get_field::<Value>("content").ok().flatten())
+            .and_then(|content| default_profile_id(Some(&content))),
+        _ => None,
+    };
+    if let Some(own) = merged_association(
+        room_default.as_deref(),
+        associations.remove(room_id.as_str()),
+    ) {
+        associations.insert(room_id.to_string(), own);
+    }
     if matches!(
         associations.get(room_id.as_str()),
         Some(RoomAssociation::Account | RoomAssociation::Disabled)
     ) {
-        return Ok((body.to_owned(), None));
+        return Ok(None);
     }
-    let account = data(client, selection_event("globalassociation"))
+    let legacy_account = reply_account_data(client, selection_event("globalassociation"), fetch)
         .await?
         .as_ref()
         .and_then(|content| {
@@ -1002,6 +1156,7 @@ pub(crate) async fn notification_reply(
                 .association?
                 .into_view()
         });
+    let account = merged_account(default_profile_id(catalog).as_deref(), legacy_account);
     let mut selections = space_associations(client, room_id, &associations).await;
     selections.extend(account.map(RoomAssociation::Persona));
     let now = crate::now_ms();
@@ -1017,14 +1172,571 @@ pub(crate) async fn notification_reply(
             .iter()
             .find(|profile| profile.id == selection.persona_id)
         {
-            let profile = persona_profile(persona, selection.alternate_avatar_id.as_deref());
-            return Ok((body.to_owned(), Some(profile)));
+            return Ok(Some(persona_profile(
+                persona,
+                selection.alternate_avatar_id.as_deref(),
+            )));
         }
     }
-    Ok((body.to_owned(), None))
+    Ok(None)
 }
 
+impl SignedIn {
+    async fn persona_account_data(
+        &self,
+        event_type: GlobalAccountDataEventType,
+        fetch: bool,
+    ) -> Result<Option<Value>, RpcError> {
+        let raw = if fetch {
+            self.global_account_data(event_type, "personas: fetch_account_data")
+                .await?
+        } else {
+            let client = self.client();
+            self.core()
+                .with_open_stores(async || client.account().account_data_raw(event_type).await)
+                .await
+                .or_failed(self.core(), "personas: stored_account_data")?
+        };
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+
+        match raw.deserialize_as::<Value>() {
+            Ok(content @ Value::Object(_)) => Ok(Some(content)),
+            Ok(_) => Err(self
+                .core()
+                .failed("personas_deserialize", "the document is not a JSON object")),
+            Err(error) => Err(self.core().rpc_error("personas_deserialize", &error)),
+        }
+    }
+
+    async fn catalog_document(&self, fetch: bool) -> Result<Option<Value>, RpcError> {
+        self.persona_account_data(GlobalAccountDataEventType::from(CATALOG_V3), fetch)
+            .await
+    }
+
+    async fn personas_in(
+        &self,
+        catalog: Option<&Value>,
+        fetch: bool,
+    ) -> Result<Vec<PersonaView>, RpcError> {
+        if let Some(content) = catalog
+            && content.get("profiles").is_some()
+        {
+            return Ok(personas_from_catalog(content));
+        }
+
+        let Some(content) = self
+            .persona_account_data(GlobalAccountDataEventType::from(CATALOG_V2), fetch)
+            .await?
+        else {
+            return Ok(Vec::new());
+        };
+
+        let personas = personas_from_catalog(&content);
+        if personas.is_empty() || !fetch {
+            return Ok(personas);
+        }
+
+        self.save_personas(catalog.cloned(), &personas).await?;
+        Ok(personas)
+    }
+
+    /// A backup file is the v3 catalog event wrapped under its own type.
+    pub(crate) async fn persona_backup(&self) -> Result<String, RpcError> {
+        let content = self
+            .persona_account_data(GlobalAccountDataEventType::from(CATALOG_V3), true)
+            .await?;
+        serde_json::to_string_pretty(&json!({ CATALOG_V3: content }))
+            .or_failed(self.core(), "persona_backup")
+    }
+
+    pub(crate) async fn restore_persona_backup(&self, backup: &str) -> Result<(), RpcError> {
+        let _guard = self.state().account_data_writes.lock().await;
+        let catalog = catalog_from_backup(backup).ok_or(RpcCode::InvalidBackup)?;
+        self.put_global_account_data(
+            GlobalAccountDataEventType::from(CATALOG_V3),
+            &catalog,
+            "restore_persona_backup",
+        )
+        .await
+    }
+
+    async fn save_personas(
+        &self,
+        catalog: Option<Value>,
+        personas: &[PersonaView],
+    ) -> Result<(), RpcError> {
+        let profiles = serde_json::to_value(CatalogOut {
+            profiles: personas.iter().map(Into::into).collect(),
+        })
+        .or_failed(self.core(), "personas")?;
+        let mut catalog = match catalog {
+            Some(Value::Object(catalog)) => catalog,
+            _ => Map::new(),
+        };
+        if let Value::Object(profiles) = profiles {
+            catalog.extend(profiles);
+        }
+        self.set_account_data(CATALOG_V3, &Value::Object(catalog))
+            .await
+    }
+
+    async fn set_global_default(&self, id: Option<&str>) -> Result<(), RpcError> {
+        self.update_account_data_locked(&[CATALOG_V3], "personas", async |current| {
+            Ok(with_default_profile_id(current.as_ref(), id))
+        })
+        .await
+        .map(drop)
+    }
+
+    fn selection_room(&self, room_id: &str) -> Option<Room> {
+        let room_id = ruma::RoomId::parse(room_id).ok()?;
+        self.client()
+            .get_room(&room_id)
+            .filter(|room| !room.is_space())
+    }
+
+    async fn room_catalog(&self, room: &Room) -> Result<Option<Value>, RpcError> {
+        Ok(self
+            .core()
+            .with_open_stores(async || room.account_data(CATALOG_V3.into()).await)
+            .await
+            .or_failed(self.core(), "personas: room_account_data")?
+            .and_then(|raw| raw.get_field::<Value>("content").ok().flatten()))
+    }
+
+    async fn put_room_catalog(&self, room: &Room, content: &Value) -> Result<(), RpcError> {
+        let raw = Raw::new(content)
+            .or_failed(self.core(), "personas")?
+            .cast_unchecked();
+        room.set_account_data_raw(CATALOG_V3.into(), raw)
+            .await
+            .or_failed(self.core(), "personas")
+            .map(drop)
+    }
+
+    async fn set_room_default(&self, room: &Room, id: Option<&str>) -> Result<(), RpcError> {
+        let current = self.room_catalog(room).await?;
+        match with_default_profile_id(current.as_ref(), id) {
+            Some(content) => self.put_room_catalog(room, &content).await,
+            None => Ok(()),
+        }
+    }
+
+    async fn room_defaults(&self) -> Result<BTreeMap<String, Option<String>>, RpcError> {
+        let mut defaults = BTreeMap::new();
+        for room in self.client().joined_rooms() {
+            if room.is_space() {
+                continue;
+            }
+            let default = default_profile_id(self.room_catalog(&room).await?.as_ref());
+            defaults.insert(room.room_id().to_string(), default);
+        }
+        Ok(defaults)
+    }
+
+    async fn selection_documents(&self, fetch: bool) -> Result<SelectionDocuments, RpcError> {
+        Ok(SelectionDocuments {
+            catalog: self.catalog_document(fetch).await?,
+            account: self
+                .persona_account_data(selection_event("globalassociation"), fetch)
+                .await?,
+            rooms: self
+                .persona_account_data(selection_event("roomassociation"), fetch)
+                .await?,
+        })
+    }
+
+    async fn sync_selections(&self, documents: &mut SelectionDocuments) -> Result<(), RpcError> {
+        if let Some(id) = account_default_to_write(
+            account_selection(documents.account.as_ref()).as_ref(),
+            default_profile_id(documents.catalog.as_ref()).as_deref(),
+        ) && let Some(catalog) = with_default_profile_id(documents.catalog.as_ref(), Some(&id))
+        {
+            self.set_account_data(CATALOG_V3, &catalog).await?;
+            documents.catalog = Some(catalog);
+        }
+
+        let legacy = documents
+            .rooms
+            .as_ref()
+            .map(room_associations)
+            .unwrap_or_default();
+        for (room_id, id) in room_defaults_to_write(&legacy, &self.room_defaults().await?) {
+            if let Some(room) = self.selection_room(&room_id) {
+                self.set_room_default(&room, Some(&id)).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn catalog_view(
+        &self,
+        documents: &SelectionDocuments,
+        fetch: bool,
+    ) -> Result<PersonaCatalogView, RpcError> {
+        let mut associations = documents
+            .rooms
+            .as_ref()
+            .map(room_associations)
+            .unwrap_or_default();
+        for (room_id, default) in self.room_defaults().await? {
+            if let Some(default) = default {
+                associations
+                    .entry(room_id)
+                    .or_insert_with(|| default_association(&default));
+            }
+        }
+
+        let mut rooms = BTreeMap::new();
+        let mut account_rooms = Vec::new();
+        let mut disabled_rooms = Vec::new();
+        for (room_id, association) in associations {
+            match association {
+                RoomAssociation::Persona(selection) => {
+                    rooms.insert(room_id, selection);
+                }
+                RoomAssociation::Account => account_rooms.push(room_id),
+                RoomAssociation::Disabled => disabled_rooms.push(room_id),
+            }
+        }
+
+        Ok(PersonaCatalogView {
+            personas: self.personas_in(documents.catalog.as_ref(), fetch).await?,
+            account: merged_account(
+                default_profile_id(documents.catalog.as_ref()).as_deref(),
+                account_selection(documents.account.as_ref()),
+            ),
+            rooms,
+            account_rooms,
+            disabled_rooms,
+        })
+    }
+
+    pub(crate) async fn personas(&self) -> Result<PersonaCatalogView, RpcError> {
+        let _guard = self.state().account_data_writes.lock().await;
+        match self.selection_documents(true).await {
+            Ok(mut documents) => {
+                if let Err(error) = self.sync_selections(&mut documents).await {
+                    tracing::warn!(
+                        ?error,
+                        "persona selections could not be synced with MSC4461"
+                    );
+                }
+                match self.catalog_view(&documents, true).await {
+                    Ok(catalog) => return Ok(catalog),
+                    Err(error) => tracing::warn!(
+                        ?error,
+                        "using the stored persona catalog after a fetch failed"
+                    ),
+                }
+            }
+            Err(error) => tracing::warn!(
+                ?error,
+                "using the stored persona catalog after a fetch failed"
+            ),
+        }
+        self.catalog_view(&self.selection_documents(false).await?, false)
+            .await
+    }
+
+    pub(crate) async fn save_persona(
+        &self,
+        SaveParams {
+            persona,
+            base_persona,
+            previous_id,
+        }: SaveParams,
+    ) -> Result<Vec<PersonaView>, RpcError> {
+        let _guard = self.state().account_data_writes.lock().await;
+        let replaced = previous_id.unwrap_or_else(|| persona.id.clone());
+        let catalog = self.catalog_document(true).await?;
+        let mut personas = self.personas_in(catalog.as_ref(), true).await?;
+
+        personas.retain(|existing| existing.id != persona.id || existing.id == replaced);
+        match personas.iter_mut().find(|existing| existing.id == replaced) {
+            Some(existing) => {
+                merge_persona(existing, &base_persona, &persona);
+                existing.id.clone_from(&persona.id);
+            }
+            None => personas.push(persona.clone()),
+        }
+
+        self.save_personas(catalog, &personas).await?;
+        if replaced != persona.id {
+            self.repoint_selections(&replaced, Some(&persona.id))
+                .await?;
+        }
+
+        Ok(personas)
+    }
+
+    pub(crate) async fn remove_persona(&self, id: &str) -> Result<Vec<PersonaView>, RpcError> {
+        let _guard = self.state().account_data_writes.lock().await;
+        let catalog = self.catalog_document(true).await?;
+        let mut personas = self.personas_in(catalog.as_ref(), true).await?;
+        personas.retain(|persona| persona.id != id);
+
+        self.save_personas(catalog, &personas).await?;
+        self.repoint_selections(id, None).await?;
+
+        Ok(personas)
+    }
+
+    pub(crate) async fn reorder_personas(
+        &self,
+        ReorderParams { ids }: ReorderParams,
+    ) -> Result<Vec<PersonaView>, RpcError> {
+        let _guard = self.state().account_data_writes.lock().await;
+        let catalog = self.catalog_document(true).await?;
+        let personas = self.personas_in(catalog.as_ref(), true).await?;
+        let mut reordered = Vec::with_capacity(personas.len());
+        for id in ids {
+            if let Some(persona) = personas.iter().find(|persona| persona.id == id)
+                && !reordered
+                    .iter()
+                    .any(|existing: &PersonaView| existing.id == id)
+            {
+                reordered.push(persona.clone());
+            }
+        }
+        let remaining = personas
+            .into_iter()
+            .filter(|persona| !reordered.iter().any(|existing| existing.id == persona.id))
+            .collect::<Vec<_>>();
+        reordered.extend(remaining);
+        self.save_personas(catalog, &reordered).await?;
+        Ok(reordered)
+    }
+
+    async fn repoint_selections(&self, from: &str, to: Option<&str>) -> Result<(), RpcError> {
+        self.update_account_data_locked(&[CATALOG_V3], "personas", async |current| {
+            Ok(repointed_default(current.as_ref(), from, to))
+        })
+        .await?;
+        for room in self.client().joined_rooms() {
+            if room.is_space() {
+                continue;
+            }
+            if let Some(content) =
+                repointed_default(self.room_catalog(&room).await?.as_ref(), from, to)
+            {
+                self.put_room_catalog(&room, &content).await?;
+            }
+        }
+        self.update_account_data_locked(
+            &[&selection_type("globalassociation")],
+            "personas",
+            async |current| {
+                let Some(account) = current.as_ref().and_then(|content| {
+                    AccountSelectionIn::deserialize(content)
+                        .ok()?
+                        .association?
+                        .into_view()
+                }) else {
+                    return Ok(None);
+                };
+                if account.persona_id != from {
+                    return Ok(None);
+                }
+                let selection = to.map(|id| PersonaSelectionView {
+                    persona_id: id.to_owned(),
+                    alternate_avatar_id: account.alternate_avatar_id,
+                    valid_until: account.valid_until,
+                });
+                serde_json::to_value(AccountSelectionOut {
+                    association: selection.as_ref().map(Into::into),
+                })
+                .map(Some)
+                .or_failed(self.core(), "personas")
+            },
+        )
+        .await?;
+
+        self.edit_room_selections(|rooms| {
+            let affected: Vec<String> = rooms
+                .iter()
+                .filter(|(_, association)| {
+                    matches!(association, RoomAssociation::Persona(selection) if selection.persona_id == from)
+                })
+                .map(|(room_id, _)| room_id.clone())
+                .collect();
+            if affected.is_empty() {
+                return false;
+            }
+
+            for room_id in affected {
+                match to {
+                    Some(id) => {
+                        if let Some(RoomAssociation::Persona(selection)) = rooms.get_mut(&room_id) {
+                            id.clone_into(&mut selection.persona_id);
+                        }
+                    }
+                    None => {
+                        rooms.remove(&room_id);
+                    }
+                }
+            }
+            true
+        })
+        .await
+    }
+
+    async fn edit_room_selections(
+        &self,
+        edit: impl FnOnce(&mut BTreeMap<String, RoomAssociation>) -> bool,
+    ) -> Result<(), RpcError> {
+        self.update_account_data_locked(
+            &[&selection_type("roomassociation")],
+            "personas",
+            async |current| {
+                let mut rooms = current.as_ref().map(room_associations).unwrap_or_default();
+                let before = serde_json::to_value(&rooms).ok();
+                if !edit(&mut rooms) || serde_json::to_value(&rooms).ok() == before {
+                    return Ok(None);
+                }
+                serde_json::to_value(RoomAssociationsOut {
+                    associations: rooms,
+                })
+                .map(Some)
+                .or_failed(self.core(), "personas")
+            },
+        )
+        .await
+        .map(drop)
+    }
+
+    pub(crate) async fn set_persona_selection(
+        &self,
+        SetSelectionParams {
+            room_id,
+            persona_id,
+            valid_until,
+            alternate_avatar_id,
+        }: SetSelectionParams,
+    ) -> Result<(), RpcError> {
+        let _guard = self.state().account_data_writes.lock().await;
+        let selection = persona_id.map(|persona_id| PersonaSelectionView {
+            persona_id,
+            alternate_avatar_id,
+            valid_until,
+        });
+
+        let default = selection
+            .as_ref()
+            .map(|selection| selection.persona_id.clone());
+
+        let Some(room_id) = room_id else {
+            self.set_global_default(default.as_deref()).await?;
+            let content = serde_json::to_value(AccountSelectionOut {
+                association: selection.as_ref().map(Into::into),
+            })
+            .or_failed(self.core(), "personas")?;
+            return self
+                .update_account_data_locked(
+                    &[&selection_type("globalassociation")],
+                    "personas",
+                    async |current| {
+                        let held = serde_json::to_value(AccountSelectionOut {
+                            association: account_selection(current.as_ref())
+                                .as_ref()
+                                .map(Into::into),
+                        })
+                        .ok();
+                        Ok((held.as_ref() != Some(&content)).then_some(content))
+                    },
+                )
+                .await
+                .map(drop);
+        };
+
+        if let Some(room) = self.selection_room(room_id.as_str()) {
+            self.set_room_default(&room, default.as_deref()).await?;
+        }
+
+        self.edit_room_selections(|rooms| {
+            match selection {
+                Some(selection) => {
+                    rooms.insert(room_id.to_string(), RoomAssociation::Persona(selection));
+                }
+                None => {
+                    rooms.remove(room_id.as_str());
+                }
+            }
+            true
+        })
+        .await
+    }
+
+    pub(crate) async fn disable_room_personas(
+        &self,
+        DisableRoomParams { room_id }: DisableRoomParams,
+    ) -> Result<(), RpcError> {
+        let _guard = self.state().account_data_writes.lock().await;
+        if let Some(room) = self.selection_room(room_id.as_str()) {
+            self.set_room_default(&room, Some("")).await?;
+        }
+        self.edit_room_selections(|rooms| {
+            rooms.insert(room_id.to_string(), RoomAssociation::Disabled);
+            true
+        })
+        .await
+    }
+
+    pub(crate) async fn account_room_personas(
+        &self,
+        AccountRoomParams { room_id }: AccountRoomParams,
+    ) -> Result<(), RpcError> {
+        let _guard = self.state().account_data_writes.lock().await;
+        if let Some(room) = self.selection_room(room_id.as_str()) {
+            self.set_room_default(&room, Some("")).await?;
+        }
+        self.edit_room_selections(|rooms| {
+            rooms.insert(room_id.to_string(), RoomAssociation::Account);
+            true
+        })
+        .await
+    }
+}
+
+fn merge_persona(current: &mut PersonaView, base: &PersonaView, incoming: &PersonaView) {
+    let (Ok(Value::Object(base)), Ok(Value::Object(incoming)), Ok(Value::Object(mut merged))) = (
+        serde_json::to_value(base),
+        serde_json::to_value(incoming),
+        serde_json::to_value(&*current),
+    ) else {
+        return;
+    };
+    for (field, value) in incoming {
+        if base.get(&field) != Some(&value) {
+            merged.insert(field, value);
+        }
+    }
+    if let Ok(persona) = serde_json::from_value(Value::Object(merged)) {
+        *current = persona;
+    }
+}
+
+fn ensure_empty_mentions(content: &mut Value) {
+    if let Some(object) = content.as_object_mut() {
+        object
+            .entry("m.mentions")
+            .or_insert_with(|| serde_json::json!({}));
+    }
+}
+
+#[cfg(test)]
+#[path = "personas_tests.rs"]
+mod tests;
+
 impl Core {
+    pub(crate) fn check_persona_backup(backup: &str) -> Result<(), RpcError> {
+        catalog_from_backup(backup)
+            .map(drop)
+            .ok_or_else(|| RpcCode::InvalidBackup.into())
+    }
+
     pub(crate) async fn edit_local_message(
         &self,
         room: &Room,
@@ -1126,890 +1838,5 @@ impl Core {
             .or_failed(self, "edit_with_persona")?;
 
         Ok(())
-    }
-
-    async fn persona_account_data(
-        &self,
-        event_type: GlobalAccountDataEventType,
-        fetch: bool,
-    ) -> Result<Option<Value>, RpcError> {
-        let raw = if fetch {
-            self.global_account_data(event_type, "personas: fetch_account_data")
-                .await?
-        } else {
-            let client = self.client().await?;
-            self.with_open_stores(async || client.account().account_data_raw(event_type).await)
-                .await
-                .or_failed(self, "personas: stored_account_data")?
-        };
-        let Some(raw) = raw else {
-            return Ok(None);
-        };
-
-        match raw.deserialize_as::<Value>() {
-            Ok(content @ Value::Object(_)) => Ok(Some(content)),
-            Ok(_) => Err(self.failed("personas_deserialize", "the document is not a JSON object")),
-            Err(error) => Err(self.rpc_error("personas_deserialize", &error)),
-        }
-    }
-
-    async fn load_personas(&self, fetch: bool) -> Result<Vec<PersonaView>, RpcError> {
-        if let Some(content) = self
-            .persona_account_data(GlobalAccountDataEventType::from(CATALOG_V3), fetch)
-            .await?
-            && content.get("profiles").is_some()
-        {
-            return Ok(personas_from_catalog(&content));
-        }
-
-        let Some(content) = self
-            .persona_account_data(GlobalAccountDataEventType::from(CATALOG_V2), fetch)
-            .await?
-        else {
-            return Ok(Vec::new());
-        };
-
-        let personas = personas_from_catalog(&content);
-        if personas.is_empty() || !fetch {
-            return Ok(personas);
-        }
-
-        self.save_personas(&personas).await?;
-        Ok(personas)
-    }
-
-    /// A backup file is the v3 catalog event wrapped under its own type.
-    pub(crate) async fn persona_backup(&self) -> Result<String, RpcError> {
-        let content = self
-            .persona_account_data(GlobalAccountDataEventType::from(CATALOG_V3), true)
-            .await?;
-        serde_json::to_string_pretty(&json!({ CATALOG_V3: content }))
-            .or_failed(self, "persona_backup")
-    }
-
-    pub(crate) fn check_persona_backup(backup: &str) -> Result<(), RpcError> {
-        catalog_from_backup(backup)
-            .map(drop)
-            .ok_or_else(|| RpcCode::InvalidBackup.into())
-    }
-
-    pub(crate) async fn restore_persona_backup(&self, backup: &str) -> Result<(), RpcError> {
-        let _guard = self.account_data_lock.lock().await;
-        let catalog = catalog_from_backup(backup).ok_or(RpcCode::InvalidBackup)?;
-        self.put_global_account_data(
-            GlobalAccountDataEventType::from(CATALOG_V3),
-            &catalog,
-            "restore_persona_backup",
-        )
-        .await
-    }
-
-    async fn save_personas(&self, personas: &[PersonaView]) -> Result<(), RpcError> {
-        self.put_global_account_data(
-            GlobalAccountDataEventType::from(CATALOG_V3),
-            &CatalogOut {
-                profiles: personas.iter().map(Into::into).collect(),
-            },
-            "personas",
-        )
-        .await
-    }
-
-    async fn account_selection(
-        &self,
-        fetch: bool,
-    ) -> Result<Option<PersonaSelectionView>, RpcError> {
-        Ok(self
-            .persona_account_data(selection_event("globalassociation"), fetch)
-            .await?
-            .as_ref()
-            .and_then(|content| {
-                AccountSelectionIn::deserialize(content)
-                    .ok()?
-                    .association?
-                    .into_view()
-            }))
-    }
-
-    async fn room_selections(
-        &self,
-        fetch: bool,
-    ) -> Result<BTreeMap<String, RoomAssociation>, RpcError> {
-        Ok(self
-            .persona_account_data(selection_event("roomassociation"), fetch)
-            .await?
-            .as_ref()
-            .map(room_associations)
-            .unwrap_or_default())
-    }
-
-    async fn catalog_view(&self, fetch: bool) -> Result<PersonaCatalogView, RpcError> {
-        let mut rooms = BTreeMap::new();
-        let mut account_rooms = Vec::new();
-        let mut disabled_rooms = Vec::new();
-        for (room_id, association) in self.room_selections(fetch).await? {
-            match association {
-                RoomAssociation::Persona(selection) => {
-                    rooms.insert(room_id, selection);
-                }
-                RoomAssociation::Account => account_rooms.push(room_id),
-                RoomAssociation::Disabled => disabled_rooms.push(room_id),
-            }
-        }
-
-        Ok(PersonaCatalogView {
-            personas: self.load_personas(fetch).await?,
-            account: self.account_selection(fetch).await?,
-            rooms,
-            account_rooms,
-            disabled_rooms,
-        })
-    }
-
-    pub(crate) async fn personas(&self) -> Result<PersonaCatalogView, RpcError> {
-        let _guard = self.account_data_lock.lock().await;
-        match self.catalog_view(true).await {
-            Ok(catalog) => Ok(catalog),
-            Err(error) => {
-                tracing::warn!(
-                    ?error,
-                    "using the stored persona catalog after a fetch failed"
-                );
-                self.catalog_view(false).await
-            }
-        }
-    }
-
-    pub(crate) async fn save_persona(
-        &self,
-        SaveParams {
-            persona,
-            base_persona,
-            previous_id,
-        }: SaveParams,
-    ) -> Result<Vec<PersonaView>, RpcError> {
-        let _guard = self.account_data_lock.lock().await;
-        let replaced = previous_id.unwrap_or_else(|| persona.id.clone());
-        let mut personas = self.load_personas(true).await?;
-
-        personas.retain(|existing| existing.id != persona.id || existing.id == replaced);
-        match personas.iter_mut().find(|existing| existing.id == replaced) {
-            Some(existing) => {
-                merge_persona(existing, &base_persona, &persona);
-                existing.id.clone_from(&persona.id);
-            }
-            None => personas.push(persona.clone()),
-        }
-
-        self.save_personas(&personas).await?;
-        if replaced != persona.id {
-            self.repoint_selections(&replaced, Some(&persona.id))
-                .await?;
-        }
-
-        Ok(personas)
-    }
-
-    pub(crate) async fn remove_persona(&self, id: &str) -> Result<Vec<PersonaView>, RpcError> {
-        let _guard = self.account_data_lock.lock().await;
-        let mut personas = self.load_personas(true).await?;
-        personas.retain(|persona| persona.id != id);
-
-        self.save_personas(&personas).await?;
-        self.repoint_selections(id, None).await?;
-
-        Ok(personas)
-    }
-
-    pub(crate) async fn reorder_personas(
-        &self,
-        ReorderParams { ids }: ReorderParams,
-    ) -> Result<Vec<PersonaView>, RpcError> {
-        let _guard = self.account_data_lock.lock().await;
-        let personas = self.load_personas(true).await?;
-        let mut reordered = Vec::with_capacity(personas.len());
-        for id in ids {
-            if let Some(persona) = personas.iter().find(|persona| persona.id == id)
-                && !reordered
-                    .iter()
-                    .any(|existing: &PersonaView| existing.id == id)
-            {
-                reordered.push(persona.clone());
-            }
-        }
-        let remaining = personas
-            .into_iter()
-            .filter(|persona| !reordered.iter().any(|existing| existing.id == persona.id))
-            .collect::<Vec<_>>();
-        reordered.extend(remaining);
-        self.save_personas(&reordered).await?;
-        Ok(reordered)
-    }
-
-    async fn repoint_selections(&self, from: &str, to: Option<&str>) -> Result<(), RpcError> {
-        self.update_account_data_locked(
-            &[&selection_type("globalassociation")],
-            "personas",
-            async |current| {
-                let Some(account) = current.as_ref().and_then(|content| {
-                    AccountSelectionIn::deserialize(content)
-                        .ok()?
-                        .association?
-                        .into_view()
-                }) else {
-                    return Ok(None);
-                };
-                if account.persona_id != from {
-                    return Ok(None);
-                }
-                let selection = to.map(|id| PersonaSelectionView {
-                    persona_id: id.to_owned(),
-                    alternate_avatar_id: account.alternate_avatar_id,
-                    valid_until: account.valid_until,
-                });
-                serde_json::to_value(AccountSelectionOut {
-                    association: selection.as_ref().map(Into::into),
-                })
-                .map(Some)
-                .or_failed(self, "personas")
-            },
-        )
-        .await?;
-
-        self.edit_room_selections(|rooms| {
-            let affected: Vec<String> = rooms
-                .iter()
-                .filter(|(_, association)| {
-                    matches!(association, RoomAssociation::Persona(selection) if selection.persona_id == from)
-                })
-                .map(|(room_id, _)| room_id.clone())
-                .collect();
-            if affected.is_empty() {
-                return false;
-            }
-
-            for room_id in affected {
-                match to {
-                    Some(id) => {
-                        if let Some(RoomAssociation::Persona(selection)) = rooms.get_mut(&room_id) {
-                            id.clone_into(&mut selection.persona_id);
-                        }
-                    }
-                    None => {
-                        rooms.remove(&room_id);
-                    }
-                }
-            }
-            true
-        })
-        .await
-    }
-
-    async fn edit_room_selections(
-        &self,
-        edit: impl FnOnce(&mut BTreeMap<String, RoomAssociation>) -> bool,
-    ) -> Result<(), RpcError> {
-        self.update_account_data_locked(
-            &[&selection_type("roomassociation")],
-            "personas",
-            async |current| {
-                let mut rooms = current.as_ref().map(room_associations).unwrap_or_default();
-                if !edit(&mut rooms) {
-                    return Ok(None);
-                }
-                serde_json::to_value(RoomAssociationsOut {
-                    associations: rooms,
-                })
-                .map(Some)
-                .or_failed(self, "personas")
-            },
-        )
-        .await
-        .map(drop)
-    }
-
-    pub(crate) async fn set_persona_selection(
-        &self,
-        SetSelectionParams {
-            room_id,
-            persona_id,
-            valid_until,
-            alternate_avatar_id,
-        }: SetSelectionParams,
-    ) -> Result<(), RpcError> {
-        let _guard = self.account_data_lock.lock().await;
-        let selection = persona_id.map(|persona_id| PersonaSelectionView {
-            persona_id,
-            alternate_avatar_id,
-            valid_until,
-        });
-
-        let Some(room_id) = room_id else {
-            return self
-                .put_global_account_data(
-                    selection_event("globalassociation"),
-                    &AccountSelectionOut {
-                        association: selection.as_ref().map(Into::into),
-                    },
-                    "personas",
-                )
-                .await;
-        };
-
-        self.edit_room_selections(|rooms| {
-            match selection {
-                Some(selection) => {
-                    rooms.insert(room_id.to_string(), RoomAssociation::Persona(selection));
-                }
-                None => {
-                    rooms.remove(room_id.as_str());
-                }
-            }
-            true
-        })
-        .await
-    }
-
-    pub(crate) async fn disable_room_personas(
-        &self,
-        DisableRoomParams { room_id }: DisableRoomParams,
-    ) -> Result<(), RpcError> {
-        let _guard = self.account_data_lock.lock().await;
-        self.edit_room_selections(|rooms| {
-            rooms.insert(room_id.to_string(), RoomAssociation::Disabled);
-            true
-        })
-        .await
-    }
-
-    pub(crate) async fn account_room_personas(
-        &self,
-        AccountRoomParams { room_id }: AccountRoomParams,
-    ) -> Result<(), RpcError> {
-        let _guard = self.account_data_lock.lock().await;
-        self.edit_room_selections(|rooms| {
-            rooms.insert(room_id.to_string(), RoomAssociation::Account);
-            true
-        })
-        .await
-    }
-}
-
-fn merge_persona(current: &mut PersonaView, base: &PersonaView, incoming: &PersonaView) {
-    let (Ok(Value::Object(base)), Ok(Value::Object(incoming)), Ok(Value::Object(mut merged))) = (
-        serde_json::to_value(base),
-        serde_json::to_value(incoming),
-        serde_json::to_value(&*current),
-    ) else {
-        return;
-    };
-    for (field, value) in incoming {
-        if base.get(&field) != Some(&value) {
-            merged.insert(field, value);
-        }
-    }
-    if let Ok(persona) = serde_json::from_value(Value::Object(merged)) {
-        *current = persona;
-    }
-}
-
-fn ensure_empty_mentions(content: &mut Value) {
-    if let Some(object) = content.as_object_mut() {
-        object
-            .entry("m.mentions")
-            .or_insert_with(|| serde_json::json!({}));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn a_backup_must_carry_a_catalog_with_profiles() {
-        let catalog = serde_json::json!({ "profiles": [{ "id": "alt" }] });
-        let backup = serde_json::json!({ super::CATALOG_V3: catalog }).to_string();
-        assert_eq!(super::catalog_from_backup(&backup), Some(catalog));
-
-        for invalid in [
-            "not json".to_owned(),
-            serde_json::json!({ super::CATALOG_V3: {} }).to_string(),
-            serde_json::json!({ super::CATALOG_V3: null }).to_string(),
-            serde_json::json!({ super::CATALOG_V3: [] }).to_string(),
-            serde_json::json!({ "other": { "profiles": [] } }).to_string(),
-        ] {
-            assert_eq!(super::catalog_from_backup(&invalid), None, "{invalid}");
-        }
-    }
-
-    use super::{
-        RoomAssociation, RoomAssociationsOut, ensure_empty_mentions, fallback_body,
-        outgoing_with_fallback, personas_from_catalog, profile_value, room_associations,
-        stamp_profile,
-    };
-    use crate::protocol::{PerMessageProfileView, PronounView};
-    use serde_json::json;
-
-    fn persona(value: &serde_json::Value) -> crate::protocol::PersonaView {
-        personas_from_catalog(&json!({ "profiles": [value] }))
-            .pop()
-            .expect("a persona")
-    }
-
-    #[test]
-    fn persona_catalog_and_selection_events_are_persona_events() {
-        assert!(super::is_persona_event(
-            "fi.mau.msc4461.per_message_profiles.v3"
-        ));
-        assert!(super::is_persona_event(
-            "fyi.cisnt.permessageprofile.roomassociation"
-        ));
-        assert!(!super::is_persona_event("fyi.cisnt.permessageprofileother"));
-        assert!(!super::is_persona_event("m.direct"));
-    }
-
-    fn profile(display_name: &str, has_fallback: bool) -> PerMessageProfileView {
-        PerMessageProfileView {
-            id: Some("kris".to_owned()),
-            display_name: Some(display_name.to_owned()),
-            avatar_url: None,
-            pronouns: Vec::new(),
-            color_on_light: None,
-            color_on_dark: None,
-            has_fallback,
-            biography: None,
-            banner_url: None,
-            is_animal: None,
-            has_animal: None,
-            animal_need: None,
-        }
-    }
-
-    #[test]
-    fn persona_edits_add_an_empty_m_mentions_without_overwriting_mentions() {
-        let mut without_mentions = json!({ "msgtype": "m.text", "body": "hello" });
-        ensure_empty_mentions(&mut without_mentions);
-        assert_eq!(without_mentions["m.mentions"], json!({}));
-
-        let mut with_mentions = json!({ "m.mentions": { "room": true } });
-        ensure_empty_mentions(&mut with_mentions);
-        assert_eq!(with_mentions["m.mentions"], json!({ "room": true }));
-    }
-
-    #[test]
-    fn a_room_with_personas_off_round_trips_as_false() {
-        let content = json!({
-            "associations": {
-                "!off:example.org": false,
-                "!kris:example.org": { "profileId": "kris", "validUntil": 20 },
-            }
-        });
-
-        let rooms = room_associations(&content);
-
-        assert!(matches!(
-            rooms.get("!off:example.org"),
-            Some(RoomAssociation::Disabled)
-        ));
-        assert!(matches!(
-            rooms.get("!kris:example.org"),
-            Some(RoomAssociation::Persona(selection))
-                if selection.persona_id == "kris" && selection.valid_until == Some(20)
-        ));
-        assert_eq!(
-            serde_json::to_value(RoomAssociationsOut {
-                associations: rooms
-            })
-            .expect("serializable"),
-            json!({
-                "associations": {
-                    "!off:example.org": false,
-                    "!kris:example.org": { "profileId": "kris", "validUntil": 20 },
-                }
-            })
-        );
-    }
-
-    #[test]
-    fn a_room_sending_as_the_account_round_trips_as_true() {
-        let content = json!({ "associations": { "!plain:example.org": true } });
-
-        let rooms = room_associations(&content);
-
-        assert!(matches!(
-            rooms.get("!plain:example.org"),
-            Some(RoomAssociation::Account)
-        ));
-        assert_eq!(
-            serde_json::to_value(RoomAssociationsOut {
-                associations: rooms
-            })
-            .expect("serializable"),
-            content
-        );
-    }
-
-    #[test]
-    fn reads_a_v3_persona_with_its_triggers() {
-        let persona = persona(&json!({
-            "id": "kris",
-            "displayname": "Kris",
-            "avatar_url": "mxc://example.org/kris",
-            "io.fsky.nyx.pronouns": [{ "summary": "they/them", "language": "EN" }],
-            "eu.she-a.color": { "on_light": "#333", "on_dark": "#eee" },
-            "triggers": [
-                { "prefix": "k:" },
-                { "suffix": "-k", "keep_trigger": true },
-                { "prefix": "", "suffix": "" }
-            ],
-        }));
-
-        assert_eq!(persona.display_name, "Kris");
-        assert_eq!(
-            persona.pronouns,
-            vec![PronounView {
-                summary: "they/them".to_owned(),
-                language: Some("en".to_owned()),
-            }]
-        );
-        assert_eq!(persona.color_on_dark.as_deref(), Some("#eee"));
-        assert_eq!(persona.triggers.len(), 2);
-        assert!(persona.triggers[1].keep_trigger);
-    }
-
-    #[test]
-    fn a_persona_writes_only_what_it_has_and_reads_back_unchanged() {
-        let written = json!({
-            "id": "kris",
-            "displayname": "Kris",
-            "io.fsky.nyx.pronouns": [{ "summary": "they/them", "language": "en" }],
-            "eu.she-a.color": { "on_dark": "#eee" },
-            "net.f0rest.pkimport": { "id": "abcde" },
-            "triggers": [{ "prefix": "k:" }, { "suffix": "-k", "keep_trigger": true }],
-            "net.f0rest.last_used": 7,
-        });
-        let persona = persona(&written);
-
-        let out = serde_json::to_value(super::PersonaOut::from(&persona)).expect("serializable");
-
-        assert_eq!(out, written);
-    }
-
-    #[test]
-    fn triggers_keep_the_spaces_they_were_saved_with() {
-        let tags =
-            |persona: &crate::protocol::PersonaView| -> Vec<(Option<String>, Option<String>)> {
-                persona
-                    .triggers
-                    .iter()
-                    .map(|trigger| (trigger.prefix.clone(), trigger.suffix.clone()))
-                    .collect()
-            };
-        let owned = |text: &str| Some(text.to_owned());
-
-        let v3 = persona(&json!({
-            "id": "emi", "displayname": "Emi",
-            "triggers": [
-                { "prefix": "emi: " },
-                { "suffix": " -emi" },
-                { "prefix": "  ", "suffix": " " }
-            ],
-        }));
-        assert_eq!(
-            tags(&v3),
-            vec![(owned("emi: "), None), (None, owned(" -emi"))]
-        );
-
-        let v2 = persona(&json!({
-            "id": "emi", "displayname": "Emi",
-            "trigger": { "prefix": ["e: "], "net.f0rest.suffix": [" -e"] },
-        }));
-        assert_eq!(tags(&v2), vec![(owned("e: "), None), (None, owned(" -e"))]);
-    }
-
-    #[test]
-    fn lists_skip_bad_entries_and_a_non_list_reads_as_missing() {
-        let skipped = persona(&json!({
-            "id": "a", "displayname": "A",
-            "triggers": [5, { "prefix": "a:" }, "x"],
-            "trigger": { "prefix": ["v2:"] },
-        }));
-        assert_eq!(skipped.triggers.len(), 1);
-        assert_eq!(skipped.triggers[0].prefix.as_deref(), Some("a:"));
-
-        let legacy = persona(&json!({
-            "id": "a", "displayname": "A",
-            "triggers": "nope",
-            "trigger": { "prefix": ["v2:", 5, "  "], "net.f0rest.suffix": "nope" },
-        }));
-        assert_eq!(legacy.triggers.len(), 1);
-        assert_eq!(legacy.triggers[0].prefix.as_deref(), Some("v2:"));
-    }
-
-    #[test]
-    fn room_associations_skip_bad_entries_and_a_non_object_is_empty() {
-        let rooms = room_associations(&json!({ "associations": { "!a:x": 7, "!b:x": false } }));
-        assert_eq!(rooms.len(), 1);
-        assert!(room_associations(&json!({ "associations": [1] })).is_empty());
-    }
-
-    #[test]
-    fn converts_a_v2_trigger_object_circumfixes_first() {
-        let persona = persona(&json!({
-            "id": "kris",
-            "displayname": "Kris",
-            "trigger": {
-                "prefix": ["k:"],
-                "net.f0rest.suffix": ["-k"],
-                "net.f0rest.circumfix": [{ "prefix": "[", "suffix": "]" }],
-            },
-        }));
-
-        let shapes: Vec<_> = persona
-            .triggers
-            .iter()
-            .map(|trigger| (trigger.prefix.as_deref(), trigger.suffix.as_deref()))
-            .collect();
-        assert_eq!(
-            shapes,
-            vec![
-                (Some("["), Some("]")),
-                (Some("k:"), None),
-                (None, Some("-k")),
-            ]
-        );
-    }
-
-    #[test]
-    fn reads_the_catalog_through_v1s_nested_wrapper() {
-        let nested = json!({
-            "type": "m.per_message_profiles",
-            "content": { "profiles": [{ "id": "kris", "displayname": "Kris" }] },
-        });
-        assert_eq!(personas_from_catalog(&nested).len(), 1);
-    }
-
-    #[test]
-    fn a_repeated_id_is_kept_under_a_free_id() {
-        let catalog = json!({
-            "profiles": [
-                { "id": "kris", "displayname": "Kris" },
-                { "id": "kris-2", "displayname": "Sam" },
-                { "id": "kris", "displayname": "Other Kris" },
-            ],
-        });
-        let ids: Vec<_> = personas_from_catalog(&catalog)
-            .into_iter()
-            .map(|persona| (persona.id, persona.display_name))
-            .collect();
-        assert_eq!(
-            ids,
-            vec![
-                ("kris".to_owned(), "Kris".to_owned()),
-                ("kris-2".to_owned(), "Sam".to_owned()),
-                ("kris-3".to_owned(), "Other Kris".to_owned()),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_message_opening_with_a_bullet_is_not_an_edit() {
-        let (body, formatted, _) = outgoing_with_fallback(
-            "* one\n* two".to_owned(),
-            Some("<ul><li>one</li><li>two</li></ul>".to_owned()),
-            &profile("Kris", true),
-        );
-
-        assert_eq!(body, "Kris: * one\n* two");
-        assert_eq!(
-            formatted.as_deref(),
-            Some(
-                "<strong data-mx-profile-fallback>Kris: </strong><ul><li>one</li><li>two</li></ul>"
-            )
-        );
-    }
-
-    #[test]
-    fn an_edit_keeps_its_marker_ahead_of_the_prefix() {
-        let mut content = json!({
-            "msgtype": "m.text",
-            "body": "* * one",
-            "format": "org.matrix.custom.html",
-            "formatted_body": "* <ul><li>one</li></ul>",
-            "m.new_content": {
-                "msgtype": "m.text",
-                "body": "* one",
-                "format": "org.matrix.custom.html",
-                "formatted_body": "<ul><li>one</li></ul>",
-            },
-        });
-        let persona = profile("Kris", true);
-        stamp_profile(&mut content, &persona);
-        stamp_profile(&mut content["m.new_content"], &persona);
-
-        assert_eq!(content["body"], "* Kris: * one");
-        assert_eq!(
-            content["formatted_body"],
-            "* <strong data-mx-profile-fallback>Kris: </strong><ul><li>one</li></ul>"
-        );
-        assert_eq!(content["m.new_content"]["body"], "Kris: * one");
-        assert_eq!(
-            content["m.new_content"]["formatted_body"],
-            "<strong data-mx-profile-fallback>Kris: </strong><ul><li>one</li></ul>"
-        );
-    }
-
-    #[test]
-    fn the_fallback_prefixes_both_bodies_once() {
-        let mut content = json!({ "msgtype": "m.text", "body": "hello" });
-        stamp_profile(&mut content, &profile("Kris", true));
-
-        assert_eq!(content["body"], "Kris: hello");
-        assert_eq!(content["format"], "org.matrix.custom.html");
-        assert_eq!(
-            content["formatted_body"],
-            "<strong data-mx-profile-fallback>Kris: </strong>hello"
-        );
-
-        stamp_profile(&mut content, &profile("Kris", true));
-        assert_eq!(content["body"], "Kris: hello");
-        assert_eq!(
-            content["formatted_body"],
-            "<strong data-mx-profile-fallback>Kris: </strong>hello"
-        );
-    }
-
-    #[test]
-    fn a_name_with_markup_is_escaped_in_the_fallback() {
-        let mut content = json!({ "msgtype": "m.text", "body": "hi" });
-        stamp_profile(&mut content, &profile("<b>Kris</b>", true));
-
-        assert_eq!(
-            content["formatted_body"],
-            "<strong data-mx-profile-fallback>&lt;b&gt;Kris&lt;/b&gt;: </strong>hi"
-        );
-    }
-
-    #[test]
-    fn without_a_fallback_only_the_profile_is_attached() {
-        let mut content = json!({ "msgtype": "m.text", "body": "hello" });
-        stamp_profile(&mut content, &profile("Kris", false));
-
-        assert_eq!(content["body"], "hello");
-        assert!(content.get("formatted_body").is_none());
-        assert_eq!(
-            content["com.beeper.per_message_profile"]["displayname"],
-            "Kris"
-        );
-        assert!(
-            content["com.beeper.per_message_profile"]
-                .get("has_fallback")
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn a_nameless_profile_does_not_claim_a_fallback_it_cannot_write() {
-        let mut nameless = profile("Kris", true);
-        nameless.display_name = None;
-
-        let mut content = json!({ "msgtype": "m.text", "body": "hello" });
-        stamp_profile(&mut content, &nameless);
-
-        assert_eq!(content["body"], "hello");
-        assert!(
-            content["com.beeper.per_message_profile"]
-                .get("has_fallback")
-                .is_none()
-        );
-        assert!(fallback_body("hello", None, &nameless, false).is_none());
-    }
-
-    #[test]
-    fn an_outgoing_message_carries_the_fallback_it_advertises() {
-        let (body, formatted, profile) =
-            outgoing_with_fallback("hello".to_owned(), None, &profile("Kris", true));
-
-        assert_eq!(body, "Kris: hello");
-        assert_eq!(
-            formatted.as_deref(),
-            Some("<strong data-mx-profile-fallback>Kris: </strong>hello")
-        );
-        assert!(profile.has_fallback);
-
-        let (body, formatted, profile) =
-            outgoing_with_fallback("hello".to_owned(), None, &profile_without_name());
-        assert_eq!(body, "hello");
-        assert!(formatted.is_none());
-        assert!(!profile.has_fallback);
-    }
-
-    #[test]
-    fn oversized_fields_are_clamped_on_a_char_boundary() {
-        let mut long = profile(&"é".repeat(200), true);
-        long.id = Some("k".repeat(300));
-
-        let stamped = profile_value(&long);
-        let name = stamped["displayname"].as_str().expect("a display name");
-
-        assert!(name.len() <= 255);
-        assert_eq!(name.chars().count(), 127);
-        assert_eq!(stamped["id"].as_str().expect("an id").len(), 255);
-    }
-
-    #[test]
-    fn a_null_byte_never_reaches_the_wire() {
-        let profile = profile("Kr\0is", true);
-        let stamped = profile_value(&profile);
-
-        assert_eq!(stamped["displayname"], "Kris");
-    }
-
-    fn profile_without_name() -> PerMessageProfileView {
-        PerMessageProfileView {
-            display_name: None,
-            ..profile("Kris", true)
-        }
-    }
-
-    #[tokio::test]
-    async fn an_unreachable_server_serves_the_stored_catalog() {
-        use crate::{Core, session::Session, store::MemorySessionStore};
-        use matrix_sdk::test_utils::mocks::MatrixMockServer;
-        use matrix_sdk_ui::sync_service::SyncService;
-        use std::sync::Arc;
-        use wiremock::{
-            Mock, ResponseTemplate,
-            matchers::{method, path_regex},
-        };
-
-        let server = MatrixMockServer::new().await;
-        let client = server.client_builder().build().await;
-        server
-            .mock_sync()
-            .ok_and_run(&client, |builder| {
-                builder.add_custom_global_account_data(json!({
-                    "type": super::CATALOG_V3,
-                    "content": { "profiles": [{ "id": "kris", "displayname": "Kris" }] }
-                }));
-            })
-            .await;
-        let (core, _events) =
-            Core::new("offline-personas", Box::new(MemorySessionStore::default()));
-        *core.session.write().await = Some(Session {
-            account_id: "test".into(),
-            client: client.clone(),
-            sync_service: Arc::new(SyncService::builder(client.clone()).build().await.unwrap()),
-            homeserver: server.server().uri(),
-            oauth: false,
-        });
-        let _unreachable = Mock::given(method("GET"))
-            .and(path_regex("/account_data/"))
-            .respond_with(ResponseTemplate::new(500))
-            .mount_as_scoped(server.server())
-            .await;
-
-        let catalog = core.personas().await.unwrap();
-
-        assert_eq!(catalog.personas.len(), 1);
-        assert_eq!(catalog.personas[0].id, "kris");
     }
 }

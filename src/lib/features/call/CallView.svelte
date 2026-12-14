@@ -11,14 +11,19 @@
   import TimerIcon from 'phosphor-svelte/lib/TimerIcon';
   import UserPlusIcon from 'phosphor-svelte/lib/UserPlusIcon';
   import UsersIcon from 'phosphor-svelte/lib/UsersIcon';
+  import UsersThreeIcon from 'phosphor-svelte/lib/UsersThreeIcon';
   import WarningCircleIcon from 'phosphor-svelte/lib/WarningCircleIcon';
   import { onDestroy, onMount } from 'svelte';
-  import { goto } from '$app/navigation';
-  import { resolve } from '$app/paths';
   import type { MemberView } from '#src/generated/protocol';
 
+  import { reportTarget } from '#lib/deployment/links.js';
+  import { reportProblem as openProblemReport } from '#lib/features/feedback/report-problem.svelte.js';
   import { memberIdentity, type MemberIdentity } from '#lib/features/room/members/members.js';
+  import { buildCallDiagnostics } from '#lib/observability/diagnostics-bundle.js';
+  import { copyText } from '#lib/platform/clipboard.js';
+  import { toasts } from '#lib/ui/toasts.svelte.js';
   import { formatClockDuration } from '#lib/ui/clock-duration.js';
+  import Avatar from '#lib/ui/primitives/Avatar.svelte';
   import Alert from '#lib/ui/primitives/Alert.svelte';
   import Button from '#lib/ui/primitives/Button.svelte';
   import EmptyState from '#lib/ui/primitives/EmptyState.svelte';
@@ -44,7 +49,7 @@
     type CallTile,
   } from './call-layout';
   import type { CallSession } from './call-session.svelte.js';
-  import { collectCallSnapshot, holdCallSnapshot } from './call-snapshot';
+  import { collectCallSnapshot } from './call-snapshot';
   import { callFailureKey, callStatusKey } from './call-status';
   import { callFullscreen } from './call-fullscreen.svelte.js';
 
@@ -133,12 +138,35 @@
   let featured = $derived(pinned === null && gridForced ? [] : featuredTiles(tiles, pinned));
   let spotlight = $derived(featured.length > 0);
   let strip = $derived(spotlight ? tiles.filter((tile) => !featured.includes(tile)) : []);
+  // An unwatched screen keeps its tile while collapsed, since that is where Watch lives.
+  function offered(tile: CallTile): boolean {
+    return tile.source === 'screen' && !tile.watching;
+  }
+  let collapsible = $derived(strip.some((tile) => !offered(tile)));
+  let collapsed = $derived(session.participantsCollapsed && collapsible);
+  let shownStrip = $derived(collapsed ? strip.filter(offered) : strip);
+  // Screen tiles never show who is talking, so hidden speakers surface over the stage.
+  let hiddenSpeakers = $derived(
+    collapsed
+      ? strip.filter(
+          (tile) =>
+            tile.source === 'camera' &&
+            tile.participant.speaking === true &&
+            tile.participant.microphone?.muted === false
+        )
+      : []
+  );
+
+  $effect(() => {
+    if (!spotlight) session.participantsCollapsed = false;
+  });
   let canSpotlight = $derived(
     featured.length > 0 || tiles.some((tile) => tile.source === 'screen' && tile.watching)
   );
 
   let noticeHeight = $state(0);
   let dockHeight = $state(0);
+  let nativeVideo = $derived(session.localVideo !== undefined || session.remoteVideo !== undefined);
   let mediaWidth = $state(0);
   let mediaHeight = $state(0);
   let aspect = $derived(mediaWidth > 0 && mediaWidth < NARROW_STAGE_PX ? 1 : 16 / 9);
@@ -215,10 +243,26 @@
     onOpenSettings?.(event);
   }
 
+  const canReport = reportTarget() !== null;
+
+  async function callDiagnostics(): Promise<string> {
+    const snapshot = await collectCallSnapshot(session);
+    return buildCallDiagnostics({ ...snapshot, video: undefined });
+  }
+
   async function reportProblem(): Promise<void> {
-    holdCallSnapshot(await collectCallSnapshot(session));
+    const diagnostics = await callDiagnostics();
     fullscreen.exit();
-    await goto(resolve('bugreport'));
+    await openProblemReport(`Call diagnostics:\n\`\`\`json\n${diagnostics}\n\`\`\``);
+  }
+
+  async function copyDiagnostics(): Promise<void> {
+    try {
+      await copyText(await callDiagnostics());
+      toasts.info(i18n.t('common.copied'));
+    } catch {
+      toasts.error(i18n.t('errors.actionFailed'));
+    }
   }
 
   onDestroy(() => clearTimeout(idleTimer));
@@ -248,7 +292,7 @@
   }}
   onfocusout={() => (chromeHeld = false)}
 >
-  <header class="top chrome">
+  <header class="top chrome" data-native-video-cover>
     <p class="status" role="status">
       {#if busy}
         <Spinner small />
@@ -308,6 +352,17 @@
           {/if}
         </IconButton>
       {/if}
+      {#if collapsible}
+        <IconButton
+          variant="secondary"
+          size="small"
+          label={i18n.t(collapsed ? 'call.showParticipants' : 'call.hideParticipants')}
+          aria-expanded={!collapsed}
+          onclick={() => (session.participantsCollapsed = !collapsed)}
+        >
+          <UsersThreeIcon weight={collapsed ? 'bold' : 'fill'} />
+        </IconButton>
+      {/if}
       {#if fullscreen.available}
         <IconButton
           variant="secondary"
@@ -326,7 +381,7 @@
   </header>
 
   {#if !failed}
-    <div class="dock chrome" bind:clientHeight={dockHeight}>
+    <div class="dock chrome" data-native-video-cover bind:clientHeight={dockHeight}>
       <CallControls
         microphoneEnabled={session.microphoneEnabled && !session.deafened}
         pushToTalk={session.inputMode === 'push-to-talk'}
@@ -348,7 +403,7 @@
         audioRoutes={session.audioRoutes}
         audioInputs={session.audioInputs}
         onOpenSettings={onOpenSettings ? openCallSettings : undefined}
-        onReportProblem={() => void reportProblem()}
+        onReportProblem={canReport ? () => void reportProblem() : undefined}
       />
       {#if busy}
         <p class="securing">{i18n.t('call.controlsLocked')}</p>
@@ -416,6 +471,7 @@
           session.listenOnly ||
           backendUnreachable,
         locked: busy,
+        'native-video': nativeVideo,
       },
     ]}
     style:--tile-aspect={aspect}
@@ -427,17 +483,24 @@
       <div class="failed" role="alert">
         <EmptyState title={i18n.t('call.failed')} description={i18n.t(callFailureKey(failure))}>
           {#snippet actions()}
-            <Button variant="ghost" onclick={() => void reportProblem()}>
-              {i18n.t('call.reportProblem')}
-            </Button>
-            <Button variant="secondary" onclick={() => session.clearFailure()}>
-              {i18n.t('call.leave')}
-            </Button>
             {#if failure !== 'busy'}
               <Button variant="primary" onclick={() => void session.retry()}>
                 {i18n.t('common.tryAgain')}
               </Button>
             {/if}
+            <Button variant="secondary" onclick={() => session.clearFailure()}>
+              {i18n.t('call.leave')}
+            </Button>
+            <div class="failed-help">
+              <Button variant="ghost" size="small" onclick={() => void copyDiagnostics()}>
+                {i18n.t('call.copyDiagnostics')}
+              </Button>
+              {#if canReport}
+                <Button variant="ghost" size="small" onclick={() => void reportProblem()}>
+                  {i18n.t('call.reportProblem')}
+                </Button>
+              {/if}
+            </div>
           {/snippet}
         </EmptyState>
       </div>
@@ -445,24 +508,46 @@
       <p class="empty">{i18n.t('call.noParticipants')}</p>
     {:else if spotlight}
       <div class="focus">
-        <ul
-          class={['featured', { several: featured.length > 1 }]}
-          bind:clientWidth={featuredWidth}
-          bind:clientHeight={featuredHeight}
-          style:--tile-width="{Math.floor(featuredGrid.width)}px"
-          style:--grid-gap="{GRID_GAP_PX}px"
-        >
-          {#each featured as item (item.key)}
-            {@render tile(item, true)}
-          {/each}
-        </ul>
-        {#if strip.length > 0}
+        <div class="main">
+          <ul
+            class={['featured', { several: featured.length > 1 }]}
+            bind:clientWidth={featuredWidth}
+            bind:clientHeight={featuredHeight}
+            style:--tile-width="{Math.floor(featuredGrid.width)}px"
+            style:--grid-gap="{GRID_GAP_PX}px"
+          >
+            {#each featured as item (item.key)}
+              {@render tile(item, true)}
+            {/each}
+          </ul>
+          {#if collapsed}
+            {#if hiddenSpeakers.length > 0 || nativeVideo}
+              <ul class="speakers" aria-hidden="true">
+                {#each hiddenSpeakers as item (item.key)}
+                  {@const profile = profileOf(item.participant.identity)}
+                  <li>
+                    <Avatar
+                      src={profile.avatar}
+                      name={profile.name}
+                      id={profile.userId}
+                      size="tiny"
+                    />
+                    <span class="speaker-name"
+                      >{tileNames.get(item.participant.identity) ?? profile.name}</span
+                    >
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+          {/if}
+        </div>
+        {#if shownStrip.length > 0}
           <ul
             class="strip"
-            aria-label={i18n.t('call.participants', { count: strip.length })}
+            aria-label={i18n.t('call.participants', { count: shownStrip.length })}
             {@attach trackOverflow}
           >
-            {#each strip as item (item.key)}
+            {#each shownStrip as item (item.key)}
               {@render tile(item, false)}
             {/each}
           </ul>
@@ -526,6 +611,14 @@
       ? () => pin(item)
       : undefined}
     watchingScreen={item.watching}
+    unverified={session.members.some(
+      (member) => member.identity === item.participant.identity && member.unverified_device
+    )}
+    deafened={item.participant.local
+      ? session.deafened
+      : session.members.some(
+          (member) => member.identity === item.participant.identity && member.deafened
+        )}
     onWatchScreen={item.source === 'screen' && !item.participant.local && screenShare
       ? () => session.toggleWatchScreenShare(screenShare.id)
       : undefined}
@@ -550,7 +643,8 @@
     position: relative;
   }
 
-  .stage.resting {
+  .stage.resting,
+  .stage.resting :global(.zoom-frame) {
     cursor: none;
   }
 
@@ -696,13 +790,7 @@
     flex: 1;
     min-height: 0;
     padding: calc(var(--space-200) + var(--control-height-300) + var(--space-200)) var(--space-300)
-      max(
-        var(--dock-height),
-        calc(
-          var(--control-height-500) + var(--space-150) * 2 + var(--border-width) * 2 +
-            var(--space-300) * 2
-        )
-      );
+      var(--space-300);
   }
 
   .media.with-notice {
@@ -712,21 +800,24 @@
   }
 
   .media.locked {
+    padding-block-end: calc(
+      var(--control-height-500) + var(--space-150) * 3 + var(--border-width) * 2 +
+        var(--space-300) * 2 + var(--space-500)
+    );
+  }
+
+  .media.native-video {
     padding-block-end: max(
       var(--dock-height),
       calc(
-        var(--control-height-500) + var(--space-150) * 3 + var(--border-width) * 2 +
-          var(--space-300) * 2 + var(--space-500)
+        var(--control-height-500) + var(--space-150) * 2 + var(--border-width) * 2 +
+          var(--space-300) * 2
       )
     );
   }
 
-  .resting .media {
+  .resting .media.native-video {
     padding-block-end: var(--space-300);
-  }
-
-  .resting .media:not(.with-notice) {
-    padding-block-start: var(--space-300);
   }
 
   .failed {
@@ -736,6 +827,14 @@
 
   .failed > :global(.empty-state) {
     flex: 1;
+  }
+
+  .failed-help {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-200);
+    grid-column: 1 / -1;
+    justify-content: center;
   }
 
   .empty {
@@ -763,6 +862,63 @@
     gap: var(--space-200);
     min-height: 0;
     min-width: 0;
+  }
+
+  .main {
+    display: flex;
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    position: relative;
+  }
+
+  /* Physical bottom-right, clear of the tile tag and the resting indicators on the left. */
+  .speakers {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-100);
+    inset: auto var(--space-200) var(--space-200) auto;
+    list-style: none;
+    margin: 0;
+    max-inline-size: min(14rem, 40%);
+    padding: 0;
+    pointer-events: none;
+    position: absolute;
+  }
+
+  /* Native video paints over the WebView, so the speakers get their own row below it. */
+  .native-video .main:has(> .speakers) {
+    flex-direction: column;
+  }
+
+  .native-video .speakers {
+    flex-direction: row;
+    max-inline-size: none;
+    min-block-size: var(--control-height-300);
+    overflow: hidden;
+    position: static;
+  }
+
+  .speakers li {
+    align-items: center;
+    backdrop-filter: blur(0.5rem);
+    background: var(--call-tile-scrim);
+    border-radius: var(--radii-pill);
+    box-shadow: inset 0 0 0 0.125rem var(--success-main);
+    color: var(--picker-white);
+    display: flex;
+    font-size: var(--font-size-small);
+    font-weight: var(--font-weight-medium);
+    gap: var(--space-100);
+    padding-block: var(--space-050);
+    padding-inline: var(--space-050) var(--space-200);
+  }
+
+  .speaker-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .featured {

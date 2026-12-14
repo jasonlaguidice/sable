@@ -5,7 +5,9 @@ use matrix_sdk::ruma::events::call::member::{
     CallScope, Focus, FocusSelection, LivekitFocus as RumaLivekitFocus,
 };
 use matrix_sdk::ruma::events::rtc::notification::CallIntent as RumaCallIntent;
-use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedRoomId, OwnedUserId, UInt};
+use matrix_sdk::ruma::{
+    MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedRoomId, OwnedServerName, OwnedUserId, UInt,
+};
 use serde::Serialize;
 
 use super::membership::{self, CallMember};
@@ -23,10 +25,30 @@ pub(super) fn content(
     deprecated,
     reason = "calls still get their token from the JWT service of the earlier MSC4195"
 )]
-fn service_focus(alias: String, service: String) -> Focus {
-    let mut focus = RumaLivekitFocus::with_service_url(service);
-    focus.alias = Some(alias);
+fn legacy_focus(alias: String, focus: String, server_name: Option<OwnedServerName>) -> Focus {
+    let focus = if membership::is_sfu_url(&focus) {
+        let mut livekit = RumaLivekitFocus::new(focus);
+        livekit.server_name = server_name;
+        livekit
+    } else {
+        let mut livekit = RumaLivekitFocus::with_service_url(focus);
+        livekit.alias = Some(alias);
+        livekit
+    };
     Focus::LegacyLivekit(focus)
+}
+
+fn matrix2_focus(own: &CallMember, focus: &str) -> LivekitFocus {
+    if membership::is_sfu_url(focus) {
+        LivekitFocus::Sfu {
+            url: focus.to_owned(),
+            server_name: own.focus_servers.get(focus).cloned(),
+        }
+    } else {
+        LivekitFocus::Service {
+            livekit_service_url: focus.to_owned(),
+        }
+    }
 }
 
 pub(super) fn content_at(
@@ -35,7 +57,10 @@ pub(super) fn content_at(
     intent: Option<CallIntent>,
     now_ms: u64,
 ) -> MembershipContent {
-    let screen_sharing = own.screen_sharing.then_some(ScreenSharing { active: true });
+    let flags = SableFlags {
+        screen_sharing: own.screen_sharing,
+        deafened: own.deafened,
+    };
     if own.mode == CallMode::Matrix2 {
         if own.wire == membership::RtcWire::Stable {
             return MembershipContent::StableMatrix2(StableMatrix2Out {
@@ -65,7 +90,7 @@ pub(super) fn content_at(
                     can_subscribe: ["m.livekit"],
                 },
                 sticky_key: own.member_id.clone(),
-                screen_sharing,
+                flags,
             });
         }
         MembershipContent::Matrix2(Matrix2Out {
@@ -81,15 +106,13 @@ pub(super) fn content_at(
                 published: own
                     .foci
                     .iter()
-                    .map(|service| LivekitFocus::Livekit {
-                        livekit_service_url: service.clone(),
-                    })
+                    .map(|focus| matrix2_focus(own, focus))
                     .collect(),
                 can_subscribe: [TransportKind::Livekit],
             },
-            versions: [],
+            versions: own.uses_sticky_identity().then_some([]),
             msc4354_sticky_key: own.member_id.clone(),
-            screen_sharing,
+            flags,
         })
     } else {
         let mut application = CallApplicationContent::new(String::new(), CallScope::Room);
@@ -108,7 +131,13 @@ pub(super) fn content_at(
                 ActiveFocus::Livekit(focus_active),
                 own.foci
                     .iter()
-                    .map(|service| service_focus(room_id.to_string(), service.clone()))
+                    .map(|focus| {
+                        legacy_focus(
+                            room_id.to_string(),
+                            focus.clone(),
+                            own.focus_servers.get(focus).cloned(),
+                        )
+                    })
                     .collect(),
                 Some(MilliSecondsSinceUnixEpoch(
                     UInt::try_from(own.created_ts).unwrap_or(UInt::MAX),
@@ -119,8 +148,11 @@ pub(super) fn content_at(
                         .saturating_add(14_400_000),
                 )),
             ),
-            membership_id: own.identity.clone(),
-            screen_sharing,
+            membership_id: own
+                .member_id
+                .clone()
+                .unwrap_or_else(|| own.identity.clone()),
+            flags,
         })
     }
 }
@@ -145,7 +177,7 @@ struct StableFocus {
     kind: &'static str,
     url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    server_name: Option<ruma::OwnedServerName>,
+    server_name: Option<OwnedServerName>,
 }
 
 #[derive(Serialize)]
@@ -162,7 +194,7 @@ pub(super) struct StableMatrix2Out {
     transports: StableTransports,
     sticky_key: Option<String>,
     #[serde(flatten)]
-    screen_sharing: Option<ScreenSharing>,
+    flags: SableFlags,
 }
 
 #[derive(Serialize)]
@@ -174,17 +206,31 @@ struct StableApplication {
     capabilities: [&'static str; 2],
 }
 
-#[derive(Clone, Copy, Serialize)]
-struct ScreenSharing {
-    #[serde(rename = "org.sable.screen_sharing")]
-    active: bool,
+#[derive(Serialize)]
+struct SableFlags {
+    #[serde(
+        rename = "org.sable.screen_sharing",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    screen_sharing: bool,
+    #[serde(
+        rename = "org.sable.deafened",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    deafened: bool,
 }
 
 #[derive(Serialize)]
 #[serde(tag = "type")]
 enum LivekitFocus {
     #[serde(rename = "livekit")]
-    Livekit { livekit_service_url: String },
+    Service { livekit_service_url: String },
+    #[serde(rename = "livekit")]
+    Sfu {
+        url: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        server_name: Option<OwnedServerName>,
+    },
 }
 
 #[derive(Serialize)]
@@ -229,10 +275,11 @@ pub(super) struct Matrix2Out {
     slot_id: SlotId,
     member: Matrix2Member,
     transports: Matrix2Transports,
-    versions: [(); 0],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    versions: Option<[(); 0]>,
     msc4354_sticky_key: Option<String>,
     #[serde(flatten)]
-    screen_sharing: Option<ScreenSharing>,
+    flags: SableFlags,
 }
 
 #[derive(Serialize)]
@@ -242,7 +289,7 @@ pub(super) struct LegacyOut {
     #[serde(rename = "membershipID")]
     membership_id: String,
     #[serde(flatten)]
-    screen_sharing: Option<ScreenSharing>,
+    flags: SableFlags,
 }
 
 #[cfg(test)]

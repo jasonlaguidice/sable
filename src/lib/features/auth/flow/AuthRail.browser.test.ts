@@ -5,6 +5,7 @@ import { render } from 'vitest-browser-svelte';
 vi.mock('$app/navigation', () => import('#lib/test-support/app-navigation.js'));
 
 import { expectNoA11yViolations } from '#lib/test-support/a11y.js';
+import { setCurrentLanguage } from '#lib/language.svelte.js';
 import { navigated } from '#lib/test-support/app-navigation.js';
 import AuthRailHarness from './AuthRailHarness.test.svelte';
 
@@ -12,6 +13,8 @@ afterEach(() => {
   for (const edge of ['top', 'right', 'bottom', 'left']) {
     document.documentElement.style.removeProperty(`--safe-area-inset-${edge}`);
   }
+  document.documentElement.dir = 'ltr';
+  setCurrentLanguage('en', 'ltr');
 });
 
 test('active cards stay outside the edge fades and system insets', async () => {
@@ -49,6 +52,27 @@ test('active cards stay outside the edge fades and system insets', async () => {
         expect(nav.right).toBeLessThanOrEqual(width - right);
         expect(nav.top).toBeGreaterThanOrEqual(32);
       }
+    }
+  }
+});
+
+test('right-to-left layouts centre the active card', async () => {
+  document.documentElement.dir = 'rtl';
+  setCurrentLanguage('ar', 'rtl');
+  const screen = await render(AuthRailHarness);
+  const shell = screen.container.querySelector<HTMLElement>('.rail-shell');
+  if (!shell) throw new Error('.rail-shell is not rendered');
+  for (const width of [390, 1280]) {
+    await page.viewport(width, 844);
+    for (const activeIndex of [0, 1, 0]) {
+      await screen.rerender({ activeIndex });
+      await expect
+        .poll(() => {
+          const card = activeCard(shell);
+          const rail = shell.getBoundingClientRect();
+          return Math.abs(card.left + card.right - rail.left - rail.right);
+        })
+        .toBeLessThan(2);
     }
   }
 });
@@ -96,6 +120,41 @@ test('navigation restores focus only after a router reset', async () => {
   await userEvent.click(outside);
   navigated();
   await expect.element(outside).toHaveFocus();
+});
+
+test('a swipe toward a step that cannot be reached yet does not move the rail', async () => {
+  await page.viewport(390, 844);
+  const screen = await render(AuthRailHarness, { locked: true });
+  const rail = screen.container.querySelector<HTMLElement>('.rail');
+  const card = screen.container.querySelector<HTMLElement>('.auth-card.active');
+  if (!rail || !card) throw new Error('the rail is not rendered');
+  await expect
+    .poll(() =>
+      Math.round(rail.scrollLeft - (card.offsetLeft - (rail.clientWidth - card.offsetWidth) / 2))
+    )
+    .toBe(0);
+  const before = rail.scrollLeft;
+  const box = card.getBoundingClientRect();
+  const touch = (x: number) =>
+    new Touch({ identifier: 1, target: card, clientX: x, clientY: box.top + 40 });
+  const start = box.left + box.width / 2;
+  card.dispatchEvent(
+    new TouchEvent('touchstart', { touches: [touch(start)], bubbles: true, cancelable: true })
+  );
+  let furthest = 0;
+  for (let step = 1; step <= 10; step += 1) {
+    card.dispatchEvent(
+      new TouchEvent('touchmove', {
+        touches: [touch(start - step * 20)],
+        bubbles: true,
+        cancelable: true,
+      })
+    );
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    furthest = Math.max(furthest, Math.abs(rail.scrollLeft - before));
+  }
+  card.dispatchEvent(new TouchEvent('touchend', { touches: [], bubbles: true }));
+  expect(furthest).toBe(0);
 });
 
 function activeCard(shell: HTMLElement): DOMRect {

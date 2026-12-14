@@ -1,5 +1,5 @@
 <script module lang="ts">
-  import { defineMeta } from '@storybook/addon-svelte-csf';
+  import { defineMeta } from '@storybook/sveltekit';
   import IconContext from 'phosphor-svelte/lib/IconContext';
 
   import { messageMenuRows } from '#lib/features/room/messages/message-menu-items.js';
@@ -7,7 +7,7 @@
   import '#lib/ui/primitives/menu.css';
 
   const { Story } = defineMeta({
-    title: 'Room/Message menu',
+    title: 'Message/Message menu',
     tags: ['autodocs'],
   });
 

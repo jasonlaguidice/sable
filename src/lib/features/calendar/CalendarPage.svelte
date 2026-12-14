@@ -5,6 +5,7 @@
 </script>
 
 <script lang="ts">
+  import { roomPermissionsFor } from '#lib/rooms/room-permissions.svelte.js';
   import { tick } from 'svelte';
 
   import BackIcon from 'phosphor-svelte/lib/CaretLeftIcon';
@@ -12,7 +13,7 @@
   import ListBulletsIcon from 'phosphor-svelte/lib/ListBulletsIcon';
   import PlusIcon from 'phosphor-svelte/lib/PlusIcon';
 
-  import type { CalendarView, MemberView, RoomPermissionsView } from '#src/generated/protocol';
+  import type { CalendarView, MemberView } from '#src/generated/protocol';
 
   import { goto } from '$app/navigation';
   import { useCoreClient } from '#lib/core/context.js';
@@ -23,6 +24,7 @@
   import RoomBannerStrip from '#lib/features/room/RoomBannerStrip.svelte';
   import RoomHeaderMenu from '#lib/features/room/RoomHeaderMenu.svelte';
   import RoomInviteDialog from '#lib/features/room/RoomInviteDialog.svelte';
+  import FormattedBody from '#lib/features/room/messages/FormattedBody.svelte';
   import MessageReportDialog from '#lib/features/room/messages/MessageReportDialog.svelte';
   import { sendReport } from '#lib/features/room/messages/report.js';
   import {
@@ -33,7 +35,8 @@
   import RoomSettingsDialog from '#lib/features/room/settings/RoomSettingsDialog.svelte';
   import type { RoomSettingsSectionId } from '#lib/features/room/settings/room-settings-sections.js';
   import { DAY_MS, startOfDay, startOfMonth } from '#lib/day.js';
-  import { formatDate, formatTime } from '#lib/ui/date-time.js';
+  import { firstWeekday, formatDate, formatTime } from '#lib/ui/date-time.js';
+  import { topicToHtml } from '#lib/model/model.js';
   import { currentLocale, i18n } from '#lib/i18n.js';
   import { findRoomByPathId, useRoomList } from '#lib/rooms/room-list.svelte.js';
   import { preferences } from '#lib/settings/preferences.svelte.js';
@@ -66,10 +69,6 @@
   const CHIPS = 3;
   const DOTS = 3;
 
-  function firstWeekday(): number {
-    return { sunday: 0, monday: 1, saturday: 6 }[preferences.weekStart];
-  }
-
   interface Props {
     roomId: string;
   }
@@ -77,6 +76,7 @@
   let { roomId }: Props = $props();
 
   const core = useCoreClient();
+  const roomPermissions = roomPermissionsFor(core);
   trackRoomEntry();
   const roomList = useRoomList();
 
@@ -90,7 +90,7 @@
 
   let view = $state.raw<CalendarView | null>(null);
   let failed = $state(false);
-  let permissions = $state.raw<RoomPermissionsView | null>(null);
+  let permissions = $derived(roomPermissions.get(resolvedRoomId));
   let members = $state.raw<MemberView[]>([]);
   let showPast = $state(false);
   let mode = $state(remembered.mode);
@@ -161,20 +161,9 @@
   });
 
   $effect(() => {
-    const activeRoomId = resolvedRoomId;
-    let current = true;
-    core.rpc.members
-      .permissions({ room_id: activeRoomId })
-      .then((next) => {
-        if (current) permissions = next;
-      })
-      .catch((error: unknown) => {
-        console.warn('[sable calendar] loading permissions failed', error);
-        if (current) permissions = null;
-      });
-    return () => {
-      current = false;
-    };
+    roomPermissions.load(resolvedRoomId).catch((error: unknown) => {
+      console.warn('[sable calendar] loading permissions failed', error);
+    });
   });
 
   $effect(() => {
@@ -285,6 +274,7 @@
       PageUp: shift(0, -1),
       PageDown: shift(0, 1),
     };
+    // eslint-disable-next-line no-restricted-syntax -- not a text input
     if (event.key === 'Enter' && permissions?.can_post !== false) {
       event.preventDefault();
       openNew(day);
@@ -607,7 +597,7 @@
                       <p class="calendar-event-location">{item.location}</p>
                     {/if}
                     {#if item.description}
-                      <p class="calendar-event-description">{item.description}</p>
+                      <FormattedBody html={topicToHtml(item.description)} />
                     {/if}
                     {#if STATUSES.some((status) => tally.people[status].length > 0)}
                       <dl class="calendar-event-people">
@@ -793,8 +783,8 @@
   }
 
   .calendar-cell:focus-visible {
-    outline: 2px solid var(--surface-on-container);
-    outline-offset: 1px;
+    outline: var(--focus-ring-width) solid var(--focus-ring);
+    outline-offset: var(--focus-ring-offset);
   }
 
   .calendar-cell.outside {
@@ -930,10 +920,6 @@
   .calendar-event-location {
     color: var(--surface-var-on-container);
     font-size: var(--font-size-small);
-  }
-
-  .calendar-event-description {
-    white-space: pre-wrap;
   }
 
   .calendar-event-people {

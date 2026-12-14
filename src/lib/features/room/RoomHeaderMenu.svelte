@@ -5,13 +5,15 @@
   import DotsThreeVerticalIcon from 'phosphor-svelte/lib/DotsThreeVerticalIcon';
   import GearIcon from 'phosphor-svelte/lib/GearIcon';
   import IconContext from 'phosphor-svelte/lib/IconContext';
+  import GlobeIcon from 'phosphor-svelte/lib/GlobeIcon';
   import LinkIcon from 'phosphor-svelte/lib/LinkIcon';
   import FlagIcon from 'phosphor-svelte/lib/FlagIcon';
   import SignOutIcon from 'phosphor-svelte/lib/SignOutIcon';
   import TrayIcon from 'phosphor-svelte/lib/TrayIcon';
-  import ChatsIcon from 'phosphor-svelte/lib/ChatsIcon';
+  import YarnIcon from 'phosphor-svelte/lib/YarnIcon';
   import GridFourIcon from 'phosphor-svelte/lib/GridFourIcon';
   import ImagesIcon from 'phosphor-svelte/lib/ImagesIcon';
+  import PhoneIcon from 'phosphor-svelte/lib/PhoneIcon';
   import PushPinIcon from 'phosphor-svelte/lib/PushPinIcon';
   import ScrollIcon from 'phosphor-svelte/lib/ScrollIcon';
   import UserCircleIcon from 'phosphor-svelte/lib/UserCircleIcon';
@@ -21,7 +23,7 @@
 
   import { useCoreClient } from '#lib/core/context.js';
   import { i18n } from '#lib/i18n.js';
-  import { copyRoomLink } from '#lib/rooms/permalink.js';
+  import { copyRoomLink, type PermalinkFormat } from '#lib/rooms/permalink.js';
   import ActionMenu from '#lib/ui/primitives/ActionMenu.svelte';
   import ActionMenuItem from '#lib/ui/primitives/ActionMenuItem.svelte';
   import ActionMenuSeparator from '#lib/ui/primitives/ActionMenuSeparator.svelte';
@@ -42,6 +44,8 @@
     onClose?: () => void;
     onAttachments?: () => void;
     onThreads?: () => void;
+    threadsUnread?: number;
+    onCall?: () => void;
     onNotifications?: () => void;
     onPins?: () => void;
     pinsUnread?: number;
@@ -64,6 +68,8 @@
     onClose,
     onAttachments,
     onThreads,
+    threadsUnread = 0,
+    onCall,
     onNotifications,
     onPins,
     pinsUnread = 0,
@@ -80,9 +86,9 @@
     (room?.unread ?? 0) > 0 || (room?.highlight ?? 0) > 0 || (room?.marked_unread ?? false)
   );
 
-  async function copyLink(): Promise<void> {
+  function copyLink(format: PermalinkFormat): void {
     if (!room) return;
-    await copyRoomLink(core, room);
+    void copyRoomLink(core, room, null, format);
   }
 </script>
 
@@ -126,6 +132,12 @@
       <UserPlusIcon />
       {i18n.t('room.menuInvite')}
     </ActionMenuItem>
+    {#if onCall}
+      <ActionMenuItem onSelect={onCall}>
+        <PhoneIcon />
+        {i18n.t((room?.call_participants.length ?? 0) > 0 ? 'call.join' : 'call.start')}
+      </ActionMenuItem>
+    {/if}
     {#if compact}
       <ActionMenuSeparator />
       <ActionMenuItem onSelect={onMembers}>
@@ -134,8 +146,16 @@
       </ActionMenuItem>
       {#if onThreads}
         <ActionMenuItem onSelect={onThreads}>
-          <ChatsIcon />
-          {i18n.t('timeline.threadsOpen')}
+          <YarnIcon />
+          {#if threadsUnread > 0}
+            <span aria-hidden="true">{i18n.t('timeline.threadsOpen')}</span>
+            <span class="screen-reader-only"
+              >{i18n.t('timeline.threadsUnread', { count: threadsUnread })}</span
+            >
+            <span class="menu-count" aria-hidden="true">{threadsUnread}</span>
+          {:else}
+            {i18n.t('timeline.threadsOpen')}
+          {/if}
         </ActionMenuItem>
       {/if}
       {#if onNotifications}
@@ -173,9 +193,13 @@
         {i18n.t('room.rulesTitle')}
       </ActionMenuItem>
     {/if}
-    <ActionMenuItem onSelect={copyLink}>
+    <ActionMenuItem onSelect={() => copyLink('matrix')}>
       <LinkIcon />
-      {i18n.t('room.menuCopyLink')}
+      {i18n.t('timeline.copyMatrixLink')}
+    </ActionMenuItem>
+    <ActionMenuItem onSelect={() => copyLink('external')}>
+      <GlobeIcon />
+      {i18n.t('timeline.copyExternalLink')}
     </ActionMenuItem>
     <ActionMenuItem onSelect={onSettings}>
       <GearIcon />

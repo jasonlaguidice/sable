@@ -1,8 +1,15 @@
 .git
 .svelte-kit
+.vitest
 dist
-node_modules
-target
+**/node_modules
+**/target
 test-results
 tests/e2e/.auth
 *.log
+electron/dist
+electron/release
+infra/web/.terraform
+src-tauri/gen
+plugins/*/android/build
+plugins/*/android/.gradle

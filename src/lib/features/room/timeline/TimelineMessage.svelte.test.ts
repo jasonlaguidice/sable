@@ -5,7 +5,7 @@ import { userEvent } from '@testing-library/user-event';
 import { tick } from 'svelte';
 import { afterEach, expect, test, vi } from 'vitest';
 
-import type { TimelineItemView } from '#src/generated/protocol';
+import type { MemberView, TimelineItemView } from '#src/generated/protocol';
 
 vi.mock('#lib/core/context.js');
 
@@ -44,8 +44,12 @@ import {
 import { senderColor } from './timeline-format';
 import { withRowFields } from './row-fixtures.js';
 import { hideContent, setRevealState } from '../messages/revealed-redactions.svelte.js';
+import { clearThreadRepliesCache } from '#lib/rooms/thread-replies.js';
 
-afterEach(resetTimelineItemTest);
+afterEach(() => {
+  clearThreadRepliesCache();
+  resetTimelineItemTest();
+});
 
 test('places a connected reply preview above the sender header', async () => {
   setPreference('replyPreviewStyle', 'connected');
@@ -218,7 +222,13 @@ test('badges a message with its own readers, and only in that placement', async 
 test('a deleted message keeps its receipts on the tombstone line', async () => {
   const deleted = withRowFields({
     ...item(false),
-    content: { kind: 'redacted', reason: null, redacted_by: null } as const,
+    content: {
+      kind: 'redacted',
+      reason: null,
+      redacted_by: null,
+      redaction_id: null,
+      pruned: false,
+    } as const,
     read_by: ['@bob:example.org'],
   });
   render(TimelineItemHarness, {
@@ -338,8 +348,12 @@ test('strips a per-message-profile fallback from a thread summary', async () => 
           thread_summary: {
             num_replies: 2,
             latest_event_id: '$reply',
+            latest_timestamp: null,
+            latest_sender: null,
+            current_user_participated: null,
             latest_body: 'Josie: the latest reply',
             latest_fallback: null,
+            latest_emotes: [],
           },
         },
         collapsed: false,
@@ -366,6 +380,36 @@ test('strips a per-message-profile fallback from a thread summary', async () => 
   expect(document.querySelector('.thread-latest')?.textContent).toBe('the latest reply');
 });
 
+test('a custom emote in a thread summary shows as its image', async () => {
+  render(TimelineItemHarness, {
+    props: {
+      core,
+      item: {
+        item: {
+          ...item(false),
+          thread_root: '$root',
+          thread_summary: {
+            num_replies: 1,
+            latest_event_id: null,
+            latest_timestamp: null,
+            latest_sender: null,
+            current_user_participated: null,
+            latest_body: 'hi :blob:',
+            latest_fallback: null,
+            latest_emotes: [{ alt: ':blob:', source: 'mxc://example.org/blob', offset: 3 }],
+          },
+        },
+        collapsed: false,
+        onOpenThread: vi.fn(),
+      },
+    },
+  });
+  await tick();
+
+  expect(document.querySelector('.thread-latest')?.textContent.trim()).toBe('hi');
+  expect(document.querySelector('.thread-latest .preview-emote')).toBeInTheDocument();
+});
+
 test('keeps a thread summary body without a fallback', async () => {
   render(TimelineItemHarness, {
     props: {
@@ -377,8 +421,12 @@ test('keeps a thread summary body without a fallback', async () => {
           thread_summary: {
             num_replies: 2,
             latest_event_id: null,
+            latest_timestamp: null,
+            latest_sender: null,
+            current_user_participated: null,
             latest_body: 'we shipped it: finally',
             latest_fallback: null,
+            latest_emotes: [],
           },
         },
         collapsed: false,
@@ -402,8 +450,12 @@ test('names a verification request as the latest thread reply', async () => {
           thread_summary: {
             num_replies: 1,
             latest_event_id: '$reply',
+            latest_timestamp: null,
+            latest_sender: null,
+            current_user_participated: null,
             latest_body: null,
             latest_fallback: { kind: 'verification_request' },
+            latest_emotes: [],
           },
         },
         collapsed: false,
@@ -521,11 +573,9 @@ test.each(['connected', 'compact', 'expanded'] as const)(
     const name = document.querySelector<HTMLElement>('.reply-preview .reply-name');
     expect(name?.style.getPropertyValue('--name-color-on-light')).toBe('#2244aa');
     expect(name?.style.getPropertyValue('--name-color-on-dark')).toBe('#88aaff');
-    expect(core.userProfile).toHaveBeenCalledWith(
-      '@bob:example.org',
-      false,
-      expect.any(AbortSignal)
-    );
+    expect(core.userProfile).toHaveBeenCalledWith('@bob:example.org', false, {
+      signal: expect.any(AbortSignal) as AbortSignal,
+    });
   }
 );
 
@@ -536,7 +586,13 @@ test('a deleted message keeps its sender, its time and its menu', async () => {
       item: {
         item: withRowFields({
           ...item(false),
-          content: { kind: 'redacted', reason: null, redacted_by: null },
+          content: {
+            kind: 'redacted',
+            reason: null,
+            redacted_by: null,
+            redaction_id: null,
+            pruned: false,
+          },
         }),
         collapsed: false,
         roomId: '!room:example.org',
@@ -559,7 +615,13 @@ test('a deleted message keeps its sender, its time and its menu', async () => {
 test('a moderator sees revealed content under the tombstone until it is hidden', async () => {
   const deleted = withRowFields({
     ...item(false),
-    content: { kind: 'redacted', reason: null, redacted_by: null },
+    content: {
+      kind: 'redacted',
+      reason: null,
+      redacted_by: null,
+      redaction_id: null,
+      pruned: false,
+    },
     shared_by: null,
     redacted_on_ban: true,
   });
@@ -597,7 +659,13 @@ test('a moderator sees revealed content under the tombstone until it is hidden',
 test('a deleted message that cannot be shown says why next to its toggle', async () => {
   const deleted = withRowFields({
     ...item(false),
-    content: { kind: 'redacted', reason: null, redacted_by: null },
+    content: {
+      kind: 'redacted',
+      reason: null,
+      redacted_by: null,
+      redaction_id: null,
+      pruned: false,
+    },
     shared_by: null,
     redacted_on_ban: true,
   });
@@ -1020,4 +1088,70 @@ test('names who shared the key to a message from before the join', async () => {
 
   await user.click(screen.getByRole('button', { name: 'Shared by Alice' }));
   expect(await screen.findByText(/Alice shared keys with you to unlock this message/)).toBeTruthy();
+});
+
+test('shows a defined thread card with participant avatars, latest sender, and timestamp', async () => {
+  vi.stubGlobal('IntersectionObserver', undefined);
+  const member = (user_id: string, display_name: string): MemberView => ({
+    user_id,
+    display_name,
+    avatar_url: null,
+    real_name: null,
+    real_avatar_url: null,
+    power_level: 0,
+    membership: 'join',
+    member_ts: null,
+    kicked: false,
+    service: false,
+  });
+  core.rpc.timeline.threadReplies.mockResolvedValueOnce([
+    { event_id: '$r3', sender: '@bob:example.org', timestamp: 3 },
+    { event_id: '$r2', sender: '@cara:example.org', timestamp: 2 },
+    { event_id: '$r1', sender: '@dave:example.org', timestamp: 1 },
+  ]);
+  try {
+    render(TimelineItemHarness, {
+      props: {
+        core,
+        item: {
+          roomId: '!room:example.org',
+          members: [
+            member('@alice:example.org', 'Alice'),
+            member('@bob:example.org', 'Bob'),
+            member('@cara:example.org', 'Cara'),
+            member('@dave:example.org', 'Dave'),
+          ],
+          item: {
+            ...item(false),
+            event_id: '$root',
+            thread_root: null,
+            thread_summary: {
+              num_replies: 4,
+              latest_event_id: '$reply',
+              latest_sender: '@bob:example.org',
+              latest_timestamp: Date.now(),
+              current_user_participated: null,
+              latest_body: 'Ready to ship',
+              latest_fallback: null,
+              latest_emotes: [],
+            },
+          },
+          collapsed: false,
+          onOpenThread: vi.fn(),
+        },
+      },
+    });
+    await tick();
+
+    expect(document.querySelector('.thread-count')?.textContent).toBe('4 replies');
+    expect(document.querySelector('.thread-sender')?.textContent).toBe('Bob');
+    expect(document.querySelector('.thread-latest')?.textContent).toBe('Ready to ship');
+    expect(document.querySelector('.thread-time')?.textContent.trim()).not.toBe('');
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('.thread-participants .thread-face')).toHaveLength(3);
+    });
+    expect(document.querySelector('.thread-overflow')?.textContent).toBe('+1');
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

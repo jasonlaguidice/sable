@@ -46,15 +46,20 @@ vi.mock('../messages/message-scope.svelte.js', async () => {
 });
 
 import { core } from '#lib/core/__mocks__/context.js';
+import { withRowFields } from '#lib/features/room/timeline/row-fixtures.js';
+import { clearThreadRepliesCache } from '#lib/rooms/thread-replies.js';
 
 import ThreadList from './ThreadList.svelte';
-import { withRowFields } from '#lib/features/room/timeline/row-fixtures.js';
 
 const listThreads = vi.fn();
 Object.assign(core.rpc.timeline, { listThreads });
 
 afterEach(() => {
+  clearThreadRepliesCache();
   listThreads.mockReset();
+  core.rpc.messages.eventReactions.mockReset();
+  core.rpc.messages.eventReactions.mockResolvedValue([]);
+  vi.unstubAllGlobals();
 });
 
 function root(id: string, body: string): TimelineItemView {
@@ -93,6 +98,34 @@ function root(id: string, body: string): TimelineItemView {
     shield: null,
   });
 }
+
+test('shows reactions on both the root and the latest reply preview', async () => {
+  vi.stubGlobal('IntersectionObserver', undefined);
+  const topic = root('$topic', 'A thread');
+  topic.thread_summary = {
+    num_replies: 1,
+    latest_event_id: '$reply',
+    latest_timestamp: null,
+    latest_sender: null,
+    current_user_participated: null,
+    latest_body: 'Still working on it',
+    latest_fallback: null,
+    latest_emotes: [],
+  };
+  listThreads.mockResolvedValueOnce({ roots: [topic], next_batch: null });
+  core.rpc.messages.eventReactions.mockImplementation(({ event_id }) =>
+    Promise.resolve([{ key: event_id === '$topic' ? '🚨' : '✅', senders: ['@ana:example.org'] }])
+  );
+  renderWithTooltips(ThreadList, {
+    roomId: '!room:example.org',
+    members: [],
+    onOpenThread: vi.fn(),
+  });
+
+  expect(await screen.findByText('🚨')).toBeVisible();
+  expect(screen.getByText('✅')).toBeVisible();
+  expect(screen.getByText('Still working on it')).toBeVisible();
+});
 
 const rows = () => within(screen.getByRole('list')).getAllByRole('listitem');
 
@@ -145,8 +178,12 @@ test('a root shows its reply count and latest reply instead of an open button', 
         thread_summary: {
           num_replies: 3,
           latest_event_id: '$z',
+          latest_timestamp: null,
+          latest_sender: null,
+          current_user_participated: null,
           latest_body: 'Last word',
           latest_fallback: null,
+          latest_emotes: [],
         },
       },
     ],
@@ -181,14 +218,56 @@ test('thread previews show the sender profile color and pronouns', async () => {
   });
 
   await vi.waitFor(() => {
-    expect(core.userProfile).toHaveBeenCalledWith(
-      '@ana:example.org',
-      false,
-      expect.any(AbortSignal)
-    );
+    expect(core.userProfile).toHaveBeenCalledWith('@ana:example.org', false, {
+      signal: expect.any(AbortSignal) as AbortSignal,
+    });
     expect(screen.getByText('they/them')).toBeInTheDocument();
   });
   expect(document.querySelector('.message')?.getAttribute('style')).toContain(
     '--name-color-on-light: #2f5a1f'
   );
+});
+
+test('the unread filter shows only unread threads', async () => {
+  const user = userEvent.setup();
+  listThreads.mockResolvedValueOnce({
+    roots: [root('$a', 'First topic'), { ...root('$b', 'Boring topic;dr'), timestamp: Date.now() }],
+    next_batch: null,
+  });
+  core.rpc.timeline.unreadDiagnostics.mockResolvedValueOnce({
+    main: { unread: 0, notifying: 0, highlight: 0, receipt_event_id: null },
+    server_notifications: 0,
+    server_highlights: 0,
+    unthreaded_receipt_timestamp: null,
+    threads: [
+      { root_event_id: '$b', unread: 1, notifying: 0, highlight: 0, receipt_event_id: '$seen' },
+    ],
+  });
+  renderWithTooltips(ThreadList, {
+    roomId: '!room:example.org',
+    members: [],
+    onOpenThread: vi.fn(),
+  });
+  await vi.waitFor(() => {
+    expect(rows()).toHaveLength(2);
+  });
+
+  await user.click(screen.getByRole('button', { name: /^Unread/ }));
+  await vi.waitFor(() => {
+    expect(rows()).toHaveLength(1);
+  });
+  expect(within(rows()[0]).getByText('Boring topic;dr')).toBeInTheDocument();
+});
+
+test('says so when there are no unread threads', async () => {
+  const user = userEvent.setup();
+  listThreads.mockResolvedValueOnce({ roots: [root('$a', 'First topic')], next_batch: null });
+  renderWithTooltips(ThreadList, {
+    roomId: '!room:example.org',
+    members: [],
+    onOpenThread: vi.fn(),
+  });
+
+  await user.click(await screen.findByRole('button', { name: 'Unread' }));
+  expect(screen.getByText('No unread threads.')).toBeInTheDocument();
 });

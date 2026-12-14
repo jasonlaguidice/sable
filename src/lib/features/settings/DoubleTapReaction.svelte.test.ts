@@ -71,6 +71,7 @@ describe.each(['mobile', 'desktop'])('%s picker', (layout) => {
       }
       if (method === 'packs.list_all') return Promise.resolve(packs);
       if (method === 'messages.frequent_reactions') return Promise.resolve([]);
+      if (method === 'messages.recent_stickers') return Promise.resolve([]);
       throw new Error(`Unexpected call: ${method}`);
     });
     const transport = { call, fetchMedia: () => new Promise(() => {}) } as unknown as Transport;
@@ -82,7 +83,7 @@ describe.each(['mobile', 'desktop'])('%s picker', (layout) => {
     } as unknown as CoreClient);
     render(DoubleTapReaction);
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Double tap reaction' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Gesture reaction' }));
     await fireEvent.input(await screen.findByRole('searchbox'), { target: { value: query } });
     const choice = await screen.findByRole(role, { name });
     expect(screen.queryByText('Could not load packs.')).not.toBeInTheDocument();

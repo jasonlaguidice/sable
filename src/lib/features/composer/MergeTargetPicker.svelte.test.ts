@@ -60,12 +60,12 @@ function room(overrides: Partial<RoomListItemView>): RoomListItemView {
   } as unknown as RoomListItemView);
 }
 
-// icon is normally an mxc:// URI. A plain https:// URL here dodges
-// Avatar's MediaImage/core-context path (unmocked in this file), same
-// tradeoff as RoomNav.svelte.test.ts's own merge-avatar test.
+// icon is normally an mxc:// URI. A blob: URL renders as a plain <img src>
+// in Avatar and bypasses its MediaImage/core-context path, which is
+// unmocked in this file.
 const children: MergeChild[] = [
-  { roomId: '!telegram:example.org', icon: 'https://example.org/tg-icon.png' },
-  { roomId: '!discord:example.org', icon: 'https://example.org/dc-icon.png' },
+  { roomId: '!telegram:example.org', icon: 'blob:https://example.org/tg-icon' },
+  { roomId: '!discord:example.org', icon: 'blob:https://example.org/dc-icon' },
 ];
 
 const rooms: RoomListItemView[] = [
@@ -96,7 +96,7 @@ test('the trigger shows the currently active target', async () => {
     'Telegram Bridge'
   );
   expect(document.querySelector('.merge-target-button img')?.getAttribute('src')).toBe(
-    'https://example.org/tg-icon.png'
+    'blob:https://example.org/tg-icon'
   );
 
   await unmount(instance);

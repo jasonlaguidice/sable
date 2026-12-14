@@ -11,7 +11,9 @@ import PencilSimpleIcon from 'phosphor-svelte/lib/PencilSimpleIcon';
 import SmileyIcon from 'phosphor-svelte/lib/SmileyIcon';
 import StickerIcon from 'phosphor-svelte/lib/StickerIcon';
 import SubtitlesIcon from 'phosphor-svelte/lib/SubtitlesIcon';
+import TerminalWindowIcon from 'phosphor-svelte/lib/TerminalWindowIcon';
 import TextAaIcon from 'phosphor-svelte/lib/TextAaIcon';
+import LinkIcon from 'phosphor-svelte/lib/LinkIcon';
 import { preferences } from '../preferences.svelte';
 import type { EnterKey } from '../definitions';
 import type { SettingsCategory } from '../registry';
@@ -98,6 +100,36 @@ export const composerCategory: SettingsCategory = {
       name: 'settings.sedEdits',
       description: 'settings.sedEditsHint',
       type: 'boolean',
+    },
+    {
+      key: 'botCommands',
+      section: 'writing',
+      icon: TerminalWindowIcon,
+      name: 'settings.botCommands',
+      description: 'settings.botCommandsHint',
+      type: 'boolean',
+    },
+    {
+      key: 'matrixLinkSelector',
+      section: 'writing',
+      icon: LinkIcon,
+      name: 'settings.matrixLinkSelector',
+      description: 'settings.matrixLinkSelectorHint',
+      type: 'select',
+      options: [
+        { value: 'sable', label: 'link.sable.moe', literal: true },
+        { value: 'matrix', label: 'matrix.to', literal: true },
+        { value: 'custom', label: 'settings.matrixLinkSelectorCustom' },
+      ],
+    },
+    {
+      key: 'matrixLinkCustom',
+      section: 'writing',
+      icon: LinkIcon,
+      name: 'settings.matrixLinkCustom',
+      type: 'text',
+      placeholder: 'settings.matrixLinkCustomPlaceholder',
+      shownWhen: { key: 'matrixLinkSelector', value: 'custom' },
     },
     {
       key: 'linkMscReferences',

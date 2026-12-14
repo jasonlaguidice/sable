@@ -1,11 +1,11 @@
-import { isTauri } from '@tauri-apps/api/core';
+import { invoke, isTauri } from '@tauri-apps/api/core';
 
 import { imageMime as sniffImageMime } from '#lib/media-signatures.js';
 import { appMime } from '#lib/mime.js';
 
 import { electronBridge } from './electron.js';
 import type { FileFilter } from './file-dialog-types.js';
-import { isNativeMobile } from './os.js';
+import { isIos, isNativeMobile } from './os.js';
 import { rawInvoke } from './raw-invoke.js';
 
 export type SaveOutcome = 'saved' | 'cancelled' | 'failed';
@@ -172,6 +172,10 @@ export function sharesLinks(): boolean {
 }
 
 export async function shareLink(url: string): Promise<void> {
+  if (isIos()) {
+    await invoke('share_url', { url });
+    return;
+  }
   if (isNativeMobile()) {
     const { shareText } = await import('@choochmeque/tauri-plugin-sharekit-api');
     await shareText(url);
@@ -306,8 +310,12 @@ export function mimeFromName(name: string): string {
 
 const AMBIGUOUS_MIMES = new Set(['', 'application/octet-stream', 'application/ogg']);
 
+function typeScriptNamedVideo(file: File): boolean {
+  return file.type.startsWith('video/') && /\.m?ts$/i.test(file.name);
+}
+
 export function withResolvedMime(file: File): File {
-  if (!AMBIGUOUS_MIMES.has(file.type)) return file;
+  if (!AMBIGUOUS_MIMES.has(file.type) && !typeScriptNamedVideo(file)) return file;
   const mime = mimeFromName(file.name);
   if (mime === 'application/octet-stream') return file;
   return new File([file], file.name, { type: mime, lastModified: file.lastModified });

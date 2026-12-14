@@ -1,4 +1,5 @@
 import { afterEach, expect, onTestFinished, test, vi } from 'vitest';
+import { collisionPadding } from '#lib/ui/titlebar-inset.svelte.js';
 import {
   dismissKeyboardOnScroll,
   keepKeyboardOnTap,
@@ -148,14 +149,17 @@ test('iOS viewport changes update the keyboard inset for fixed surfaces', async 
   const stop = trackKeyboardInset();
   try {
     expect(document.documentElement.style.getPropertyValue('--keyboard-height')).toBe('300px');
+    expect(collisionPadding().bottom).toBe(300);
     viewport.height = 520;
     viewport.dispatchEvent(new Event('resize'));
     await vi.runAllTimersAsync();
     expect(document.documentElement.style.getPropertyValue('--keyboard-height')).toBe('280px');
+    expect(collisionPadding().bottom).toBe(280);
   } finally {
     stop();
   }
   expect(document.documentElement.style.getPropertyValue('--keyboard-height')).toBe('');
+  expect(collisionPadding().bottom).toBe(0);
 });
 
 test('a focus change keeps measuring while the keyboard opens without a resize', async () => {
@@ -239,13 +243,19 @@ test('pinch zoom and panning do not become keyboard insets', async () => {
 });
 
 test.each([
-  [500, true],
-  [800, false],
-])('a visual viewport %i tall under an 800 window shows a keyboard=%s', (height, shown) => {
-  vi.stubGlobal('visualViewport', Object.assign(new EventTarget(), { height, offsetTop: 0 }));
-  vi.stubGlobal('innerHeight', 800);
-  expect(softwareKeyboardShown()).toBe(shown);
-});
+  [800, 500, true],
+  [500, 500, true],
+  [800, 800, false],
+])(
+  'a window %i tall with a visual viewport %i tall shows a keyboard=%s',
+  (innerHeight, height, shown) => {
+    vi.stubGlobal('visualViewport', Object.assign(new EventTarget(), { height }));
+    vi.stubGlobal('innerHeight', innerHeight);
+    vi.spyOn(document.documentElement, 'clientHeight', 'get').mockReturnValue(800);
+    expect(softwareKeyboardShown()).toBe(shown);
+    vi.restoreAllMocks();
+  }
+);
 
 test('the Android app cannot tell whether its keyboard is shown', () => {
   document.documentElement.dataset.tauriOs = 'android';

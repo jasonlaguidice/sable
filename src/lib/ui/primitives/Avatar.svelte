@@ -63,9 +63,13 @@
   let fallback = $derived(initials ?? toInitials(name));
   let accessibleLabel = $derived(alt ?? name ?? fallback);
   let isMxc = $derived((src?.startsWith('mxc://') || src?.startsWith('{')) ?? false);
+  let isLocalPreview = $derived(src?.startsWith('blob:') ?? false);
+  let showable = $derived(isMxc || isLocalPreview);
   let paintedSrc = $state<string | null>(null);
   let failedSrc = $state<string | null>(null);
-  let pictureShown = $derived(!!src && failedSrc !== src && (isMxc || paintedSrc === src));
+  let pictureShown = $derived(
+    !!src && showable && failedSrc !== src && (isMxc || paintedSrc === src)
+  );
   let plate = $derived(color ?? (id === null ? undefined : identityColor(id)));
   let tint = $derived(paintedSrc === src ? undefined : plate);
   let hovered = $state(false);
@@ -152,7 +156,7 @@
           }}
         />
       {/if}
-    {:else if src}
+    {:else if showable && src}
       <img
         {src}
         alt=""
@@ -172,12 +176,16 @@
       style={plate ? `background: ${plate}; color: var(--avatar-identity-on-plate)` : undefined}
       style:display={pictureShown ? 'none' : undefined}
     >
-      {#if children}{@render children()}{:else if !initialsAsDecoration}{fallback}{/if}
+      {#if children}
+        {@render children()}
+      {:else if !initialsAsDecoration}
+        <span class="avatar-initials">{fallback}</span>
+      {/if}
     </span>
   </div>
 {/snippet}
 
-{#if openable && src && name}
+{#if openable && showable && src && name}
   {#snippet avatarButtonTrigger({ props: tooltipProps }: { props: Record<string, unknown> })}
     <button
       {...tooltipProps}
@@ -198,6 +206,11 @@
 <style>
   :global(.avatar-fallback[data-decorative-initials])::before {
     content: attr(data-decorative-initials);
+  }
+
+  :global(.avatar-fallback[data-decorative-initials])::before,
+  .avatar-initials {
+    text-box: trim-both cap alphabetic;
   }
 
   :global(.avatar-root) {

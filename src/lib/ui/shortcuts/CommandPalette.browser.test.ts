@@ -4,7 +4,9 @@ import { render } from 'vitest-browser-svelte';
 
 import { withCounts } from '#lib/rooms/summary-fixtures.js';
 import { roomUnread } from '#lib/rooms/unread.js';
+import { setPreference } from '#lib/settings/preferences.svelte.js';
 import { goto } from '#lib/test-support/app-navigation.js';
+import { page as appPage, resetPage } from '#lib/test-support/app-state.js';
 import { expectNoA11yViolations } from '#lib/test-support/a11y.js';
 
 vi.mock('$app/state', () => import('#lib/test-support/app-state.js'));
@@ -16,7 +18,7 @@ vi.mock('#lib/platform/overlay-back.svelte.js', () => ({
 }));
 vi.mock('#lib/rooms/room-list.svelte.js', async (importOriginal) => ({
   ...(await importOriginal<object>()),
-  useRoomList: () => ({ rooms, unreadFor: roomUnread }),
+  useRoomList: () => ({ rooms, badgeUnreadFor: roomUnread }),
 }));
 
 import CommandPalette from './CommandPalette.svelte';
@@ -38,6 +40,7 @@ const rooms = ['Alpha', 'Beta'].map((name) =>
     avatar_url: null,
     is_direct: false,
     direct_targets: [],
+    group_members: [],
     join_rule: 'invite',
     tags: [],
     state: 'joined',
@@ -49,8 +52,10 @@ const rooms = ['Alpha', 'Beta'].map((name) =>
     supports_knock: false,
     supports_restricted: false,
     supports_knock_restricted: false,
+    can_manage_children: false,
     space_children: [],
     bridge: null,
+    media_previews: null,
     unread: 0,
     notifying: 0,
     highlight: 0,
@@ -61,6 +66,8 @@ const rooms = ['Alpha', 'Beta'].map((name) =>
 
 afterEach(async () => {
   await commands.emulateColorScheme('light');
+  setPreference('showHome', false);
+  resetPage();
 });
 
 test.each(['light', 'dark'] as const)(
@@ -113,4 +120,16 @@ test('offers find or join when no joined room matches', async () => {
   expect(findOrJoinState.open).toBe(true);
   expect(findOrJoinState.initial).toBe('#new:example.org');
   findOrJoinState.open = false;
+});
+
+test('keeps a room picked from Home in Home', async () => {
+  setPreference('showHome', true);
+  appPage.route = { id: '/(app)/home' };
+  await render(CommandPalette, { open: true });
+
+  await page.getByRole('option', { name: 'Alpha' }).click();
+
+  await vi.waitFor(() => {
+    expect(goto).toHaveBeenCalledWith('/home/!alpha%3Aexample.org');
+  });
 });

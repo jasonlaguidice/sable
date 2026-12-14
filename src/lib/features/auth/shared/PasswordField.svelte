@@ -10,6 +10,7 @@
     value?: string;
     disabled?: boolean;
     readonly?: boolean;
+    required?: boolean;
     invalid?: boolean;
     describedBy?: string;
     autocomplete?: HTMLInputAttributes['autocomplete'];
@@ -22,6 +23,7 @@
     value = $bindable(''),
     disabled = false,
     readonly = false,
+    required = true,
     invalid = false,
     describedBy,
     autocomplete = 'current-password',
@@ -36,7 +38,7 @@
     type={showPassword ? 'text' : 'password'}
     bind:value
     {autocomplete}
-    required
+    {required}
     {disabled}
     {readonly}
     aria-invalid={invalid}
@@ -91,10 +93,6 @@
     color: var(--bg-on-container);
   }
 
-  .password-toggle:active {
-    transform: scale(0.92);
-  }
-
   .password-toggle:focus-visible {
     border-radius: var(--radius);
     outline: var(--focus-ring-width) solid var(--focus-ring);
@@ -114,9 +112,7 @@
 
   @media (prefers-reduced-motion: no-preference) {
     .password-toggle {
-      transition:
-        color var(--motion-normal) var(--ease-smooth-out),
-        transform var(--motion-normal) var(--ease-smooth-out);
+      transition: color var(--motion-normal) var(--ease-smooth-out);
     }
 
     .password-toggle-icon :global(svg) {

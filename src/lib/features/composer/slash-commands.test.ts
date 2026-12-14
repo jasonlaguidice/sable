@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 
-import { expect, test, vi } from 'vitest';
+import { expect, onTestFinished, test, vi } from 'vitest';
 
 import { CoreError } from '#src/transport';
 
@@ -12,25 +12,21 @@ import type {
   PersonaView,
   RoomPreviewView,
   RpcParams,
+  InviteHistoryView,
   ShareHistoryView,
   Rpc,
 } from '#src/generated/protocol';
 
-import {
-  parseSlash,
-  runSlash,
-  slashCommandNames,
-  SlashError,
-  type SlashContext,
-} from './slash-commands';
+import { parseSlash, runSlash, slashCommandNames, type SlashContext } from './slash-commands';
 
 import { testPersona } from '#lib/personas/persona.ts';
+import { preferences } from '#lib/settings/preferences.svelte.js';
 import { memberView } from '#lib/test-support/room-views.js';
 
 function fakeCommands() {
   return {
     banUser: vi.fn(() => Promise.resolve()),
-    inviteUser: vi.fn(() => Promise.resolve()),
+    inviteUser: vi.fn(() => Promise.resolve<InviteHistoryView>('not_shared')),
     joinRoom: vi.fn(() => Promise.resolve('!joined:example.org')),
     kickUser: vi.fn(() => Promise.resolve()),
     knockRoom: vi.fn(() => Promise.resolve('!knocked:example.org')),
@@ -81,7 +77,6 @@ function fakeRpc() {
       ),
       save: vi.fn((..._args: unknown[]) => Promise.resolve<PersonaView[]>([])),
       remove: vi.fn((..._args: unknown[]) => Promise.resolve<PersonaView[]>([])),
-      setSelection: vi.fn((..._args: unknown[]) => Promise.resolve(null)),
       disableRoom: vi.fn((..._args: unknown[]) => Promise.resolve(null)),
     },
   };
@@ -101,7 +96,8 @@ function look(fields: Partial<MemberLookEdit>): MemberLookEdit {
 
 function context(
   commands: ReturnType<typeof fakeCommands>,
-  rpc: ReturnType<typeof fakeRpc> = fakeRpc()
+  rpc: ReturnType<typeof fakeRpc> = fakeRpc(),
+  personas: SlashContext['personas'] = { select: vi.fn().mockResolvedValue(undefined) }
 ): SlashContext {
   const { joinRoom, knockRoom, previewRoom, leaveRoom, inviteUser, createDm } = commands;
   const { roomMembers, kickUser, banUser, unbanUser, setMemberLook, setPronouns } = commands;
@@ -109,6 +105,7 @@ function context(
     roomId: '!room:example.org',
     userId: '@me:example.org',
     developerTools: true,
+    personas,
     e2eePolicy: () => Promise.resolve({ defaultEncrypted: true, forceDisabled: false }),
     rpc: {
       ...rpc,
@@ -135,8 +132,8 @@ function context(
 }
 
 test('plain text is not a command', () => {
-  expect(parseSlash('hello')).toEqual({ kind: 'none' });
-  expect(parseSlash('and/or')).toEqual({ kind: 'none' });
+  expect(parseSlash('hello', null, 'matrix.to')).toEqual({ kind: 'none' });
+  expect(parseSlash('and/or', null, 'matrix.to')).toEqual({ kind: 'none' });
 });
 
 test('/bugreport opens the report flow', async () => {
@@ -149,7 +146,11 @@ test('/bugreport opens the report flow', async () => {
 });
 
 test('a doubled slash escapes a message that starts with one', async () => {
-  expect(parseSlash('//me is literal')).toEqual({ kind: 'literal', body: '/me is literal' });
+  expect(parseSlash('//me is literal', null, 'matrix.to')).toEqual({
+    kind: 'literal',
+    body: '/me is literal',
+    formatted: null,
+  });
 
   await expect(runSlash('//me is literal', context(fakeCommands()))).resolves.toEqual({
     kind: 'message',
@@ -159,17 +160,31 @@ test('a doubled slash escapes a message that starts with one', async () => {
   });
 });
 
+test('a doubled slash keeps the formatted body, less one slash', async () => {
+  const commands = {
+    ...context(fakeCommands()),
+    formatted: '//foo <span data-mx-spoiler>bar</span>',
+  };
+
+  await expect(runSlash('//foo ||bar||', commands)).resolves.toEqual({
+    kind: 'message',
+    body: '/foo ||bar||',
+    msgtype: 'text',
+    formatted: '/foo <span data-mx-spoiler>bar</span>',
+  });
+});
+
 test('the command name is matched without regard to case', () => {
-  const parsed = parseSlash('/ME waves');
+  const parsed = parseSlash('/ME waves', null, 'matrix.to');
 
   expect(parsed).toMatchObject({ kind: 'command', name: 'me' });
 });
 
-test('an unknown command is reported rather than sent', async () => {
-  await expect(runSlash('/nope', context(fakeCommands()))).rejects.toThrow(SlashError);
-  await expect(runSlash('/nope', context(fakeCommands()))).rejects.toMatchObject({
-    key: 'composer.slashUnknown',
-    values: { name: 'nope' },
+test('an unknown command is sent as typed', async () => {
+  await expect(runSlash('/new', context(fakeCommands()))).resolves.toEqual({
+    kind: 'message',
+    body: '/new',
+    msgtype: 'text',
   });
 });
 
@@ -383,6 +398,21 @@ test('/join takes an address and its routing servers', async () => {
   });
 });
 
+test('/join takes a link on the custom link host', async () => {
+  preferences.matrixLinkSelector = 'custom';
+  preferences.matrixLinkCustom = 'links.example.org';
+  onTestFinished(() => {
+    preferences.matrixLinkSelector = 'sable';
+    preferences.matrixLinkCustom = '';
+  });
+  const commands = fakeCommands();
+
+  await expect(
+    runSlash('/join https://links.example.org/#/!abc:example.org?via=one.org', context(commands))
+  ).resolves.toEqual({ kind: 'done' });
+  expect(commands.joinRoom).toHaveBeenCalledWith({ address: '!abc:example.org', via: ['one.org'] });
+});
+
 test('/join hands a knock room over to the ask to join page', async () => {
   const commands = fakeCommands();
   commands.joinRoom.mockRejectedValue(new Error('forbidden'));
@@ -512,7 +542,7 @@ test.each([
 });
 
 test('no two commands claim the same name', () => {
-  const names = slashCommandNames();
+  const names = slashCommandNames(true);
 
   expect(new Set(names).size).toBe(names.length);
 });
@@ -594,6 +624,16 @@ test('/sharehistory shares the room history with one user', async () => {
 
   await expect(runSlash('/sharehistory', context(fakeCommands(), rpc))).rejects.toMatchObject({
     key: 'composer.slash.sharehistory.usage',
+  });
+});
+
+test('/invite says when the invite went out without its history', async () => {
+  const commands = fakeCommands();
+  commands.inviteUser.mockResolvedValue('failed');
+
+  await expect(runSlash('/invite @bob:example.org', context(commands))).resolves.toEqual({
+    kind: 'done',
+    notice: { key: 'room.inviteSentHistoryFailed', values: { user: '@bob:example.org' } },
   });
 });
 
@@ -854,29 +894,18 @@ test('/delpmp removes by id but never the index', async () => {
 test('/usepmp latches a profile and resets it', async () => {
   const commands = fakeCommands();
   const rpc = fakeRpc();
+  const personas = { select: vi.fn().mockResolvedValue(undefined) };
 
-  await runSlash('/usepmp alt', context(commands, rpc));
-  expect(rpc.personas.setSelection).toHaveBeenCalledWith({
-    room_id: '!room:example.org',
-    persona_id: 'alt',
-    valid_until: null,
-  });
+  await runSlash('/usepmp alt', context(commands, rpc, personas));
+  expect(personas.select).toHaveBeenCalledWith('!room:example.org', 'alt', null);
 
-  await runSlash('/usepmp alt 1700000000000', context(commands, rpc));
-  expect(rpc.personas.setSelection).toHaveBeenLastCalledWith({
-    room_id: '!room:example.org',
-    persona_id: 'alt',
-    valid_until: 1_700_000_000_000,
-  });
+  await runSlash('/usepmp alt 1700000000000', context(commands, rpc, personas));
+  expect(personas.select).toHaveBeenLastCalledWith('!room:example.org', 'alt', 1_700_000_000_000);
 
-  await runSlash('/usepmp reset', context(commands, rpc));
-  expect(rpc.personas.setSelection).toHaveBeenLastCalledWith({
-    room_id: '!room:example.org',
-    persona_id: null,
-    valid_until: null,
-  });
+  await runSlash('/usepmp reset', context(commands, rpc, personas));
+  expect(personas.select).toHaveBeenLastCalledWith('!room:example.org', null);
 
-  await runSlash('/usepmp off', context(commands, rpc));
+  await runSlash('/usepmp off', context(commands, rpc, personas));
   expect(rpc.personas.disableRoom).toHaveBeenCalledWith({ room_id: '!room:example.org' });
 });
 
@@ -961,8 +990,10 @@ test('/colour rejects anything that is not a hex colour', async () => {
 test.each(['font', 'sfont'])('/%s is no longer supported', async (name) => {
   const rpc = fakeRpc();
 
-  await expect(runSlash(`/${name} Georgia`, context(fakeCommands(), rpc))).rejects.toMatchObject({
-    key: 'composer.slashUnknown',
+  await expect(runSlash(`/${name} Georgia`, context(fakeCommands(), rpc))).resolves.toEqual({
+    kind: 'message',
+    body: `/${name} Georgia`,
+    msgtype: 'text',
   });
   expect(rpc.room_state.sendEvent).not.toHaveBeenCalled();
 });

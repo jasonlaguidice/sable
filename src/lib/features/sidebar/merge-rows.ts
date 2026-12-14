@@ -7,7 +7,7 @@ import {
 import { joinedMergeChildren, type RoomLookup } from '#lib/rooms/merge-unread.js';
 import type { MergedRoom } from '#lib/rooms/merged-rooms.svelte.js';
 import type { RoomSort } from '#lib/rooms/room-sort.js';
-import type { UnreadCount } from '#lib/rooms/unread.js';
+import { hasUnread, type UnreadCount } from '#lib/rooms/unread.js';
 
 export type MergeUnreadFor = (merge: MergedRoom) => UnreadCount;
 
@@ -96,6 +96,9 @@ export interface MergePlacement<T> {
 export interface PlacedSubject {
   name: string;
   timestamp: number;
+  // Whether the subject shows an unread badge, on the same core-resolved
+  // badge counts the core sorts rooms by.
+  unread: boolean;
 }
 
 // The core's name sort key: case and accents aside.
@@ -103,18 +106,34 @@ function nameKey(name: string): string {
   return name.normalize('NFD').replaceAll(/\p{M}/gu, '').toLowerCase();
 }
 
+// Mirrors the core's RoomSortView comparators in room_sections.rs. The switch
+// covers every RoomSort key so a future sort key is a type error here rather
+// than a silent fall-through to the name-descending branch.
 function precedes(sort: RoomSort, left: PlacedSubject, right: PlacedSubject): boolean {
-  if (sort === 'recent') return left.timestamp > right.timestamp;
-  const [leftKey, rightKey] = [nameKey(left.name), nameKey(right.name)];
-  return sort === 'name-asc' ? leftKey < rightKey : leftKey > rightKey;
+  switch (sort) {
+    case 'recent':
+      return left.timestamp > right.timestamp;
+    case 'unread-first':
+      // Unread subjects precede read ones; within each half, recency decides,
+      // ties included.
+      if (left.unread !== right.unread) return left.unread;
+      return left.timestamp > right.timestamp;
+    case 'name-asc':
+      return nameKey(left.name) < nameKey(right.name);
+    case 'name-desc':
+      return nameKey(left.name) > nameKey(right.name);
+  }
 }
 
 // Slots each merge into `ordered`, a list the core already sorted under
-// `sort`. A merge goes before the first entry it outranks: by newest child
-// timestamp for the recency sort (the order the core ranks rooms by), by the
-// merge's own name for the name sorts. An entry it ties with keeps its
-// place ahead of the merge, so a merge with no joined child, whose timestamp
-// is 0, ends up last among the entries.
+// `sort`. A merge goes before the first entry it outranks: under
+// 'unread-first' it follows every unread entry and precedes every read one,
+// by newest child timestamp within its half (the order the core ranks rooms
+// by); by newest child timestamp for the recency sort; by the merge's own
+// name for the name sorts. A merge is unread when its aggregate child counts
+// carry an unread badge. An entry it ties with keeps its place ahead of the
+// merge, so a merge with no joined child, whose timestamp is 0, ends up last
+// among the entries.
 export function placeMergeRows<T>(
   ordered: readonly T[],
   merges: readonly MergePlacement<T>[],
@@ -122,7 +141,14 @@ export function placeMergeRows<T>(
   describe: (item: T) => PlacedSubject
 ): T[] {
   const queue = merges
-    .map((merge) => ({ merge, subject: { name: merge.row.name, timestamp: merge.row.timestamp } }))
+    .map((merge) => ({
+      merge,
+      subject: {
+        name: merge.row.name,
+        timestamp: merge.row.timestamp,
+        unread: hasUnread(merge.row.counts),
+      },
+    }))
     .sort((left, right) => {
       if (precedes(sort, left.subject, right.subject)) return -1;
       return precedes(sort, right.subject, left.subject) ? 1 : 0;

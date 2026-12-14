@@ -77,6 +77,7 @@ afterEach(() => {
   sidebarFixture.items = [];
   setPreference('showHome', false);
   setPreference('showUnreadCounts', false);
+  setPreference('directSort', 'recent');
 });
 
 const MUTED: RoomListItemView['notification'] = { room: 'mute', default: 'all' };
@@ -98,6 +99,7 @@ function dm(
     avatar_url: null,
     is_direct: true,
     direct_targets: [`@${roomId.slice(1, 2)}:example.org`],
+    group_members: [],
     join_rule: 'invite',
     tags: [],
     state: 'joined',
@@ -110,12 +112,24 @@ function dm(
     supports_restricted: true,
     supports_knock_restricted: true,
     space_children: [],
+    can_manage_children: false,
     bridge: null,
+    media_previews: null,
     unread,
     notifying: unread,
     highlight: 0,
     marked_unread: false,
-    latest_event: { sender: null, body: 'hi', timestamp, sending: false, event_id: null },
+    latest_event: {
+      sender: null,
+      own: false,
+      sender_label: null,
+      kind: 'text',
+      body: 'hi',
+      emotes: [],
+      timestamp,
+      sending: false,
+      event_id: null,
+    },
   });
 }
 
@@ -305,6 +319,34 @@ test('a merge outside the top three rail entries still badges the Direct section
     // The section badge is the count followed by the mocked translation, which
     // renders `key:count` (see #lib/test-support/i18n.js).
     expect(badgeText('.rail a[href="/direct"]')).toContain('2');
+  } finally {
+    instance.unmount();
+  }
+});
+
+test('the unread-first sort places a merge by recency, not by name descending', async () => {
+  setPreference('directSort', 'unread-first');
+  const mergeId = mergedRooms.createMerge(
+    'Zed',
+    ['!a:example.org', '!b:example.org'],
+    '!a:example.org'
+  );
+  const instance = await showSidebar('/direct', [
+    dm('!c:example.org', 'Cleo', 2, 30),
+    dm('!d:example.org', 'Dee', 1, 25),
+    dm('!a:example.org', 'WhatsApp Zed', 3, 20),
+    dm('!b:example.org', 'Signal Zed', 4, 10),
+  ]);
+
+  try {
+    // Every rail entry is unread, so the unread-first grouping collapses to
+    // the recency order: the merge (newest child at ts 20) trails Dee and
+    // Cleo. Reading 'unread-first' as name-descending would lead with 'Zed'.
+    expect(railHrefs()).toEqual([
+      `/direct/${encodeURIComponent('!c:example.org')}`,
+      `/direct/${encodeURIComponent('!d:example.org')}`,
+      `/direct/${encodeURIComponent(mergeId)}`,
+    ]);
   } finally {
     instance.unmount();
   }

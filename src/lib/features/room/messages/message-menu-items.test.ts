@@ -21,7 +21,7 @@ test('bookmark reads back the state it was given', () => {
 test('message permalinks are labelled separately from body links', () => {
   const rows = messageMenuRows({ onCopyLink: () => {} });
 
-  expect(rows.find((row) => row.key === 'link')?.label).toBe('timeline.copyMessageLink');
+  expect(rows.find((row) => row.key === 'link')?.label).toBe('timeline.copyExternalLink');
 });
 
 test('a link under the cursor adds a row beside the message permalink', () => {
@@ -34,7 +34,7 @@ test('a link under the cursor adds a row beside the message permalink', () => {
   expect(rows.map((row) => [row.key, row.label])).toEqual([
     ['href', 'timeline.copyLink'],
     ['share-href', 'timeline.shareLink'],
-    ['link', 'timeline.copyMessageLink'],
+    ['link', 'timeline.copyExternalLink'],
   ]);
 });
 
@@ -78,4 +78,15 @@ test('banning the sender with Meowlnir sits with report, marked as destructive',
     ['report', false, true],
     ['meowlnir-ban', true, false],
   ]);
+});
+
+test('select row appears separated before mark unread when provided', () => {
+  const withUnread = messageMenuRows({ onSelect: () => {}, onMarkUnread: () => {} });
+  expect(withUnread.map((row) => [row.key, row.label, row.separated ?? false])).toEqual([
+    ['select', 'timeline.selectMessage', true],
+    ['mark-unread', 'timeline.markUnread', false],
+  ]);
+
+  const selectOnly = messageMenuRows({ onSelect: () => {} });
+  expect(selectOnly.map((row) => [row.key, row.separated ?? false])).toEqual([['select', true]]);
 });

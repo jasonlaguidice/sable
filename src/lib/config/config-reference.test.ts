@@ -6,7 +6,7 @@ import { RuntimeSchema } from './runtime-config';
 
 type Schema = Record<string, unknown>;
 
-const PLATFORM_DEFAULTS = new Set(['reducedMotion', 'updateChannel', 'useCustomTitleBar']);
+const PLATFORM_DEFAULTS = new Set(['reducedMotion', 'useCustomTitleBar']);
 
 function translate(key: string): string {
   const value = key.split('.').reduce<unknown>((node, part) => {
@@ -42,6 +42,8 @@ type Spec = Settings['specs'][number];
 
 const code = (value: unknown) => `\`${typeof value === 'string' ? value : JSON.stringify(value)}\``;
 
+const replacedText = (key: string) => `Read by older versions; use \`${key}\`.`;
+
 function settingSchema(spec: Spec, label: string | undefined): Schema {
   const schema: Schema = label ? { title: label } : {};
   switch (spec.type) {
@@ -62,6 +64,8 @@ function settingSchema(spec: Spec, label: string | undefined): Schema {
       else schema.enum = spec.values;
   }
   if (!PLATFORM_DEFAULTS.has(spec.key)) schema.default = spec.default;
+  if (spec.replacedBy)
+    Object.assign(schema, { deprecated: true, description: replacedText(spec.replacedBy) });
   return schema;
 }
 
@@ -101,11 +105,11 @@ function settingsMarkdown({ specs, placement }: Settings): string {
     '# Settings reference',
     '',
     'These names and values are accepted by `settingsDefaults` and `settingsLocked` in',
-    '[`config.json`](web.md#configuration). Invalid values are ignored, and numbers outside',
-    'their range are clamped.',
+    '[`config.json`](https://docs.sable.moe/installation/self-hosting/#configuration). Invalid',
+    'values are ignored, and numbers outside their range are clamped.',
     '',
-    '[`/.well-known/sable`](web.md#homeserver-configuration) accepts the same settings',
-    'except those marked deployment only.',
+    '[`/.well-known/sable`](https://docs.sable.moe/installation/homeserver-configuration/)',
+    'accepts the same settings except those marked deployment only.',
   ];
   const accountKeys = new Set<string>(ACCOUNT_PREFERENCES);
   for (const [category, entries] of groups) {
@@ -113,7 +117,10 @@ function settingsMarkdown({ specs, placement }: Settings): string {
     for (const spec of entries) {
       const label = placement.get(spec.key)?.label;
       const scope = accountKeys.has(spec.key) ? '' : ' Deployment only.';
-      lines.push(`- \`${spec.key}\`${label ? ` (${label})` : ''}: ${describeValues(spec)}${scope}`);
+      const replaced = spec.replacedBy ? ` ${replacedText(spec.replacedBy)}` : '';
+      lines.push(
+        `- \`${spec.key}\`${label ? ` (${label})` : ''}: ${describeValues(spec)}${scope}${replaced}`
+      );
     }
   }
   return `${lines.join('\n')}\n`;

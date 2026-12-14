@@ -20,6 +20,8 @@ mod network;
 mod notifications;
 mod sentry;
 mod share_inbox;
+#[cfg(target_os = "ios")]
+mod system_time_format;
 #[cfg(desktop)]
 mod theme_files;
 
@@ -190,16 +192,17 @@ impl Carried for Request<'_> {
     }
 }
 
-async fn carried_attachment(core: &Core, request: &impl Carried) -> Result<(), RpcError> {
-    Box::pin(core.send_attachment(request.metadata()?, request.bytes()?)).await
+async fn carried_attachment(core: &Arc<Core>, request: &impl Carried) -> Result<(), RpcError> {
+    core.send_attachment(request.metadata()?, request.bytes()?)
+        .await
 }
 
-async fn carried_upload(core: &Core, request: &impl Carried) -> Result<String, RpcError> {
+async fn carried_upload(core: &Arc<Core>, request: &impl Carried) -> Result<String, RpcError> {
     let mime = request.header("mime").ok_or(RpcCode::InvalidMedia)?;
     core.upload_media(mime, request.bytes()?).await
 }
 
-async fn carried_gallery(core: &Core, request: &impl Carried) -> Result<(), RpcError> {
+async fn carried_gallery(core: &Arc<Core>, request: &impl Carried) -> Result<(), RpcError> {
     core.send_gallery(request.metadata()?, request.bytes()?)
         .await
 }
@@ -343,6 +346,7 @@ struct NotificationPolicy {
     private_receipts: bool,
     quiet_when_active_elsewhere: bool,
     in_app_banners: bool,
+    sync_on_push: bool,
 }
 
 #[tauri::command]
@@ -363,6 +367,7 @@ async fn set_notification_policy(
             private_receipts,
             quiet_when_active_elsewhere,
             in_app_banners,
+            sync_on_push,
         } = policy;
         app.sable_push()
             .set_policy(tauri_plugin_sable_push::Policy {
@@ -375,6 +380,7 @@ async fn set_notification_policy(
                 private_receipts,
                 quiet_when_active_elsewhere,
                 in_app_banners,
+                sync_on_push,
             })
             .await
             .map_err(|_| RpcCode::Unavailable)?;
@@ -474,6 +480,11 @@ fn setup(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn std::error::Err
         let builder = builder.on_navigation(|url| url.as_str().parse::<tauri::http::Uri>().is_ok());
         builder.build()?;
     }
+    // GeolocationPlugin.onPause reads state that only its load() sets, and tauri loads a plugin
+    // registered before the webview exists only once the webview is created. Registered after
+    // the windows, it is loaded before any pause.
+    #[cfg(all(target_os = "android", feature = "geolocation"))]
+    app.handle().plugin(tauri_plugin_geolocation::init())?;
 
     let data_dir = app.path().app_data_dir()?;
     // Android resolves that to the app data root, which the app
@@ -500,10 +511,15 @@ fn setup(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn std::error::Err
         log::warn!("could not exclude the store from iCloud backup: {error}");
     }
     app.manage(notifications::PushStore(data_dir.clone()));
-    let (core, events) = Core::new(
-        data_dir.to_string_lossy().into_owned(),
-        session_store(&data_dir),
-    );
+    // Its lifecycle queue runs on the app's runtime, not on the short one a push brings up.
+    let runtime = tauri::async_runtime::handle();
+    let (core, events) = {
+        let _entered = runtime.inner().enter();
+        Core::new(
+            data_dir.to_string_lossy().into_owned(),
+            session_store(&data_dir),
+        )
+    };
     let event_sink = Arc::new(EventSink::default());
     #[cfg(target_os = "ios")]
     follow_ios_lifecycle(&core);
@@ -578,20 +594,23 @@ fn set_mobile_activity(core: Arc<Core>, active: bool) {
     });
     let revision = core.set_app_active(active);
     #[cfg(target_os = "ios")]
-    let background_task = (!active).then(|| ios::BackgroundTask::begin("Pause sync"));
-    let stop_delay = SYNC_STOP_DELAY;
+    let background_task = (!active).then(|| {
+        let core = core.clone();
+        ios::BackgroundTask::begin_until_dropped("Pause sync", move || core.expire_background())
+    });
     #[cfg(target_os = "ios")]
-    let stop_delay = if background_task
+    if background_task
         .as_ref()
         .is_some_and(|task| !task.is_active())
     {
-        std::time::Duration::ZERO
-    } else {
-        stop_delay
-    };
+        core.expire_background();
+    }
     tauri::async_runtime::spawn(async move {
         if !active {
-            tokio::time::sleep(stop_delay).await;
+            tokio::select! {
+                () = tokio::time::sleep(SYNC_STOP_DELAY) => {}
+                () = core.wait_for_background_expiry() => {}
+            }
         }
         core.apply_app_activity_if_current(active, revision).await;
         #[cfg(target_os = "ios")]
@@ -761,7 +780,7 @@ fn with_platform_plugins(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<
     #[cfg(target_os = "android")]
     let builder = builder.plugin(tauri_plugin_sable_push::init());
 
-    #[cfg(feature = "geolocation")]
+    #[cfg(all(target_os = "ios", feature = "geolocation"))]
     let builder = builder.plugin(tauri_plugin_geolocation::init());
 
     let builder = builder
@@ -834,6 +853,10 @@ fn app_builder(sentry_client: Option<&::sentry::Client>) -> tauri::Builder<tauri
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the command list grows with each native command"
+)]
 pub fn run() {
     // Before the threads Tauri spawns, so they inherit the panic handler.
     let sentry_guard = sentry::init();
@@ -877,6 +900,8 @@ pub fn run() {
             #[cfg(desktop)]
             theme_files::read_theme_file,
             #[cfg(target_os = "ios")]
+            system_time_format::system_time_format,
+            #[cfg(target_os = "ios")]
             ios::save_media_to_photos,
             #[cfg(target_os = "ios")]
             ios::recent_media,
@@ -890,6 +915,10 @@ pub fn run() {
             ios::open_in_app_auth_url,
             #[cfg(target_os = "ios")]
             ios::close_in_app_auth_window,
+            #[cfg(target_os = "ios")]
+            ios::share_url,
+            #[cfg(target_os = "ios")]
+            ios::top_bar_insets,
             #[cfg(target_os = "android")]
             mobile::open_in_app_auth_url,
             #[cfg(target_os = "android")]
@@ -898,6 +927,8 @@ pub fn run() {
             ios::donate_sent_message,
             #[cfg(target_os = "ios")]
             ios::haptic_feedback,
+            #[cfg(target_os = "ios")]
+            ios::play_notification_chime,
             #[cfg(target_os = "ios")]
             ios::set_system_bars_hidden,
             #[cfg(target_os = "ios")]

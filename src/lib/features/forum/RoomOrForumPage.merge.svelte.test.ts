@@ -65,6 +65,7 @@ function room(overrides: Partial<RoomListItemView> & { room_id: string }): RoomL
     avatar_url: null,
     is_direct: true,
     direct_targets: [],
+    group_members: [],
     join_rule: 'invite',
     tags: [],
     state: 'joined',
@@ -77,7 +78,9 @@ function room(overrides: Partial<RoomListItemView> & { room_id: string }): RoomL
     supports_restricted: true,
     supports_knock_restricted: true,
     space_children: [],
+    can_manage_children: false,
     bridge: null,
+    media_previews: null,
     unread: 0,
     notifying: 0,
     highlight: 0,
@@ -141,6 +144,55 @@ test('a hidden child room is redirected to its merge, naming the child', async (
   });
   // Nothing renders while that redirect is pending: the child never flashes.
   expect(rendered).toEqual([]);
+  instance.unmount();
+});
+
+// A thread link addressed to a hidden child keeps its thread across the
+// redirect: the merge route reopens the thread through the thread params.
+test('a hidden child with a thread redirects with the thread params', async () => {
+  const mergeId = mergedRooms.createMerge(
+    'Jane Doe',
+    ['!a:example.org', '!b:example.org'],
+    '!a:example.org'
+  );
+
+  visit('/direct/!b:example.org?thread=%24root%3Aexample.org', { roomId: '!b:example.org' });
+  const instance = render(RoomOrForumPage);
+  await settle();
+
+  expect(goto).toHaveBeenCalledOnce();
+  const [href] = goto.mock.calls[0];
+  const url = new URL(href, 'http://localhost');
+  expect(url.pathname).toBe(`/direct/${mergeId}`);
+  const params = url.searchParams;
+  expect(params.get('child')).toBe('!b:example.org');
+  expect(params.get('thread')).toBe('$root:example.org');
+  expect(params.get('threadRoom')).toBe('!b:example.org');
+  // Nothing renders while that redirect is pending: the child never flashes.
+  expect(rendered).toEqual([]);
+  instance.unmount();
+});
+
+// An empty thread param redirects to exactly the same url as a child link
+// without one: only a non-empty thread travels to the merge.
+test('a hidden child with an empty thread param redirects to the plain merge url', async () => {
+  const mergeId = mergedRooms.createMerge(
+    'Jane Doe',
+    ['!a:example.org', '!b:example.org'],
+    '!a:example.org'
+  );
+
+  visit('/direct/!b:example.org?thread=', { roomId: '!b:example.org' });
+  const instance = render(RoomOrForumPage);
+  await settle();
+
+  expect(goto).toHaveBeenCalledOnce();
+  const [href] = goto.mock.calls[0];
+  const params = new URL(href, 'http://localhost').searchParams;
+  expect(params.get('child')).toBe('!b:example.org');
+  expect(params.get('thread')).toBeNull();
+  expect(params.get('threadRoom')).toBeNull();
+  expect(href).toBe(`/direct/${mergeId}?child=%21b%3Aexample.org`);
   instance.unmount();
 });
 

@@ -201,6 +201,19 @@
           ],
           "default": "system"
         },
+        "deploymentTheme": {
+          "title": "Use this server’s theme",
+          "type": "boolean",
+          "default": true
+        },
+        "chatBackgroundImage": {
+          "type": "string",
+          "default": ""
+        },
+        "chatBackgroundColor": {
+          "type": "string",
+          "default": ""
+        },
         "fontFamily": {
           "type": "string",
           "default": ""
@@ -289,6 +302,11 @@
           ],
           "default": "always"
         },
+        "showEncryptionStatusIcon": {
+          "title": "Show encryption status icon",
+          "type": "boolean",
+          "default": true
+        },
         "voiceParticipantPlacement": {
           "title": "Voice room participants",
           "enum": [
@@ -348,7 +366,7 @@
           "default": "3"
         },
         "showHome": {
-          "title": "All rooms in the sidebar",
+          "title": "Show Home with all rooms",
           "type": "boolean",
           "default": false
         },
@@ -407,10 +425,19 @@
           "type": "boolean",
           "default": true
         },
-        "hour24Clock": {
-          "title": "24-hour clock",
+        "showActiveThreadsInSidebar": {
+          "title": "Show recent threads in the sidebar",
           "type": "boolean",
-          "default": false
+          "default": true
+        },
+        "clockFormat": {
+          "title": "Clock format",
+          "enum": [
+            "system",
+            "12",
+            "24"
+          ],
+          "default": "system"
         },
         "dateFormat": {
           "title": "Date format",
@@ -427,14 +454,31 @@
           "type": "string",
           "default": "auto"
         },
-        "weekStart": {
+        "weekStartDay": {
           "title": "First day of the calendar week",
+          "enum": [
+            "system",
+            "sunday",
+            "monday",
+            "saturday"
+          ],
+          "default": "system"
+        },
+        "hour24Clock": {
+          "type": "boolean",
+          "default": false,
+          "deprecated": true,
+          "description": "Read by older versions; use `clockFormat`."
+        },
+        "weekStart": {
           "enum": [
             "sunday",
             "monday",
             "saturday"
           ],
-          "default": "sunday"
+          "default": "sunday",
+          "deprecated": true,
+          "description": "Read by older versions; use `weekStartDay`."
         },
         "hideMembershipEvents": {
           "title": "Hide joins and leaves",
@@ -516,18 +560,139 @@
           ],
           "default": "mention"
         },
-        "doubleTapReact": {
-          "title": "Double tap to react",
-          "type": "boolean",
-          "default": true
+        "doubleTapAction": {
+          "title": "Double tap a message to",
+          "enum": [
+            "none",
+            "react",
+            "reply",
+            "thread",
+            "edit",
+            "copy",
+            "matrix-link",
+            "link",
+            "pin",
+            "bookmark",
+            "forward",
+            "download",
+            "select",
+            "mark-unread",
+            "reactions",
+            "receipts",
+            "edit-history",
+            "source",
+            "report",
+            "delete"
+          ],
+          "default": "react"
         },
         "messageSwipeAction": {
           "title": "Swipe left on a message to",
           "enum": [
+            "none",
+            "react",
             "reply",
+            "thread",
+            "edit",
+            "copy",
+            "matrix-link",
+            "link",
+            "pin",
+            "bookmark",
+            "forward",
+            "download",
+            "select",
+            "mark-unread",
+            "reactions",
+            "receipts",
+            "edit-history",
+            "source",
+            "report",
+            "delete",
             "members"
           ],
           "default": "reply"
+        },
+        "messageLongSwipeAction": {
+          "title": "Long swipe left on a message to",
+          "enum": [
+            "none",
+            "react",
+            "reply",
+            "thread",
+            "edit",
+            "copy",
+            "matrix-link",
+            "link",
+            "pin",
+            "bookmark",
+            "forward",
+            "download",
+            "select",
+            "mark-unread",
+            "reactions",
+            "receipts",
+            "edit-history",
+            "source",
+            "report",
+            "delete",
+            "members"
+          ],
+          "default": "edit"
+        },
+        "messageSwipeEndAction": {
+          "title": "Swipe right on a message to",
+          "enum": [
+            "none",
+            "react",
+            "reply",
+            "thread",
+            "edit",
+            "copy",
+            "matrix-link",
+            "link",
+            "pin",
+            "bookmark",
+            "forward",
+            "download",
+            "select",
+            "mark-unread",
+            "reactions",
+            "receipts",
+            "edit-history",
+            "source",
+            "report",
+            "delete",
+            "members"
+          ],
+          "default": "none"
+        },
+        "messageLongSwipeEndAction": {
+          "title": "Long swipe right on a message to",
+          "enum": [
+            "none",
+            "react",
+            "reply",
+            "thread",
+            "edit",
+            "copy",
+            "matrix-link",
+            "link",
+            "pin",
+            "bookmark",
+            "forward",
+            "download",
+            "select",
+            "mark-unread",
+            "reactions",
+            "receipts",
+            "edit-history",
+            "source",
+            "report",
+            "delete",
+            "members"
+          ],
+          "default": "none"
         },
         "showSingleReactionCount": {
           "title": "Show the count on single reactions",
@@ -548,6 +713,16 @@
           "title": "Hide minor security warnings",
           "type": "boolean",
           "default": false
+        },
+        "expandedMessageActions": {
+          "title": "Show all message actions",
+          "type": "boolean",
+          "default": false
+        },
+        "messageActionReactions": {
+          "title": "Show recent reactions in the hover toolbar",
+          "type": "boolean",
+          "default": true
         },
         "doubleTapReaction": {
           "type": "string",
@@ -570,6 +745,7 @@
         "roomSort": {
           "enum": [
             "recent",
+            "unread-first",
             "name-asc",
             "name-desc"
           ],
@@ -578,10 +754,21 @@
         "directSort": {
           "enum": [
             "recent",
+            "unread-first",
             "name-asc",
             "name-desc"
           ],
           "default": "recent"
+        },
+        "spaceSort": {
+          "enum": [
+            "canonical",
+            "recent",
+            "unread-first",
+            "name-asc",
+            "name-desc"
+          ],
+          "default": "canonical"
         },
         "groupMembersByPresence": {
           "title": "Group members by presence",
@@ -650,6 +837,11 @@
           "title": "Edit your last message with s/old/new",
           "type": "boolean",
           "default": false
+        },
+        "botCommands": {
+          "title": "Bot commands",
+          "type": "boolean",
+          "default": true
         },
         "linkMscReferences": {
           "title": "Link MSC references",
@@ -759,6 +951,20 @@
           "title": "Combine attachments into a gallery",
           "type": "boolean",
           "default": false
+        },
+        "matrixLinkSelector": {
+          "title": "External Matrix links",
+          "enum": [
+            "sable",
+            "matrix",
+            "custom"
+          ],
+          "default": "sable"
+        },
+        "matrixLinkCustom": {
+          "title": "Custom link host",
+          "type": "string",
+          "default": ""
         },
         "personaPicker": {
           "title": "Show profile picker in the composer",
@@ -891,6 +1097,11 @@
           "type": "boolean",
           "default": true
         },
+        "compactEmbeds": {
+          "title": "Compact embeds",
+          "type": "boolean",
+          "default": false
+        },
         "badgeDefaultDirect": {
           "enum": [
             "all",
@@ -931,6 +1142,11 @@
           "title": "Show call button in rooms with more than 10 members",
           "type": "boolean",
           "default": false
+        },
+        "confirmCallSwitch": {
+          "title": "Ask before leaving a call to join another",
+          "type": "boolean",
+          "default": true
         },
         "callScreenPreview": {
           "title": "Show a shared screen outside the call",
@@ -1050,6 +1266,19 @@
           ],
           "default": "system"
         },
+        "deploymentTheme": {
+          "title": "Use this server’s theme",
+          "type": "boolean",
+          "default": true
+        },
+        "chatBackgroundImage": {
+          "type": "string",
+          "default": ""
+        },
+        "chatBackgroundColor": {
+          "type": "string",
+          "default": ""
+        },
         "fontFamily": {
           "type": "string",
           "default": ""
@@ -1138,6 +1367,11 @@
           ],
           "default": "always"
         },
+        "showEncryptionStatusIcon": {
+          "title": "Show encryption status icon",
+          "type": "boolean",
+          "default": true
+        },
         "voiceParticipantPlacement": {
           "title": "Voice room participants",
           "enum": [
@@ -1197,7 +1431,7 @@
           "default": "3"
         },
         "showHome": {
-          "title": "All rooms in the sidebar",
+          "title": "Show Home with all rooms",
           "type": "boolean",
           "default": false
         },
@@ -1256,10 +1490,19 @@
           "type": "boolean",
           "default": true
         },
-        "hour24Clock": {
-          "title": "24-hour clock",
+        "showActiveThreadsInSidebar": {
+          "title": "Show recent threads in the sidebar",
           "type": "boolean",
-          "default": false
+          "default": true
+        },
+        "clockFormat": {
+          "title": "Clock format",
+          "enum": [
+            "system",
+            "12",
+            "24"
+          ],
+          "default": "system"
         },
         "dateFormat": {
           "title": "Date format",
@@ -1276,14 +1519,31 @@
           "type": "string",
           "default": "auto"
         },
-        "weekStart": {
+        "weekStartDay": {
           "title": "First day of the calendar week",
+          "enum": [
+            "system",
+            "sunday",
+            "monday",
+            "saturday"
+          ],
+          "default": "system"
+        },
+        "hour24Clock": {
+          "type": "boolean",
+          "default": false,
+          "deprecated": true,
+          "description": "Read by older versions; use `clockFormat`."
+        },
+        "weekStart": {
           "enum": [
             "sunday",
             "monday",
             "saturday"
           ],
-          "default": "sunday"
+          "default": "sunday",
+          "deprecated": true,
+          "description": "Read by older versions; use `weekStartDay`."
         },
         "hideMembershipEvents": {
           "title": "Hide joins and leaves",
@@ -1365,18 +1625,139 @@
           ],
           "default": "mention"
         },
-        "doubleTapReact": {
-          "title": "Double tap to react",
-          "type": "boolean",
-          "default": true
+        "doubleTapAction": {
+          "title": "Double tap a message to",
+          "enum": [
+            "none",
+            "react",
+            "reply",
+            "thread",
+            "edit",
+            "copy",
+            "matrix-link",
+            "link",
+            "pin",
+            "bookmark",
+            "forward",
+            "download",
+            "select",
+            "mark-unread",
+            "reactions",
+            "receipts",
+            "edit-history",
+            "source",
+            "report",
+            "delete"
+          ],
+          "default": "react"
         },
         "messageSwipeAction": {
           "title": "Swipe left on a message to",
           "enum": [
+            "none",
+            "react",
             "reply",
+            "thread",
+            "edit",
+            "copy",
+            "matrix-link",
+            "link",
+            "pin",
+            "bookmark",
+            "forward",
+            "download",
+            "select",
+            "mark-unread",
+            "reactions",
+            "receipts",
+            "edit-history",
+            "source",
+            "report",
+            "delete",
             "members"
           ],
           "default": "reply"
+        },
+        "messageLongSwipeAction": {
+          "title": "Long swipe left on a message to",
+          "enum": [
+            "none",
+            "react",
+            "reply",
+            "thread",
+            "edit",
+            "copy",
+            "matrix-link",
+            "link",
+            "pin",
+            "bookmark",
+            "forward",
+            "download",
+            "select",
+            "mark-unread",
+            "reactions",
+            "receipts",
+            "edit-history",
+            "source",
+            "report",
+            "delete",
+            "members"
+          ],
+          "default": "edit"
+        },
+        "messageSwipeEndAction": {
+          "title": "Swipe right on a message to",
+          "enum": [
+            "none",
+            "react",
+            "reply",
+            "thread",
+            "edit",
+            "copy",
+            "matrix-link",
+            "link",
+            "pin",
+            "bookmark",
+            "forward",
+            "download",
+            "select",
+            "mark-unread",
+            "reactions",
+            "receipts",
+            "edit-history",
+            "source",
+            "report",
+            "delete",
+            "members"
+          ],
+          "default": "none"
+        },
+        "messageLongSwipeEndAction": {
+          "title": "Long swipe right on a message to",
+          "enum": [
+            "none",
+            "react",
+            "reply",
+            "thread",
+            "edit",
+            "copy",
+            "matrix-link",
+            "link",
+            "pin",
+            "bookmark",
+            "forward",
+            "download",
+            "select",
+            "mark-unread",
+            "reactions",
+            "receipts",
+            "edit-history",
+            "source",
+            "report",
+            "delete",
+            "members"
+          ],
+          "default": "none"
         },
         "showSingleReactionCount": {
           "title": "Show the count on single reactions",
@@ -1397,6 +1778,16 @@
           "title": "Hide minor security warnings",
           "type": "boolean",
           "default": false
+        },
+        "expandedMessageActions": {
+          "title": "Show all message actions",
+          "type": "boolean",
+          "default": false
+        },
+        "messageActionReactions": {
+          "title": "Show recent reactions in the hover toolbar",
+          "type": "boolean",
+          "default": true
         },
         "doubleTapReaction": {
           "type": "string",
@@ -1419,6 +1810,7 @@
         "roomSort": {
           "enum": [
             "recent",
+            "unread-first",
             "name-asc",
             "name-desc"
           ],
@@ -1427,10 +1819,21 @@
         "directSort": {
           "enum": [
             "recent",
+            "unread-first",
             "name-asc",
             "name-desc"
           ],
           "default": "recent"
+        },
+        "spaceSort": {
+          "enum": [
+            "canonical",
+            "recent",
+            "unread-first",
+            "name-asc",
+            "name-desc"
+          ],
+          "default": "canonical"
         },
         "groupMembersByPresence": {
           "title": "Group members by presence",
@@ -1499,6 +1902,11 @@
           "title": "Edit your last message with s/old/new",
           "type": "boolean",
           "default": false
+        },
+        "botCommands": {
+          "title": "Bot commands",
+          "type": "boolean",
+          "default": true
         },
         "linkMscReferences": {
           "title": "Link MSC references",
@@ -1608,6 +2016,20 @@
           "title": "Combine attachments into a gallery",
           "type": "boolean",
           "default": false
+        },
+        "matrixLinkSelector": {
+          "title": "External Matrix links",
+          "enum": [
+            "sable",
+            "matrix",
+            "custom"
+          ],
+          "default": "sable"
+        },
+        "matrixLinkCustom": {
+          "title": "Custom link host",
+          "type": "string",
+          "default": ""
         },
         "personaPicker": {
           "title": "Show profile picker in the composer",
@@ -1740,6 +2162,11 @@
           "type": "boolean",
           "default": true
         },
+        "compactEmbeds": {
+          "title": "Compact embeds",
+          "type": "boolean",
+          "default": false
+        },
         "badgeDefaultDirect": {
           "enum": [
             "all",
@@ -1780,6 +2207,11 @@
           "title": "Show call button in rooms with more than 10 members",
           "type": "boolean",
           "default": false
+        },
+        "confirmCallSwitch": {
+          "title": "Ask before leaving a call to join another",
+          "type": "boolean",
+          "default": true
         },
         "callScreenPreview": {
           "title": "Show a shared screen outside the call",

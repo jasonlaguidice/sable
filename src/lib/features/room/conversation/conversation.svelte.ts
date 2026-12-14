@@ -10,7 +10,6 @@ import type {
 } from '#src/generated/protocol';
 
 import { goto } from '$app/navigation';
-import { resolve } from '$app/paths';
 import { embedServiceUrl } from '#lib/config/embed-service.js';
 import { runtimeConfig } from '#lib/config/runtime-config.js';
 import { t } from '#lib/i18n.js';
@@ -18,7 +17,12 @@ import type { CoreClient, OutgoingMentions } from '#lib/core/client.svelte.js';
 import type { SendAttachmentOptions, SendGalleryOptions } from '#lib/core/media.svelte.js';
 import { editMessage, sendMessage } from '#lib/core/api/messages.svelte.js';
 import type { BotCommandInvocation } from '#lib/features/composer/bot-commands.js';
-import { readReply, writeReply } from '#lib/composer/composer-drafts.svelte.js';
+import {
+  readEdit,
+  readReply,
+  writeEdit,
+  writeReply,
+} from '#lib/composer/composer-drafts.svelte.js';
 import type { Node as ProseMirrorNode } from 'prosemirror-model';
 
 import {
@@ -34,6 +38,7 @@ import {
   type SedEdit,
 } from '#lib/features/composer/sed-edit.js';
 import { runSlash, SlashError } from '#lib/features/composer/slash-commands.js';
+import { reportProblem } from '#lib/features/feedback/report-problem.svelte.js';
 import { knockPagePath } from '#lib/rooms/join-or-knock.js';
 import {
   gifFilename,
@@ -44,7 +49,10 @@ import {
 } from '#lib/gif/providers.js';
 import { replyPreviewBody, type ReplyVersion } from '#lib/features/room/messages/reply-preview.js';
 import { isMediaCaptionContent } from '#lib/features/room/messages/media-caption.js';
-import { previewableLinks, previewWhitelistEntry } from '#lib/features/room/media/link-preview.js';
+import {
+  outgoingPreviewableLinks,
+  previewWhitelistEntry,
+} from '#lib/features/room/media/link-preview.js';
 import {
   previewSources,
   resolveUrlPreview,
@@ -57,9 +65,11 @@ import type { RoomTimeline, TimelineSnapshot } from '#lib/rooms/timeline.svelte.
 import { stateEventText } from '#lib/features/room/timeline/state-event-text.js';
 import { isMessageRow } from '#lib/features/room/timeline/timeline-format.js';
 import { preferences } from '#lib/settings/preferences.svelte.js';
+import { TimeoutError, withTimeout } from '#lib/timeout.js';
 import { toasts } from '#lib/ui/toasts.svelte.js';
 
 const NO_MENTIONS: OutgoingMentions = { user_ids: [], room: false };
+const SEND_PREVIEW_WAIT_MS = 1_500;
 
 export type ConversationSendResult = { kind: 'gifSearch'; query: string };
 
@@ -89,6 +99,8 @@ export type ConversationDeps = {
   afterSend?: (roomId: string) => void;
   threadRoot?: string | null;
   canRedactOwn?: () => boolean;
+  /** Messages shown from outside the timeline, such as forum posts older than what it has loaded. */
+  findItem?: (eventId: string) => TimelineItemView | undefined;
 };
 
 function failed(action: string): (error: unknown) => void {
@@ -96,6 +108,8 @@ function failed(action: string): (error: unknown) => void {
     console.warn(`[sable room] ${action} failed`, error);
   };
 }
+
+const ENCRYPTION_PREPARATION_INTERVAL_MS = 60_000;
 
 export class Conversation {
   #context = $state<ComposerContext | null>(null);
@@ -115,6 +129,7 @@ export class Conversation {
   readonly #publicRoom: () => boolean;
   readonly #threadRoot: string | null;
   readonly #canRedactOwn: () => boolean;
+  readonly #findItem: (eventId: string) => TimelineItemView | undefined;
   readonly #beforeSend: () => Promise<void>;
   readonly #afterSend: (roomId: string) => void;
   /* eslint-disable-next-line svelte/prefer-svelte-reactivity */
@@ -144,6 +159,7 @@ export class Conversation {
     afterSend = () => {},
     threadRoot = null,
     canRedactOwn = () => true,
+    findItem = () => undefined,
   }: ConversationDeps) {
     this.#core = core;
     this.#personas = personas;
@@ -155,9 +171,10 @@ export class Conversation {
     this.#publicRoom = publicRoom ?? (() => false);
     this.#threadRoot = threadRoot;
     this.#canRedactOwn = canRedactOwn;
+    this.#findItem = findItem;
     this.#beforeSend = beforeSend;
     this.#afterSend = afterSend;
-    this.restored = readReply(this.#replyKey(), this.#accountId()) ?? null;
+    this.restored = this.#savedContext();
     this.#context = this.restored;
   }
 
@@ -166,7 +183,7 @@ export class Conversation {
   }
 
   followRoom(): void {
-    this.#context = readReply(this.#replyKey(), this.#accountId()) ?? null;
+    this.#context = this.#savedContext();
     this.forumTitle = '';
     this.dismissedPreviews = [];
   }
@@ -174,6 +191,14 @@ export class Conversation {
   set context(value: ComposerContext | null) {
     this.#context = value;
     writeReply(this.#replyKey(), value?.kind === 'reply' ? value : null, this.#accountId());
+    if (value?.kind !== 'edit' && value?.kind !== 'schedule') {
+      writeEdit(this.#replyKey(), null, this.#accountId());
+    }
+  }
+
+  #savedContext(): ComposerContext | null {
+    const key = this.#replyKey();
+    return readEdit(key, this.#accountId())?.context ?? readReply(key, this.#accountId()) ?? null;
   }
 
   #replyKey(): string {
@@ -188,22 +213,40 @@ export class Conversation {
     return this.#threadRoot;
   }
 
+  readonly loadLinkPreview = async (url: string): Promise<UrlPreviewView | null> => {
+    const preview = await resolveUrlPreview(
+      this.#core.rpc.messages,
+      url,
+      previewSources(this.#encrypted()),
+      usesTunnel(this.#encrypted(), this.#publicRoom())
+    );
+    if (preview !== null) {
+      void this.#core.rpc.messages
+        .preparePreviewImages({ room_id: this.#roomId(), previews: [preview] })
+        .catch((error: unknown) => {
+          console.debug('[sable composer] preview images not prepared', error);
+        });
+    }
+    return preview;
+  };
+
   async #bundledLinkPreviews(
     html: string | null,
     body: string,
     dismissed: readonly string[]
   ): Promise<{ previews: UrlPreviewView[]; suppressed: boolean }> {
-    const sources = previewSources(this.#encrypted());
-    const tunnel = usesTunnel(this.#encrypted(), this.#publicRoom());
-    if (!html) return { previews: [], suppressed: false };
-    const links = previewableLinks(html, body).filter((url) => body.includes(url));
+    const links = outgoingPreviewableLinks(html, body).filter((url) => body.includes(url));
     const wanted = links.filter((url) => !dismissed.includes(url));
     const previews = await Promise.all(
-      wanted.map(
-        async (url) =>
-          (await resolveUrlPreview(this.#core.rpc.messages, url, sources, tunnel)) ??
-          previewWhitelistEntry(url)
-      )
+      wanted.map(async (url) => {
+        const preview = await withTimeout(this.loadLinkPreview(url), SEND_PREVIEW_WAIT_MS).catch(
+          (error: unknown) => {
+            if (error instanceof TimeoutError) return null;
+            throw error;
+          }
+        );
+        return preview ?? previewWhitelistEntry(url);
+      })
     );
     return {
       previews,
@@ -227,12 +270,7 @@ export class Conversation {
     if (body === '' && !(pending?.kind === 'edit' && pending.mediaCaption)) return;
 
     if (pending?.kind === 'edit') {
-      const edited = this.#timeline.items.find(
-        (entry) =>
-          entry.id === pending.timelineItemId ||
-          entry.event_id === pending.eventId ||
-          entry.transaction_id === pending.eventId
-      );
+      const edited = this.#editTarget(pending.eventId, pending.timelineItemId);
       const unchanged =
         body === pending.body &&
         (formatted === null || formatted === pending.html) &&
@@ -279,6 +317,7 @@ export class Conversation {
       formatted,
       developerTools: preferences.developerTools,
       rpc: this.#core.rpc,
+      personas: this.#personas,
       e2eePolicy: () => this.#core.e2eePolicy(),
       persona: () => this.#personaFor(targetRoomId, '', null).persona,
     });
@@ -293,7 +332,7 @@ export class Conversation {
     }
     if (outcome.kind === 'bugReport') {
       this.context = null;
-      void goto(resolve('bugreport'));
+      void reportProblem();
       return;
     }
     if (outcome.kind === 'knock') {
@@ -509,7 +548,14 @@ export class Conversation {
     if (delayMs <= 0) return;
 
     const replacing = this.context?.kind === 'schedule' ? this.context : null;
-    await this.#scheduleNew(targetRoomId, body, formatted, delayMs);
+    const outgoing = this.#personaFor(targetRoomId, body, formatted);
+    await this.#core.rpc.messages.schedule({
+      room_id: targetRoomId,
+      body: outgoing.body,
+      formatted: outgoing.formatted,
+      persona: $state.snapshot(outgoing.persona),
+      delay_ms: delayMs,
+    });
     if (replacing === null) {
       this.scheduledRevision += 1;
       return;
@@ -525,22 +571,6 @@ export class Conversation {
     }
   };
 
-  async #scheduleNew(
-    targetRoomId: string,
-    body: string,
-    formatted: string | null,
-    delayMs: number
-  ): Promise<void> {
-    const outgoing = this.#personaFor(targetRoomId, body, formatted);
-    await this.#core.rpc.messages.schedule({
-      room_id: targetRoomId,
-      body: outgoing.body,
-      formatted: outgoing.formatted,
-      persona: $state.snapshot(outgoing.persona),
-      delay_ms: delayMs,
-    });
-  }
-
   readonly editScheduled = (
     id: string,
     body: string,
@@ -551,9 +581,24 @@ export class Conversation {
   };
 
   readonly setTyping = async (targetRoomId: string, typing: boolean): Promise<void> => {
-    if (!preferences.sendTypingNotifications || !targetRoomId.startsWith('!')) return;
+    if (!targetRoomId.startsWith('!')) return;
+    if (typing) this.#prepareToEncrypt(targetRoomId);
+    if (!preferences.sendTypingNotifications) return;
     await this.#core.rpc.messages.setTyping({ room_id: targetRoomId, typing });
   };
+
+  /* eslint-disable-next-line svelte/prefer-svelte-reactivity */
+  readonly #preparedAt = new Map<string, number>();
+
+  #prepareToEncrypt(roomId: string): void {
+    const now = Date.now();
+    if (now - (this.#preparedAt.get(roomId) ?? -Infinity) < ENCRYPTION_PREPARATION_INTERVAL_MS)
+      return;
+    this.#preparedAt.set(roomId, now);
+    this.#core.rpc.messages.prepareToEncrypt({ room_id: roomId }).catch((error: unknown) => {
+      console.debug('[sable composer] preparing encryption failed', error);
+    });
+  }
 
   // The four actions below act on one already-sent message or poll, which
   // in a merged view lives in a specific child room. Each resolves that room
@@ -586,8 +631,15 @@ export class Conversation {
     key: string,
     sourcePack: ImageSourcePackView | null = null
   ): void => {
-    void this.#toggleReaction(eventId, key, sourcePack).catch(failed('reaction'));
+    void this.react(eventId, key, sourcePack).catch(failed('reaction'));
   };
+
+  /** Like `toggleReaction`, for a caller that reports the failure or acts once it is sent. */
+  readonly react = (
+    eventId: string,
+    key: string,
+    sourcePack: ImageSourcePackView | null = null
+  ): Promise<void> => this.#toggleReaction(eventId, key, sourcePack);
 
   readonly quickReact = async (
     targetRoomId: string,
@@ -709,9 +761,7 @@ export class Conversation {
     html: string | null = null,
     mediaCaption = false
   ): void => {
-    const item = this.#timeline.items.find(
-      (entry) => entry.event_id === eventId || entry.transaction_id === eventId
-    );
+    const item = this.#editTarget(eventId);
     this.forumTitle = item?.forum_title ?? '';
     this.context = {
       kind: 'edit',
@@ -723,6 +773,17 @@ export class Conversation {
       persona: item?.per_message_profile ?? null,
     };
   };
+
+  #editTarget(eventId: string, timelineItemId?: string): TimelineItemView | undefined {
+    return (
+      this.#timeline.items.find(
+        (entry) =>
+          entry.id === timelineItemId ||
+          entry.event_id === eventId ||
+          entry.transaction_id === eventId
+      ) ?? this.#findItem(eventId)
+    );
+  }
 
   #editTimelineItem(item: TimelineItemView, itemId: string): boolean {
     if (item.content.kind === 'message') {
@@ -861,14 +922,18 @@ export class Conversation {
       if (!reply || reply.body !== null || reply.fallback !== null) continue;
 
       const eventId = item.event_id;
-      if (eventId === null || this.#requestedDetails.has(eventId)) continue;
+      if (eventId === null) continue;
+      // Each timeline fills in its own rows, so a message shown again elsewhere asks again.
+      const request = `${this.#timeline.subscriptionId ?? ''}:${eventId}`;
+      if (this.#requestedDetails.has(request)) continue;
 
-      this.#requestedDetails.add(eventId);
+      this.#requestedDetails.add(request);
       void this.#core.rpc.timeline
         .fetchEventDetails({
           room_id: this.#roomOf(item),
           event_id: eventId,
           thread_root: this.#threadRoot,
+          subscription: this.#timeline.subscriptionId,
         })
         .catch((error: unknown) => {
           console.debug('[sable room] reply details unavailable', error);

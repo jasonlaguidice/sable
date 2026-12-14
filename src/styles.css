@@ -577,16 +577,23 @@ html {
   --safe-left: var(--safe-area-inset-left);
   --safe-inline-start: var(--safe-left);
   --safe-inline-end: var(--safe-right);
+  --top-bar-inline-end: var(--top-bar-inset-right, 0px);
   --inline-sign: 1;
   --keyboard-overlap: var(--keyboard-height, 0px);
   --edge-inset-top: 0px;
   --edge-inset-bottom: 0px;
+  --edge-inset-inline-end: 0px;
   --sheet-inset-bottom: 0px;
+}
+
+:is(:root, :fullscreen) {
+  filter: var(--app-saturation-filter, none);
 }
 
 :root[dir='rtl'] {
   --safe-inline-start: var(--safe-right);
   --safe-inline-end: var(--safe-left);
+  --top-bar-inline-end: var(--top-bar-inset-left, 0px);
   --inline-sign: -1;
 }
 
@@ -626,9 +633,17 @@ body {
 }
 
 :root[data-client-decorations='desktop'],
-:root[data-client-decorations='mac'] {
+:root[data-client-decorations='mac'],
+:root[data-client-decorations='web'] {
   --titlebar-height: 2rem;
   --safe-top: calc(var(--safe-area-inset-top) + var(--titlebar-height));
+}
+
+:root[data-client-decorations='web'] {
+  --titlebar-height: env(titlebar-area-height, 2rem);
+  --titlebar-top: env(titlebar-area-y, 0px);
+  --titlebar-left: env(titlebar-area-x, 0px);
+  --titlebar-width: env(titlebar-area-width, 100%);
 }
 
 html,
@@ -650,6 +665,7 @@ body {
       inset: 0 0 auto;
       pointer-events: none;
       position: fixed;
+      z-index: var(--layer-chrome);
     }
   }
 }
@@ -947,7 +963,7 @@ a:not([class]):hover {
   }
 
   html:not([data-reduced-motion='on'])
-    .btn:hover:not(:disabled, [aria-disabled='true'], [data-no-button-motion]),
+    .btn:hover:not(:disabled, [aria-disabled='true'], [data-no-button-motion], .icon-button),
   html:not([data-reduced-motion='on'])
     .menu-item:hover:not(:disabled, [data-disabled], [data-no-button-motion]),
   html:not([data-reduced-motion='on'])
@@ -956,7 +972,7 @@ a:not([class]):hover {
   }
 
   html:not([data-reduced-motion='on'])
-    .btn:active:not(:disabled, [aria-disabled='true'], [data-no-button-motion]),
+    .btn:active:not(:disabled, [aria-disabled='true'], [data-no-button-motion], .icon-button),
   html:not([data-reduced-motion='on'])
     .menu-item:active:not(:disabled, [data-disabled], [data-no-button-motion]),
   html:not([data-reduced-motion='on'])
@@ -1009,8 +1025,28 @@ a:not([class]):hover {
   scroll-padding-block: var(--space-500);
 }
 
+[data-scroll-more-x] {
+  --scroll-fade-start: 0px;
+  --scroll-fade-end: 0px;
+  --scroll-fade-direction: to right;
+
+  mask-image: linear-gradient(
+    var(--scroll-fade-direction),
+    transparent,
+    black var(--scroll-fade-start),
+    black calc(100% - var(--scroll-fade-end)),
+    transparent
+  );
+  scroll-padding-inline: var(--space-500);
+}
+
+[data-scroll-more-x]:dir(rtl) {
+  --scroll-fade-direction: to left;
+}
+
 @media (forced-colors: active) {
-  [data-scroll-more] {
+  [data-scroll-more],
+  [data-scroll-more-x] {
     mask-image: none;
   }
 }
@@ -1021,6 +1057,14 @@ a:not([class]):hover {
 
 [data-scroll-more~='bottom'] {
   --scroll-fade-bottom: var(--space-500);
+}
+
+[data-scroll-more-x~='start'] {
+  --scroll-fade-start: var(--space-500);
+}
+
+[data-scroll-more-x~='end'] {
+  --scroll-fade-end: var(--space-500);
 }
 
 @supports not (color: color-mix(in srgb, black, white)) {

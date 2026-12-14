@@ -1,11 +1,13 @@
 import { spawnSync } from 'node:child_process';
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
@@ -33,6 +35,8 @@ Builds the FOSS, per-ABI Android APKs exactly as the release workflow does.
 The version defaults to package.json, the target to aarch64 (also: armv7, i686, x86_64).
 --web-dist takes web assets already built without Sentry instead of building them.
 Requires pnpm, Rust, an Android SDK with the NDK, build-tools and platform pinned in .mise/config.toml, and tar.
+An NDK outside the SDK can be given with ANDROID_NDK_HOME or NDK_HOME; it must be the pinned version.
+CARGO_BUILD_JOBS limits parallel compile jobs, including the bundled OpenSSL's make.
 Installs wasm-bindgen-cli from Cargo.lock and Binaryen from .mise/mise.lock as needed.`);
 }
 
@@ -80,8 +84,10 @@ const ndkVersion = pinned('ANDROID_NDK_VERSION');
 // Gradle installs missing SDK packages itself, which fails on a read-only SDK.
 const androidHome = process.env.ANDROID_HOME;
 if (!androidHome) throw new Error('ANDROID_HOME is not set');
+const ndkEnv = ['ANDROID_NDK_HOME', 'NDK_HOME'].find((name) => process.env[name]);
+const ndkHome = ndkEnv ? resolve(process.env[ndkEnv]) : join(androidHome, 'ndk', ndkVersion);
 const missing = [
-  `ndk;${ndkVersion}`,
+  ...(ndkEnv ? [] : [`ndk;${ndkVersion}`]),
   `build-tools;${pinned('ANDROID_BUILD_TOOLS_VERSION')}`,
   `platforms;${pinned('ANDROID_PLATFORM')}`,
 ].filter((pkg) => !existsSync(join(androidHome, ...pkg.split(';'))));
@@ -90,6 +96,39 @@ if (missing.length) {
     `The Android SDK is missing packages: sdkmanager ${missing.map((pkg) => `"${pkg}"`).join(' ')}`
   );
 }
+const ndkProperties = join(ndkHome, 'source.properties');
+const ndkRevision = existsSync(ndkProperties)
+  ? /^Pkg\.Revision\s*=\s*(\S+)/m.exec(readFileSync(ndkProperties, 'utf8'))?.[1]
+  : undefined;
+if (ndkRevision !== ndkVersion) {
+  throw new Error(
+    `${ndkEnv ? `${ndkEnv}=${ndkHome}` : ndkHome} is NDK ${ndkRevision ?? '(no source.properties)'}, but the build pins ${ndkVersion}. ` +
+      `Point ANDROID_NDK_HOME or NDK_HOME at NDK ${ndkVersion}, or unset them and run sdkmanager "ndk;${ndkVersion}".`
+  );
+}
+
+// The vendored OpenSSL embeds its build directory, compiler path and build time,
+// so these must not depend on where the checkout, NDK or cache live.
+const stableRoot = '/tmp/sable-android-build';
+const stableNdk = join(stableRoot, 'ndk');
+mkdirSync(stableRoot, { recursive: true, mode: 0o700 });
+const stableRootStat = lstatSync(stableRoot);
+if (
+  !stableRootStat.isDirectory() ||
+  stableRootStat.uid !== (process.getuid?.() ?? stableRootStat.uid)
+) {
+  throw new Error(`${stableRoot} must be a directory owned by the current user`);
+}
+rmSync(stableNdk, { force: true });
+symlinkSync(ndkHome, stableNdk, 'junction');
+const sourceDateEpoch =
+  process.env.SOURCE_DATE_EPOCH ?? capture('git', ['log', '-1', '--format=%ct']);
+if (!sourceDateEpoch) throw new Error('Set SOURCE_DATE_EPOCH outside a git checkout');
+
+const ndkHost = { darwin: 'darwin-x86_64', linux: 'linux-x86_64', win32: 'windows-x86_64' }[
+  process.platform
+];
+const ndkBin = join(stableNdk, 'toolchains', 'llvm', 'prebuilt', ndkHost ?? '', 'bin');
 
 const projectRoot = process.cwd();
 const cargoHome = process.env.CARGO_HOME ?? join(homedir(), '.cargo');
@@ -104,6 +143,8 @@ const ciOnly = new Set([
   'SENTRY_PROJECT',
   'CARGO_PROFILE_RELEASE_DEBUG',
   'CARGO_PROFILE_RELEASE_STRIP',
+  // cc would prefix OpenSSL's embedded compiler line with sccache.
+  'RUSTC_WRAPPER',
 ]);
 const env = {
   ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !ciOnly.has(name))),
@@ -112,6 +153,18 @@ const env = {
   SABLE_BUILD_FLAVOR: 'stable',
   VITE_APP_VERSION: version,
   ANDROID_NDK_VERSION: ndkVersion,
+  // Tauri otherwise takes the newest NDK under $ANDROID_HOME/ndk.
+  ANDROID_NDK_HOME: stableNdk,
+  NDK_HOME: stableNdk,
+  SABLE_ANDROID_NDK_PATH: stableNdk,
+  // Tauri sets TARGET_AR but no ranlib, so cc falls back to aarch64-linux-android-ranlib,
+  // which no NDK ships, and the vendored OpenSSL build fails.
+  ...Object.fromEntries(
+    targets.map((target) => [
+      `RANLIB_${rustTargets[target].replaceAll('-', '_')}`,
+      join(ndkBin, 'llvm-ranlib'),
+    ])
+  ),
   RUSTFLAGS: [
     process.env.RUSTFLAGS,
     `--remap-path-prefix=${projectRoot}=/usr/src/sable`,
@@ -155,7 +208,13 @@ try {
       '--',
       '--no-default-features',
     ],
-    { env }
+    {
+      env: {
+        ...env,
+        CARGO_BUILD_BUILD_DIR: join(stableRoot, 'build'),
+        SOURCE_DATE_EPOCH: sourceDateEpoch,
+      },
+    }
   );
 } finally {
   renameSync(disabledGeolocation, geolocation);

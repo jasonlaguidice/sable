@@ -17,6 +17,7 @@ function room(overrides: Partial<RoomListItemView> = {}): RoomListItemView {
     avatar_url: null,
     is_direct: true,
     direct_targets: [],
+    group_members: [],
     join_rule: 'invite',
     tags: [],
     state: 'joined',
@@ -29,7 +30,9 @@ function room(overrides: Partial<RoomListItemView> = {}): RoomListItemView {
     supports_restricted: true,
     supports_knock_restricted: true,
     space_children: [],
+    can_manage_children: false,
     bridge: null,
+    media_previews: null,
     unread: 0,
     notifying: 0,
     highlight: 0,
@@ -37,6 +40,20 @@ function room(overrides: Partial<RoomListItemView> = {}): RoomListItemView {
     latest_event: null,
     ...overrides,
   });
+}
+
+function latest(timestamp: number, eventId: string): RoomListItemView['latest_event'] {
+  return {
+    sender: null,
+    own: false,
+    sender_label: null,
+    kind: 'text',
+    body: '',
+    emotes: [],
+    timestamp,
+    sending: false,
+    event_id: eventId,
+  };
 }
 
 function merge(
@@ -103,11 +120,11 @@ test('open() with auto-follow on resolves the most-recent-activity child', () =>
   const rooms = [
     room({
       room_id: '!a:example.org',
-      latest_event: { sender: null, body: '', timestamp: 10, sending: false, event_id: '$a' },
+      latest_event: latest(10, '$a'),
     }),
     room({
       room_id: '!b:example.org',
-      latest_event: { sender: null, body: '', timestamp: 999, sending: false, event_id: '$b' },
+      latest_event: latest(999, '$b'),
     }),
   ];
   controller.open(merge(), rooms);
@@ -125,7 +142,7 @@ test('open() with auto-follow off is frozen at lastManualTarget regardless of ac
   const rooms = [
     room({
       room_id: '!b:example.org',
-      latest_event: { sender: null, body: '', timestamp: 999, sending: false, event_id: '$b' },
+      latest_event: latest(999, '$b'),
     }),
   ];
   controller.open(merge({ autoFollow: false, lastManualTarget: '!a:example.org' }), rooms);

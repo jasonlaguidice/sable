@@ -9,6 +9,7 @@
   import { leaveDissolvedMerge } from '#lib/rooms/merge-dissolved-route.js';
   import { mergedRooms, mergeIdForChildRoom } from '#lib/rooms/merged-rooms.svelte.js';
   import { mergePath } from '#lib/features/merge/merge-navigation.js';
+  import { THREAD_PARAM, THREAD_ROOM_PARAM } from '#lib/features/merge/merge-thread-link.js';
   import { setNativeOpenConversation } from '#lib/platform/native-notifications.js';
   import { findRoomByPathId, useRoomList } from '#lib/rooms/room-list.svelte.js';
   import { AppLayout } from '#lib/ui/app-layout.svelte.js';
@@ -51,7 +52,14 @@
 
     // A notification tap hands the event id over as page state, which the
     // merged page lands the feed on. Other event links are not carried over.
-    const query = new URLSearchParams({ child });
+    // A thread link addressed to the child keeps its thread: the merge route
+    // reopens it through the thread params, naming the child room as host.
+    const thread = page.url.searchParams.get(THREAD_PARAM);
+    const query = new URLSearchParams(
+      thread !== null && thread !== ''
+        ? { child, [THREAD_PARAM]: thread, [THREAD_ROOM_PARAM]: child }
+        : { child }
+    );
     const notified = page.state.notified;
     // Sibling state (a drawer or an open overlay) belongs to the child room's
     // own route, so only the event id travels to the merge.
@@ -89,7 +97,7 @@
 {:else if hiddenChildMergeId}
   <!-- Redirect to render nothing rather than flashing the hidden child
        content first. -->
-{:else if room || roomList.settled || !page.url.searchParams.has('event')}
+{:else if room || roomList.ready || (!page.url.searchParams.has('event') && !page.url.searchParams.has('thread'))}
   {#if !roomTimeline && room?.room_kind === 'forum'}
     <ForumPage {roomId} />
   {:else if !roomTimeline && room?.room_kind === 'calendar'}

@@ -14,6 +14,7 @@
     ImageSourcePackView,
     PackImageView,
     PersonaView,
+    UrlPreviewView,
   } from '#src/generated/protocol';
   import type { Node as ProseMirrorNode } from 'prosemirror-model';
   import { onDestroy, tick, untrack, type Snippet } from 'svelte';
@@ -26,17 +27,19 @@
   import type { ReplyDirection } from '#lib/features/room/timeline/timeline-format.js';
   import DeleteMessageDialog from '#lib/features/room/messages/DeleteMessageDialog.svelte';
   import { previewSources } from '#lib/features/room/media/link-preview-cache.js';
-  import { previewableLinks } from '#lib/features/room/media/link-preview.js';
+  import { outgoingPreviewableLinks } from '#lib/features/room/media/link-preview.js';
   import { i18n } from '#lib/i18n.js';
   import { serverNameOf } from '#lib/matrix-id.js';
   import { isPackChange } from '#lib/emoji/load-packs.js';
-  import { capturesFromCamera, pickFiles } from '#lib/platform/files.js';
+  import { capturesFromCamera, pickFiles, withResolvedMime } from '#lib/platform/files.js';
   import { isAndroid } from '#lib/platform/os.js';
   import { usePersonaStore } from '#lib/personas/personas.svelte.js';
   import { outgoingPersona } from '#lib/personas/outgoing-persona.js';
   import { personaSpaces } from './persona-spaces.js';
-  import { useRoomList } from '#lib/rooms/room-list.svelte.js';
-  import { enterInsertsNewline } from '#lib/settings/enter-key.svelte.js';
+  import { findRoomByPathId, useRoomList } from '#lib/rooms/room-list.svelte.js';
+  import { pendingReport } from '#lib/features/feedback/report-problem.svelte.js';
+  import { matrixLinkHost } from '#lib/rooms/matrix-link.js';
+  import { enterInsertsNewline, touchEnterSends } from '#lib/settings/enter-key.svelte.js';
   import { preferences, setPreference } from '#lib/settings/preferences.svelte.js';
   import { SETTINGS_DEVICES_SECTION } from '#lib/settings/registry.js';
   import { showSettingsOver } from '#lib/features/settings/settings-navigation.js';
@@ -52,7 +55,8 @@
   import ComposerOffer, { type OfferChoice } from './ComposerOffer.svelte';
   import { OFFER_RULES } from './editor/offer-rules';
   import type { ComposerOffer as Offer } from './editor/offers';
-  import type { GifResult } from '#lib/gif/providers.js';
+  import { gifSearchAvailable, type GifResult } from '#lib/gif/providers.js';
+  import { runtimeConfig, type RuntimeConfig } from '#lib/config/runtime-config.js';
   import ComposerBoard from './ComposerBoard.svelte';
   import ComposerContextBanner from './ComposerContextBanner.svelte';
   import ComposerLinkPreviews from './ComposerLinkPreviews.svelte';
@@ -60,6 +64,7 @@
   import ComposerDoor from './ComposerDoor.svelte';
   import ComposerDropZone from './ComposerDropZone.svelte';
   import ComposerField from './ComposerField.svelte';
+  import ComposerNewlineButton from './ComposerNewlineButton.svelte';
   import ComposerSendButton from './ComposerSendButton.svelte';
   import PersonaPicker from './PersonaPicker.svelte';
   import PollComposer from './PollComposer.svelte';
@@ -71,11 +76,12 @@
   import ComposerSpoilerDialog from './ComposerSpoilerDialog.svelte';
   import LocationComposer from './LocationComposer.svelte';
   import ScheduleComposer from './ScheduleComposer.svelte';
-  import type { AutocompleteQuery, Suggestion } from './autocomplete';
+  import type { AutocompleteQuery, AutocompleteSigil, Suggestion } from './autocomplete';
   import { formattedForEditing, type ComposerContext } from '#lib/composer/composer-context.js';
   import {
     readBotCommand,
     readDraft,
+    readEdit,
     writeBotCommand,
     writeDraft,
     type BotCommandDraft,
@@ -127,6 +133,7 @@
     draftsFromText,
     matchBotCommand,
     prefillDrafts,
+    type ArgumentDrafts,
     type BotCommand,
     type BotCommandInvocation,
   } from './bot-commands';
@@ -197,6 +204,7 @@
     encrypted?: boolean | null;
     dismissedPreviews?: readonly string[];
     onDismissPreview?: (url: string) => void;
+    loadLinkPreview?: (url: string) => Promise<UrlPreviewView | null>;
     /** What the next send relates to: a message being replied to, or edited. */
     context?: ComposerContext | null;
     restoredContext?: ComposerContext | null;
@@ -237,6 +245,7 @@
     encrypted = null,
     dismissedPreviews = [],
     onDismissPreview,
+    loadLinkPreview,
     context = null,
     restoredContext = null,
     onCancelContext,
@@ -276,12 +285,13 @@
   };
 
   let prefilledFor: string | null = null;
+  let editing: ComposerContext | null = null;
   let nextStagedId = 0;
   let prefilledDoc: ProseMirrorNode | undefined;
   const sources = new ComposerSources(core, {
     roomId: () => roomId,
     roomMembers: () => roomMembers,
-    botCommandsEnabled: () => onSendBotCommand !== undefined,
+    botCommandsEnabled: () => onSendBotCommand !== undefined && preferences.botCommands,
   });
   const typing = new TypingNotifier(
     () => roomId,
@@ -308,6 +318,23 @@
     );
   }
 
+  let gifConfig = $state.raw<RuntimeConfig | null>(null);
+  $effect(() => {
+    let cancelled = false;
+    void runtimeConfig().then((loaded) => {
+      if (!cancelled) gifConfig = loaded;
+    });
+    return () => {
+      cancelled = true;
+    };
+  });
+  let canSearchGifs = $derived(
+    onSendGif !== undefined &&
+      gifConfig !== null &&
+      gifConfig.embeds.serviceUrl !== null &&
+      gifSearchAvailable(gifConfig.gifs, preferences.gifProvider, preferences.reuploadGifs)
+  );
+
   let staged = $state.raw<StagedFile[]>([]);
   let inFlight = $state(0);
   let error = $state<string | null>(null);
@@ -328,8 +355,7 @@
   let multiline = $state(false);
   let pointerHidden = $state(false);
   const shortLayout = $derived(
-    !expanded &&
-      (compactHeight || (composerShort && (!multiline || preferences.alwaysInlineEditor)))
+    compactHeight || (!expanded && composerShort && (!multiline || preferences.alwaysInlineEditor))
   );
   let layoutFrame: number | undefined;
   let empty = $state(true);
@@ -338,6 +364,7 @@
   let activeFormats = $state.raw<FormatAction[]>([]);
   let activeColors = $state.raw<ActiveColors>({ fg: null, bg: null });
   let formattingOpen = $derived(preferences.formattingToolbar);
+  let formattingClosing = $state(false);
   let richText = $derived(preferences.richTextComposer);
   let richSend = $derived(richText && !sourceMode);
   let configuredRich = preferences.richTextComposer;
@@ -400,9 +427,21 @@
       context?.kind !== 'edit' &&
       !editingScheduled
   );
-  let panelOpen = $derived(
-    query !== null && dismissedAt !== query.start && (query.sigil !== '+:' || quickReactEnabled)
+  let adminRoom = $derived(
+    preferences.botCommands ? adminScope(roomId, roomList.rooms, core.session?.user_id) : null
   );
+  let admin = $derived(sources.continuwuity ? adminRoom : null);
+  let sigils = $derived(
+    new Set<AutocompleteSigil>([
+      '@',
+      '#',
+      ':',
+      ...(quickReactEnabled ? (['+:'] as const) : []),
+      ...(admin !== null ? (['!'] as const) : []),
+      ...(context?.kind !== 'edit' && !editingScheduled ? (['/'] as const) : []),
+    ])
+  );
+  let panelOpen = $derived(query !== null && dismissedAt !== query.start);
   const offerKeyOf = (current: Offer) =>
     `${current.rule.id}:${String(current.from)}:${current.text}`;
   let offerOpen = $derived(
@@ -428,9 +467,11 @@
         ]
       : []
   );
-  let admin = $derived(adminScope(roomId, roomList.rooms, core.session?.user_id));
   let botCommandsEnabled = $derived(
-    onSendBotCommand !== undefined && context?.kind !== 'edit' && !editingScheduled
+    onSendBotCommand !== undefined &&
+      preferences.botCommands &&
+      context?.kind !== 'edit' &&
+      !editingScheduled
   );
   let offeredBotCommands = $derived(botCommandsEnabled ? sources.botCommands : []);
   let serverBot = $derived(
@@ -481,6 +522,10 @@
       if (query?.sigil === ':' || query?.sigil === '+:') void sources.loadEmotes();
     })
   );
+
+  $effect(() => {
+    if (adminRoom) void sources.loadServerSoftware();
+  });
 
   $effect(() => {
     if (query?.sigil === '!' && admin && !sources.adminCommands) void sources.loadAdminCatalog();
@@ -553,6 +598,7 @@
         void sources.loadBotCommands();
       }
     },
+    sigils: () => sigils,
     onNavigate: navigate,
     onFiles: stage,
     onLinkRequest: () => {
@@ -564,6 +610,10 @@
     onSourceToggle: (source: boolean) => {
       sourceMode = source;
     },
+  });
+
+  $effect(() => {
+    editor.syncSigils();
   });
 
   $effect(() => {
@@ -614,6 +664,7 @@
   const draft = new DraftSync({
     editor,
     files: () => ({ staged, nextStagedId }),
+    editing: () => editing,
     setFiles: (files) => {
       staged = files.staged;
       nextStagedId = files.nextStagedId;
@@ -650,6 +701,7 @@
   });
 
   $effect(() => {
+    editing = context?.kind === 'edit' || context?.kind === 'schedule' ? context : null;
     if (
       (context?.kind === 'edit' || context?.kind === 'schedule') &&
       prefilledFor !== context.eventId
@@ -661,9 +713,14 @@
       else if (richText) editor.setHtml(formatted);
       else editor.setDoc(plainEditDoc(context.body, formatted));
       prefilledDoc = editor.doc();
+      const saved = untrack(() => readEdit(draftKey(), core.session?.account_id ?? ''));
+      if (saved?.doc && saved.context.eventId === context.eventId) {
+        editor.setDoc(composerSchema.nodeFromJSON(saved.doc));
+      }
     } else if (context === null) {
       const wasEditing = prefilledFor !== null;
       prefilledFor = null;
+      editing = null;
       prefilledDoc = undefined;
       if (draft.preEdit) {
         editor.setDoc(draft.preEdit);
@@ -692,12 +749,43 @@
     writeBotCommand(draftKey(), command, core.session?.account_id ?? '');
   }
 
-  function openBotCommand(command: BotCommand, args: string, prefix: string): void {
-    const drafts = $state(draftsFromText(command, args));
+  function openBotCommand(
+    command: BotCommand,
+    args: string,
+    prefix: string,
+    filled: ArgumentDrafts = {}
+  ): void {
+    const drafts = $state({ ...draftsFromText(command, args), ...filled });
     storeBotCommand({ command, drafts, prefix });
     void prefillDrafts(command, drafts, serverNameOf(core.session?.user_id ?? ''));
     error = null;
     void sources.loadMembers();
+  }
+
+  let pickedBotCommand: { key: string; command: BotCommand } | null = null;
+
+  $effect(() => {
+    const report = pendingReport.current;
+    if (!report || threadRoot !== null) return;
+    if (findRoomByPathId(roomList.rooms, report.room)?.room_id !== roomId) return;
+    pendingReport.current = null;
+    untrack(() => void openReport(report.description));
+  });
+
+  async function openReport(description: string): Promise<void> {
+    const target = roomId;
+    await sources.loadBotCommands();
+    if (roomId !== target) return;
+    const command = slashBotCommands.find((entry) => entry.command === 'issue');
+    const field = command?.parameters.find(
+      (parameter) => parameter.key === 'description' || parameter.key === 'body'
+    );
+    if (command && field) {
+      openBotCommand(command, '', '/', { [field.key]: description });
+    } else {
+      editor.setLines(`/issue \n${description}`);
+      editor.focus();
+    }
   }
 
   function closeBotCommand(): void {
@@ -738,7 +826,7 @@
     if (!doc) return null;
     const text = commandTextOf(doc).trim();
     if (admin && text.startsWith(adminPrefix)) return text;
-    return parseSlash(text).kind === 'unknown' ? text : null;
+    return parseSlash(text, null, matrixLinkHost()).kind === 'unknown' ? text : null;
   }
 
   async function typedBotCommand(text: string): Promise<boolean> {
@@ -746,11 +834,17 @@
     const targetRoomId = roomId;
     await Promise.all([sources.loadBotCommands(), admin ? sources.loadAdminCatalog() : undefined]);
     if (roomId !== targetRoomId || (doc && !editor.doc()?.eq(doc))) return true;
+    const picked = pickedBotCommand?.key === draftKey() ? pickedBotCommand.command : undefined;
     const typed = text.startsWith('/')
-      ? { line: text.slice(1), prefix: '/', commands: slashBotCommands }
+      ? {
+          line: text.slice(1),
+          prefix: '/',
+          commands: picked ? [picked, ...slashBotCommands] : slashBotCommands,
+        }
       : { line: text.slice(adminPrefix.length), prefix: adminPrefix, commands: serverCommands };
     const matched = matchBotCommand(typed.line, typed.commands);
     if (!matched) return false;
+    pickedBotCommand = null;
 
     const targetKey = draftKey();
     const accountId = core.session?.account_id ?? '';
@@ -770,7 +864,7 @@
       return true;
     }
     const drafts = draftsFromText(matched.command, matched.args);
-    const result = buildInvocation(matched.command, drafts, typed.prefix);
+    const result = buildInvocation(matched.command, drafts, typed.prefix, matrixLinkHost());
     if (result.kind === 'built') {
       if (!(await sendBotCommand(matched.command, result.body, result.invocation))) {
         restore();
@@ -821,7 +915,7 @@
     draftLinksTimeout = setTimeout(() => {
       const doc = editor.doc();
       const message = doc ? (richSend ? serializeComposer(doc) : serializePlain(doc)) : null;
-      draftLinks = message?.formatted ? previewableLinks(message.formatted, message.body) : [];
+      draftLinks = message ? outgoingPreviewableLinks(message.formatted, message.body) : [];
     }, 300);
   }
 
@@ -916,6 +1010,7 @@
     inFlight += 1;
     error = null;
     editor.clear();
+    draftLinks = [];
     expanded = false;
     sourceMode = editor.leaveSource();
     staged = [];
@@ -985,7 +1080,9 @@
               message.imageSourcePacks
             )
           : await onSend(target, message.body, message.formatted, message.mentions);
-        if (isGifSearchAction(action)) {
+        if (isGifSearchAction(action) && !canSearchGifs) {
+          error = i18n.t('composer.gifSearchUnavailable');
+        } else if (isGifSearchAction(action)) {
           boardTab = 'gif';
           boardQuery = action.query;
           boardOpen = true;
@@ -1175,7 +1272,12 @@
       }
 
       error = null;
-      staged = stageFiles(staged, files, () => nextStagedId++, preferences.imageMetadata);
+      staged = stageFiles(
+        staged,
+        files.map(withResolvedMime),
+        () => nextStagedId++,
+        preferences.imageMetadata
+      );
       if (desktop) editor.focus();
     } catch (cause) {
       if (current()) {
@@ -1224,11 +1326,13 @@
     input.value = '';
   }
 
-  /** The servers cost a round trip, so the mention is inserted without them. */
+  /** The servers cost a round trip. Only joined rooms are offered by id, so ours can stand in. */
   async function attachVia(address: string): Promise<void> {
     if (!address.startsWith('!')) return;
+    const own = serverNameOf(core.session?.user_id ?? '');
+    editor.attachVia(address, [own]);
     try {
-      editor.attachVia(address, await core.rpc.rooms.viaServers({ room_id: address }));
+      editor.attachVia(address, await core.rpc.rooms.viaServers({ room_id: address }), own);
     } catch (error) {
       console.debug('[sable composer] via servers unavailable', error);
     }
@@ -1253,6 +1357,7 @@
       openBotCommand(slashBot, args, '/');
       return;
     }
+    if (slashBot) pickedBotCommand = { key: draftKey(), command: slashBot };
     const serverCommand =
       current.sigil === '!'
         ? serverCommands.find((command) => `${adminPrefix}${command.command}` === suggestion.id)
@@ -1308,7 +1413,7 @@
     for (const [id, tab] of boardShortcuts) {
       const binding = bindingFor(id);
       if (!binding || !matchesBinding(binding, event, isMacPlatform())) continue;
-      if (tab === 'gif' && !onSendGif) return false;
+      if (tab === 'gif' && !canSearchGifs) return false;
 
       event.preventDefault();
       if (boardOpen && boardTab === tab) boardOpen = false;
@@ -1511,7 +1616,7 @@
           {/key}
         {/if}
         {#if onDismissPreview && context?.kind !== 'edit' && shownLinks.length > 0}
-          <ComposerLinkPreviews urls={shownLinks} onDismiss={onDismissPreview} />
+          <ComposerLinkPreviews urls={shownLinks} onDismiss={onDismissPreview} {loadLinkPreview} />
         {/if}
         {#if error}
           <ComposerError
@@ -1563,7 +1668,10 @@
         {/if}
         <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
         <form
-          class={['composer-row', { short: shortLayout, 'formatting-open': formattingOpen }]}
+          class={[
+            'composer-row',
+            { short: shortLayout, 'formatting-open': formattingOpen || formattingClosing },
+          ]}
           hidden={activeBotCommand !== null}
           bind:this={rowEl}
           onmousedown={focusFromRow}
@@ -1650,6 +1758,12 @@
               <div
                 class="composer-formatting"
                 transition:slide={{ duration: motionMs(MOTION_MS.quick), easing: cubicOut }}
+                onoutrostart={() => {
+                  formattingClosing = true;
+                }}
+                onoutroend={() => {
+                  formattingClosing = false;
+                }}
               >
                 <ComposerFormatting
                   active={activeFormats}
@@ -1696,6 +1810,13 @@
               />
               {#if showVoice}
                 <ComposerVoiceButton onStart={startRecording} />
+              {/if}
+              {#if touchEnterSends()}
+                <ComposerNewlineButton
+                  onNewline={() => {
+                    editor.newline();
+                  }}
+                />
               {/if}
               {#if targetPicker}
                 {@render targetPicker()}

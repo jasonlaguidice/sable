@@ -1,4 +1,4 @@
-import type { UpdateChannel, WebRtcIpPolicy } from '#lib/settings/definitions.js';
+import type { InputMode, WebRtcIpPolicy } from '#lib/settings/definitions.js';
 import type {
   PickedFile,
   PickFilesRequest,
@@ -9,6 +9,7 @@ import type { ScreenAudioChoice } from './screen-audio-stream';
 import type { ScreenAudioListing } from './screen-audio-types';
 import type { DesktopWindowSettings, DesktopWindowState } from './window-decorations';
 import type { DesktopCallShortcut, DesktopCallShortcutEvent } from './call-shortcut-types';
+import type { NativeTimeFormat } from './time-format-types';
 
 export interface ElectronSettings {
   hardwareAcceleration: boolean;
@@ -16,7 +17,7 @@ export interface ElectronSettings {
   hardwareVideoDecode: boolean;
   smoothScrolling: boolean;
   webRtcIpPolicy: WebRtcIpPolicy;
-  updateChannel: UpdateChannel;
+  inputMode: InputMode;
   launchAtLogin: boolean;
   startMinimized: boolean;
 }
@@ -29,6 +30,7 @@ export interface ScreenShareCandidate {
 
 export interface ElectronBridge {
   platform: string;
+  systemVersion?: string;
   screenAudioAvailable: boolean;
   autostartAvailable: boolean;
   setCallShortcuts(bindings: DesktopCallShortcut[]): Promise<void>;
@@ -38,6 +40,8 @@ export interface ElectronBridge {
   clearWebCaches(): Promise<void>;
   dataDir(): Promise<string | null>;
   gpuVideoStatus(): Promise<{ encode: string; decode: string } | null>;
+  systemTimeFormat(): Promise<NativeTimeFormat>;
+  onSystemTimeFormatChanged(callback: () => void): () => void;
   applyWindowSettings(settings: DesktopWindowSettings): Promise<DesktopWindowState | null>;
   minimizeWindow(): void;
   showWindow(): void;

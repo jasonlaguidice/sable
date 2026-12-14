@@ -8,8 +8,14 @@ import type { RoomListItemView } from '#src/generated/protocol';
 
 import type { CoreClient } from '#lib/core/client.svelte.js';
 
+import { mentionUri } from '#lib/model/model.js';
 import { splitVia } from '#lib/rooms/join-address.js';
-import { matrixLinkAction, matrixLinkParameters, parseMatrixLink } from '#lib/rooms/matrix-link.js';
+import {
+  matrixLinkAction,
+  matrixLinkHost,
+  matrixLinkParameters,
+  parseMatrixLink,
+} from '#lib/rooms/matrix-link.js';
 
 import { findRoomByPathId, roomPathParam, roomPathParamFromId } from './room-list.svelte';
 
@@ -109,9 +115,32 @@ export function roomSectionPath(
   return search === '' ? base : `${base}?${search}`;
 }
 
-/** An alias resolves through its own domain; only a room id needs routing help. */
-export function viaFor(address: string, via: readonly string[]): string[] {
-  return address.startsWith('#') ? [] : [...via];
+export function jumpRoomPath(
+  rooms: readonly RoomListItemView[],
+  roomIdOrAlias: string,
+  fromHome: boolean,
+  eventId?: string | null,
+  via: readonly string[] = []
+): string {
+  const room = findRoomByPathId(rooms, roomIdOrAlias);
+  if (fromHome && room && room.room_kind !== 'space') {
+    const base = resolve('/(app)/home/[roomId]', { roomId: roomPathParam(room, rooms) });
+    return eventId ? `${base}?${new URLSearchParams({ event: eventId })}` : base;
+  }
+  return roomSectionPath(rooms, roomIdOrAlias, eventId, via);
+}
+
+const MAX_SERVERS = 3;
+
+/** At least one server, as a room id cannot be reached without one. */
+export type Route = readonly [string, ...string[]];
+
+/** An alias resolves through its own domain; only a room id needs a route. */
+export type LinkTarget = { alias: string } | { roomId: string; via: Route };
+
+export function toRoute(servers: readonly string[]): Route | null {
+  const [first, ...rest] = [...new Set(servers)].slice(0, MAX_SERVERS);
+  return first ? [first, ...rest] : null;
 }
 
 /** Homeservers drop themselves from `via`, so a list naming only ours routes nowhere. */
@@ -125,45 +154,60 @@ export async function joinVia(
   return [...via, ...(await core.rpc.rooms.viaServers({ room_id: parentId }))];
 }
 
-/** Room ids need `via` to be routable; aliases resolve on their own. */
-export function matrixToUrl(
-  address: string,
-  via: readonly string[],
-  eventId?: string | null
-): string {
+export function matrixToUrl(target: LinkTarget, eventId?: string | null): string {
+  const [address, via] = 'alias' in target ? [target.alias, []] : [target.roomId, target.via];
   const path = eventId
     ? `${encodeURIComponent(address)}/${encodeURIComponent(eventId)}`
     : encodeURIComponent(address);
 
   // The query belongs inside the fragment, so it cannot be built with `URL`.
-  const query = new URLSearchParams(
-    viaFor(address, via).map((server) => ['via', server])
-  ).toString();
-  return `https://link.sable.moe/#/${path}${query === '' ? '' : `?${query}`}`;
+  const query = new URLSearchParams(via.map((server) => ['via', server])).toString();
+  return `https://${matrixLinkHost()}/#/${path}${query === '' ? '' : `?${query}`}`;
 }
 
-export function matrixEventUri(roomId: string, eventId: string, via: readonly string[]): string {
+export function matrixEventUri(roomId: string, eventId: string, via: Route): string {
   const query = new URLSearchParams(via.map((server) => ['via', server])).toString();
   const path = `roomid/${encodeURIComponent(roomId.slice(1))}/e/${encodeURIComponent(eventId.slice(1))}`;
-  return `matrix:${path}${query === '' ? '' : `?${query}`}`;
+  return `matrix:${path}?${query}`;
+}
+
+export type PermalinkFormat = 'matrix' | 'external';
+
+function linkTo(
+  target: LinkTarget,
+  eventId: string | null | undefined,
+  format: PermalinkFormat
+): string | undefined {
+  if (format === 'external') return matrixToUrl(target, eventId);
+  if ('alias' in target) return mentionUri(target.alias, []);
+  if (eventId) return matrixEventUri(target.roomId, eventId, target.via);
+  return mentionUri(target.roomId, target.via);
 }
 
 export async function copyRoomLink(
-  core: Pick<CoreClient, 'rpc'>,
+  core: Pick<CoreClient, 'rpc' | 'session'>,
   room: Pick<RoomListItemView, 'room_id' | 'canonical_alias'>,
   eventId?: string | null,
-  format: 'matrix' | 'external' = 'external'
+  format: PermalinkFormat = 'external',
+  hierarchy?: { via: readonly string[]; parentId: string | null }
 ): Promise<boolean> {
   try {
-    const via =
-      room.canonical_alias && !eventId
-        ? []
-        : await core.rpc.rooms.viaServers({ room_id: room.room_id });
-    await copyText(
-      eventId && format === 'matrix'
-        ? matrixEventUri(room.room_id, eventId, via)
-        : matrixToUrl(eventId ? room.room_id : (room.canonical_alias ?? room.room_id), via, eventId)
-    );
+    const alias = eventId ? null : room.canonical_alias;
+    let target: LinkTarget;
+    if (alias) {
+      target = { alias };
+    } else {
+      const via = toRoute(
+        hierarchy
+          ? await joinVia(core, hierarchy.via, hierarchy.parentId)
+          : await core.rpc.rooms.viaServers({ room_id: room.room_id })
+      );
+      if (via === null) throw new Error('No server is known to route this room');
+      target = { roomId: room.room_id, via };
+    }
+    const link = linkTo(target, eventId, format);
+    if (link === undefined) throw new Error('Invalid Matrix room address');
+    await copyText(link);
   } catch (error) {
     console.debug('[sable room] copy link failed', error);
     toasts.error(t('errors.copyFailed'));

@@ -16,76 +16,97 @@
     class?: ClassValue;
     pillClass?: ClassValue;
     pronouns: readonly PronounView[];
+    showAll?: boolean;
   };
 
-  let { class: className = '', pillClass = '', pronouns, ...rest }: Props = $props();
+  let {
+    class: className = '',
+    pillClass = '',
+    pronouns,
+    showAll = false,
+    ...rest
+  }: Props = $props();
 
   let splitPronouns = $derived(
     visiblePronouns(pronouns, {
       language: currentLocale(),
       filterByLanguage: preferences.filterPronounsByLanguage,
-      limit: pronounPillLimit(preferences.pronounPillLimit),
+      limit: showAll ? Number.POSITIVE_INFINITY : pronounPillLimit(preferences.pronounPillLimit),
       maxLength: pronounPillLength(preferences.pronounPillLength),
     })
   );
 
   let container = $state<HTMLElement>();
   let sizer = $state<HTMLElement>();
-  let probe = $state<HTMLElement>();
-  let fitted = $state(Number.POSITIVE_INFINITY);
+  const pillWidths = $state<(number | undefined)[]>([]);
+  let probeWidth = $state<number>();
+  let room = $state.raw<{ width: number; gap: number }>();
 
+  let fitted = $derived.by(() => {
+    if (showAll || !room || probeWidth === undefined) return Number.POSITIVE_INFINITY;
+    const widths: number[] = [];
+    for (let index = 0; index < splitPronouns.visible.length; index++) {
+      const width = pillWidths[index];
+      if (width === undefined) return Number.POSITIVE_INFINITY;
+      widths.push(width);
+    }
+    return fittingPillCount(
+      widths,
+      probeWidth,
+      room.gap,
+      room.width,
+      splitPronouns.overflow.length > 0
+    );
+  });
   let total = $derived(splitPronouns.visible.length + splitPronouns.overflow.length);
   let shown = $derived(Math.min(fitted, splitPronouns.visible.length));
   let hidden = $derived([...splitPronouns.visible.slice(shown), ...splitPronouns.overflow]);
   let probeLabel = $derived(i18n.t('timeline.morePronouns', { count: total }));
 
-  function measure() {
-    if (!container || !sizer || !probe) return;
-    const widths = Array.from(sizer.children, (pill) => pill.getBoundingClientRect().width);
+  type Box = ResizeObserverSize[] | null | undefined;
+
+  function inlineSize(box: Box): number {
+    return box?.[0]?.inlineSize ?? 0;
+  }
+
+  function measureRoom(box: Box): void {
+    if (!container) return;
     const pulledIn = Math.min(
       0,
       Number.parseFloat(getComputedStyle(container).marginInlineStart) || 0
     );
-    fitted = fittingPillCount(
-      widths,
-      probe.getBoundingClientRect().width,
-      Number.parseFloat(getComputedStyle(sizer).columnGap) || 0,
-      container.getBoundingClientRect().width + pulledIn + 0.5,
-      splitPronouns.overflow.length > 0
-    );
-  }
-
-  $effect(() => {
-    if (!container || !sizer || !probe) return;
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(container);
-    observer.observe(sizer);
-    observer.observe(probe);
-    return () => {
-      observer.disconnect();
+    room = {
+      width: inlineSize(box) + pulledIn + 0.5,
+      gap: sizer ? Number.parseFloat(getComputedStyle(sizer).columnGap) || 0 : 0,
     };
-  });
+  }
 </script>
 
 {#if splitPronouns.visible.length > 0}
   <span
     {...rest}
-    class={['pronoun-pill-container', { empty: shown === 0 }, className]}
+    class={['pronoun-pill-container', { empty: shown === 0, all: showAll }, className]}
     bind:this={container}
+    bind:borderBoxSize={null, measureRoom}
   >
-    <span class="pronoun-pill-sizer" aria-hidden="true" bind:this={sizer}>
-      {#each splitPronouns.visible as pronoun, index (index)}
-        <span class="pronoun-pill" lang={pronoun.language ?? undefined} data-text={pronoun.summary}
-        ></span>
-      {/each}
-    </span>
-    <span
-      class="pronoun-pill pronoun-pill-probe"
-      aria-hidden="true"
-      bind:this={probe}
-      data-text={probeLabel}
-    ></span>
+    {#if !showAll}
+      <span class="pronoun-pill-sizer" aria-hidden="true" bind:this={sizer}>
+        {#each splitPronouns.visible as pronoun, index (index)}
+          <span
+            class="pronoun-pill"
+            lang={pronoun.language ?? undefined}
+            data-text={pronoun.summary}
+            bind:borderBoxSize={null, (box) => (pillWidths[index] = inlineSize(box))}
+          ></span>
+        {/each}
+      </span>
+      <span
+        class="pronoun-pill pronoun-pill-probe"
+        aria-hidden="true"
+        data-text={probeLabel}
+        bind:borderBoxSize={null, (box) => (probeWidth = inlineSize(box))}
+      ></span>
+    {/if}
     <span class="pronoun-pill-row">
       {#each splitPronouns.visible.slice(0, shown) as pronoun, index (index)}
         <span class={['pronoun-pill', pillClass]} lang={pronoun.language ?? undefined}
@@ -130,6 +151,14 @@
     white-space: nowrap;
   }
 
+  .pronoun-pill-container.all {
+    height: auto;
+  }
+
+  .pronoun-pill-container.all .pronoun-pill-row {
+    flex-wrap: wrap;
+  }
+
   .pronoun-pill-sizer {
     overflow: hidden;
     pointer-events: none;
@@ -143,7 +172,7 @@
   }
 
   .pronoun-pill {
-    background: var(--pronoun-pill-ground, var(--surface-var-container));
+    background: var(--pronoun-pill-ground, var(--surface-container));
     border-radius: var(--radii-0);
     display: block;
     flex: none;

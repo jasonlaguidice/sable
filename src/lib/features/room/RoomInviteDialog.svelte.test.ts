@@ -4,7 +4,11 @@ import { render, screen } from '@testing-library/svelte';
 import { userEvent } from '@testing-library/user-event';
 import { afterEach, expect, test, vi } from 'vitest';
 
-import type { RoomListItemView, UserDirectoryEntryView } from '#src/generated/protocol';
+import type {
+  InviteHistoryView,
+  RoomListItemView,
+  UserDirectoryEntryView,
+} from '#src/generated/protocol';
 
 vi.mock('#lib/core/context.js');
 
@@ -14,9 +18,9 @@ const searchUserDirectory =
   vi.fn<() => Promise<{ limited: boolean; results: UserDirectoryEntryView[] }>>();
 const core = baseCore;
 Object.assign(baseCore.rpc.rooms, {
-  invite: vi.fn<(params: { room_id: string; user_id: string }) => Promise<null>>(),
+  invite: vi.fn<(params: { room_id: string; user_id: string }) => Promise<InviteHistoryView>>(),
 });
-Object.assign(baseCore.rpc.account, { searchUserDirectory });
+Object.assign(baseCore.rpc.account, { searchUserDirectory, setDirect: vi.fn() });
 
 import RoomInviteDialog from './RoomInviteDialog.svelte';
 
@@ -24,6 +28,14 @@ const room = { room_id: '!room:example.org', name: 'Room', is_direct: false } as
 
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+test('shows the invite form for a direct message without converting it', async () => {
+  const direct = { ...room, is_direct: true } as RoomListItemView;
+  render(RoomInviteDialog, { open: true, room: direct, onOpenChange: () => {} });
+
+  expect(await screen.findByRole('combobox', { name: 'Invite people' })).toBeInTheDocument();
+  expect(core.rpc.account.setDirect).not.toHaveBeenCalled();
 });
 
 test('suggests people from the directory and fills the picked one into the field before inviting', async () => {
@@ -44,19 +56,19 @@ test('suggests people from the directory and fills the picked one into the field
       },
     ],
   });
-  core.rpc.rooms.invite.mockResolvedValue(null);
+  core.rpc.rooms.invite.mockResolvedValue('not_shared');
   const user = userEvent.setup();
   render(RoomInviteDialog, { open: true, room, onOpenChange: () => {} });
 
-  await user.type(await screen.findByRole('textbox', { name: 'Invite people' }), 'bo');
+  await user.type(await screen.findByRole('combobox', { name: 'Invite people' }), 'bo');
 
-  const suggestion = await screen.findByRole('button', { name: /@bob:example\.org/ });
+  const suggestion = await screen.findByRole('option', { name: /@bob:example\.org/ });
   expect(searchUserDirectory).toHaveBeenCalledWith({ term: 'bo', limit: 10 });
 
   await user.click(suggestion);
   expect(core.rpc.rooms.invite).not.toHaveBeenCalled();
-  expect(screen.getByRole('textbox', { name: 'Invite people' })).toHaveValue('@bob:example.org');
-  expect(screen.queryByRole('button', { name: /@bob:example\.org/ })).toBeNull();
+  expect(screen.getByRole('combobox', { name: 'Invite people' })).toHaveValue('@bob:example.org');
+  expect(screen.queryByRole('option', { name: /@bob:example\.org/ })).toBeNull();
 
   await user.click(screen.getByRole('button', { name: 'Invite' }));
   await vi.waitFor(() => {
@@ -67,13 +79,44 @@ test('suggests people from the directory and fills the picked one into the field
   });
 });
 
+test('picks a suggestion with the arrow keys and Enter', async () => {
+  vi.stubGlobal('matchMedia', () => ({
+    matches: false,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  }));
+  searchUserDirectory.mockResolvedValue({
+    limited: false,
+    results: ['alice', 'bob'].map((name) => ({
+      user_id: `@${name}:example.org`,
+      display_name: name,
+      avatar_url: null,
+      real_name: name,
+      real_avatar_url: null,
+    })),
+  });
+  core.rpc.rooms.invite.mockClear();
+  const user = userEvent.setup();
+  render(RoomInviteDialog, { open: true, room, onOpenChange: () => {} });
+
+  const field = await screen.findByRole('combobox', { name: 'Invite people' });
+  await user.type(field, 'o');
+  const bob = await screen.findByRole('option', { name: /@bob:example\.org/ });
+  await user.keyboard('{ArrowDown}{ArrowDown}');
+  expect(field).toHaveAttribute('aria-activedescendant', bob.id);
+  await user.keyboard('{Enter}');
+
+  expect(field).toHaveValue('@bob:example.org');
+  expect(core.rpc.rooms.invite).not.toHaveBeenCalled();
+});
+
 const historyVisibility = vi.fn<() => Promise<string>>();
 Object.assign(baseCore.rpc.room_state, { historyVisibility });
 const encrypted = { ...room, encrypted: true } as RoomListItemView;
 
 test('says next to the invite button that history goes with the invite', async () => {
   historyVisibility.mockResolvedValue('shared');
-  core.rpc.rooms.invite.mockResolvedValue(null);
+  core.rpc.rooms.invite.mockResolvedValue('shared');
   const user = userEvent.setup();
   render(RoomInviteDialog, { open: true, room: encrypted, onOpenChange: () => {} });
 
@@ -81,10 +124,29 @@ test('says next to the invite button that history goes with the invite', async (
     await screen.findByText(/Inviting can also give their verified sessions the keys/)
   ).toBeTruthy();
 
-  await user.type(screen.getByRole('textbox', { name: 'Invite people' }), '@bob:example.org');
+  await user.type(screen.getByRole('combobox', { name: 'Invite people' }), '@bob:example.org');
   await user.click(screen.getByRole('button', { name: 'Invite' }));
   expect(
     await screen.findByText(/Invited @bob:example\.org\. Once they join, their verified sessions/)
+  ).toBeTruthy();
+});
+
+test('says the invite went out when its history could not be shared', async () => {
+  historyVisibility.mockResolvedValue('shared');
+  core.rpc.rooms.invite.mockResolvedValue('failed');
+  const user = userEvent.setup();
+  render(RoomInviteDialog, { open: true, room: encrypted, onOpenChange: () => {} });
+
+  await user.type(
+    await screen.findByRole('combobox', { name: 'Invite people' }),
+    '@bob:example.org'
+  );
+  await user.click(screen.getByRole('button', { name: 'Invite' }));
+
+  expect(
+    await screen.findByText(
+      /Invited @bob:example\.org, but this room’s past messages couldn’t be shared/
+    )
   ).toBeTruthy();
 });
 
@@ -130,7 +192,7 @@ test('warns before handing history to a stranger with no verified sessions', asy
   render(RoomInviteDialog, { open: true, room: encrypted, onOpenChange: () => {} });
 
   await user.type(
-    await screen.findByRole('textbox', { name: 'Invite people' }),
+    await screen.findByRole('combobox', { name: 'Invite people' }),
     '@eve:example.org'
   );
 

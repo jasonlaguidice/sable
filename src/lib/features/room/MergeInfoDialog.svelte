@@ -29,6 +29,7 @@
   import SettingsRow from '#lib/ui/primitives/SettingsRow.svelte';
   import SettingsSection from '#lib/ui/primitives/SettingsSection.svelte';
   import TextInput from '#lib/ui/primitives/TextInput.svelte';
+  import { isComposingKey } from '#lib/ui/shortcuts/binding.js';
 
   import MergeAddChildDialog from './MergeAddChildDialog.svelte';
   import MergeDissolveDialog from './MergeDissolveDialog.svelte';
@@ -189,7 +190,7 @@
               bind:value={name}
               onblur={saveName}
               onkeydown={(event: KeyboardEvent) => {
-                if (event.key !== 'Enter') return;
+                if (event.key !== 'Enter' || isComposingKey(event)) return;
                 event.preventDefault();
                 saveName();
               }}

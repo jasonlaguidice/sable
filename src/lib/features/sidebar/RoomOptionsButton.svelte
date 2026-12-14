@@ -2,21 +2,24 @@
   import DotsThreeVerticalIcon from 'phosphor-svelte/lib/DotsThreeVerticalIcon';
 
   import { i18n } from '#lib/i18n.js';
+  import IconButton from '#lib/ui/primitives/IconButton.svelte';
 
   interface Props {
     open: boolean;
+    label?: string;
     onToggle: (trigger: HTMLElement) => void;
   }
 
-  let { open, onToggle }: Props = $props();
+  let { open, label = i18n.t('room.menuLabel'), onToggle }: Props = $props();
 </script>
 
-<button
-  type="button"
+<IconButton
+  variant="ghost"
+  size="small"
   class="room-options-trigger selection-open"
-  tabindex="-1"
+  tabindex={-1}
   aria-hidden="true"
-  aria-label={i18n.t('room.menuLabel')}
+  {label}
   aria-haspopup="menu"
   aria-expanded={open}
   data-state={open ? 'open' : 'closed'}
@@ -25,4 +28,4 @@
   }}
 >
   <DotsThreeVerticalIcon />
-</button>
+</IconButton>

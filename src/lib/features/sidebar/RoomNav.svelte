@@ -6,20 +6,28 @@
   import { useCoreClient } from '#lib/core/context.js';
   import { i18n } from '#lib/i18n.js';
   import { roomSectionPath } from '#lib/rooms/permalink.js';
-  import { voiceChat } from '#lib/features/room/voice-chat.svelte.js';
+  import { HOME_SECTION } from '#lib/rooms/last-room.js';
+  import type { SortKey } from '#lib/rooms/space-sorts.svelte.js';
+  import { voiceChat, voiceJoin } from '#lib/features/room/voice-chat.svelte.js';
   import {
     findRoomByPathId,
     roomPathParam,
     roomPathParamFromId,
     useRoomList,
   } from '#lib/rooms/room-list.svelte.js';
-  import { SvelteSet } from 'svelte/reactivity';
   import { prefersReducedMotion } from 'svelte/motion';
   import ChatCircleIcon from 'phosphor-svelte/lib/ChatCircleIcon';
   import ChatsIcon from 'phosphor-svelte/lib/ChatsIcon';
+  import EyeSlashIcon from 'phosphor-svelte/lib/EyeSlashIcon';
+  import ThreadIcon from 'phosphor-svelte/lib/ScribbleLoopIcon';
+  import PushPinIcon from 'phosphor-svelte/lib/PushPinIcon';
+  import PushPinSlashIcon from 'phosphor-svelte/lib/PushPinSlashIcon';
   import HashIcon from 'phosphor-svelte/lib/HashIcon';
   import HouseIcon from 'phosphor-svelte/lib/HouseIcon';
   import SquaresFourIcon from 'phosphor-svelte/lib/SquaresFourIcon';
+  import IconContext from 'phosphor-svelte/lib/IconContext';
+  import ActionMenu from '#lib/ui/primitives/ActionMenu.svelte';
+  import ActionMenuItem from '#lib/ui/primitives/ActionMenuItem.svelte';
   import { cursorAnchor, type CursorAnchor } from '#lib/ui/cursor-anchor.js';
   import { longPress, mouseContextMenu } from '#lib/ui/long-press.svelte.js';
   import { isDeclining } from '#lib/rooms/invites.svelte.js';
@@ -32,15 +40,18 @@
   import PresenceDot from '#lib/ui/primitives/PresenceDot.svelte';
   import RoomIcon from '#lib/ui/primitives/RoomIcon.svelte';
   import Tooltip from '#lib/ui/primitives/Tooltip.svelte';
+  import IconButton from '#lib/ui/primitives/IconButton.svelte';
   import { rovingFocus } from '#lib/ui/roving-focus.js';
   import LeaveRoomDialog from '#lib/features/room/LeaveRoomDialog.svelte';
   import { preferences } from '#lib/settings/preferences.svelte.js';
   import { isBridgedSpace } from '#lib/rooms/bridged-spaces.svelte.js';
+  import { unreadDot } from '#lib/rooms/quiet-rooms.svelte.js';
   import {
     spaceBridgeBadgeChanges,
     spaceHidesBridgeBadges,
   } from '#lib/rooms/space-bridge-badges.svelte.js';
   import { roomIconOverride, showsRoomAvatar } from '#lib/rooms/room-appearance.svelte.js';
+  import RoomInviteDialog from '#lib/features/room/RoomInviteDialog.svelte';
   import RoomSettingsDialog from '#lib/features/room/settings/RoomSettingsDialog.svelte';
   import { goToPage } from '#lib/features/room/room-navigation.js';
   import SpaceEvents from '#lib/features/calendar/SpaceEvents.svelte';
@@ -48,25 +59,46 @@
   import type { CallVoiceState } from '#lib/features/call/call-session.svelte.js';
   import CallVolumePopover from '#lib/features/call/CallVolumePopover.svelte';
   import MentionProfile from '#lib/features/room/members/MentionProfile.svelte';
+  import GroupAvatar from './GroupAvatar.svelte';
   import BridgeBadge from './BridgeBadge.svelte';
   import CallParticipantList from './CallParticipantList.svelte';
   import CategoryCaret from './CategoryCaret.svelte';
   import ReplacedRooms from './ReplacedRooms.svelte';
   import RoomInvites from './RoomInvites.svelte';
+  import JoinRequestsCard from '#lib/features/room/members/JoinRequestsCard.svelte';
   import RoomNavActions from './RoomNavActions.svelte';
   import RoomListHeading from './RoomListHeading.svelte';
   import RoomListMenuItems from './RoomListMenuItems.svelte';
+  import RoomListSortButton from './RoomListSortButton.svelte';
   import RoomNavHeader from './RoomNavHeader.svelte';
   import RoomOptionsButton from './RoomOptionsButton.svelte';
   import RoomOptionsMenu from './RoomOptionsMenu.svelte';
   import RoomRowStatus from './RoomRowStatus.svelte';
-  import RoomRowText from './RoomRowText.svelte';
+  import RoomRowText, { type RoomPreview } from './RoomRowText.svelte';
   import RoomThreadLines from './RoomThreadLines.svelte';
+  import {
+    saveThreadSidebarAction,
+    useThreadSidebar,
+    type SidebarThread,
+  } from './thread-sidebar.svelte.js';
   import RoomVoiceLive from './RoomVoiceLive.svelte';
   import { claimedRoomIds, markRoomsRead } from './nav-rooms.js';
+  import { sectionClosed, toggleSection } from './closed-sections.svelte.js';
   import { buildMergeRows, mergedChildRoomIds, placeMergeRows } from './merge-rows.js';
   import { mergeRow, roomRow, type RoomNavRow } from './nav-rows.js';
   import { markMergeRead } from '#lib/features/merge/merge-actions.js';
+  import { mergeDotHidden } from '#lib/features/merge/merge-unread-dot.js';
+  import { mergePreviewRoom } from '#lib/features/merge/merge-preview.js';
+  import {
+    mergeThreadHref,
+    parseMergeThreadTarget,
+  } from '#lib/features/merge/merge-thread-link.js';
+  import {
+    joinedChildRoomIds,
+    mergeThreadRevision,
+    mergeThreadRows,
+    type MergeThreadRow,
+  } from '#lib/features/merge/merge-thread-rows.js';
   import { mergedRooms, type MergedRoom } from '#lib/rooms/merged-rooms.svelte.js';
   import { PeerProfiles } from './peer-profiles.svelte.js';
   import { VirtualWindow } from '#lib/ui/virtual-window.svelte.js';
@@ -92,6 +124,17 @@
       ? (contextRoom?.room_id ?? null)
       : null
   );
+  let contextThread = $state.raw<{ roomId: string; thread: SidebarThread } | null>(null);
+  let contextThreadAnchor = $state.raw<HTMLElement | CursorAnchor | null>(null);
+  let contextThreadOpen = $state(false);
+  let optionsThreadKey = $derived(
+    contextThreadOpen &&
+      contextThreadAnchor !== null &&
+      'focus' in contextThreadAnchor &&
+      contextThread
+      ? `${contextThread.roomId}:${contextThread.thread.id}`
+      : null
+  );
 
   function openContextMenu(
     event: MouseEvent,
@@ -100,6 +143,7 @@
   ): void {
     event.preventDefault();
     event.stopPropagation();
+    contextThreadOpen = false;
     contextRoom = room;
     contextParentSpaceId = parentSpaceId;
     contextAnchor = cursorAnchor(event);
@@ -113,6 +157,7 @@
   function openMergeContextMenu(event: MouseEvent, mergeId: string): void {
     event.preventDefault();
     event.stopPropagation();
+    contextThreadOpen = false;
     contextMergeId = mergeId;
     contextMergeAnchor = cursorAnchor(event);
     contextMergeOpen = true;
@@ -135,10 +180,66 @@
       contextOpen = false;
       return;
     }
+    contextThreadOpen = false;
     contextRoom = room;
     contextParentSpaceId = parentSpaceId;
     contextAnchor = trigger;
     contextOpen = true;
+  }
+
+  function openThreadContextMenu(
+    event: MouseEvent,
+    target: { roomId: string; thread: SidebarThread }
+  ): void {
+    event.preventDefault();
+    event.stopPropagation();
+    contextOpen = false;
+    contextThread = target;
+    contextThreadAnchor = cursorAnchor(event);
+    contextThreadOpen = true;
+  }
+
+  function toggleThreadOptionsMenu(
+    trigger: HTMLElement,
+    target: { roomId: string; thread: SidebarThread }
+  ): void {
+    if (
+      optionsThreadKey === `${target.roomId}:${target.thread.id}` &&
+      contextThreadAnchor === trigger
+    ) {
+      contextThreadOpen = false;
+      return;
+    }
+    contextOpen = false;
+    contextThread = target;
+    contextThreadAnchor = trigger;
+    contextThreadOpen = true;
+  }
+
+  function threadDiscovery(roomId: string, revision: string, includeActive: boolean) {
+    return whenVisible(
+      () => threadSidebar?.discover(roomId, revision, includeActive),
+      '0px',
+      WARM_DWELL_MS
+    );
+  }
+
+  // Thread discovery for a merge row: one observer covers every child room,
+  // so a merge that scrolls into view loads all of its children's threads.
+  function mergeThreadDiscovery(
+    childRoomIds: readonly string[],
+    revision: string,
+    includeActive: boolean
+  ) {
+    return whenVisible(
+      () => {
+        for (const roomId of childRoomIds) {
+          threadSidebar?.discover(roomId, revision, includeActive);
+        }
+      },
+      '0px',
+      WARM_DWELL_MS
+    );
   }
 
   interface Props {
@@ -152,6 +253,8 @@
     callParticipants?: readonly string[];
     callVoiceStates?: ReadonlyMap<string, CallVoiceState>;
     onCallVolume?: (userId: string, volume: number) => void;
+    pinnedSpaceIds?: ReadonlySet<string>;
+    onTogglePin?: (roomId: string) => void;
   }
 
   let {
@@ -165,6 +268,8 @@
     callParticipants = [],
     callVoiceStates = new Map(),
     onCallVolume,
+    pinnedSpaceIds = new Set(),
+    onTogglePin,
   }: Props = $props();
 
   let volumeTarget = $state<{ userId: string; name: string; anchor: HTMLElement } | null>(null);
@@ -188,8 +293,11 @@
     if (!(event.currentTarget instanceof HTMLElement)) return;
     participantTarget = { userId, roomId, anchor: event.currentTarget };
     participantOpen = true;
+    peerProfiles.refresh(userId);
   }
   const roomList = useRoomList();
+  const threadSidebar = useThreadSidebar();
+  let linkedThread = $derived(page.url.searchParams.get('thread'));
   const core = useCoreClient();
   const presenceStore = usePresenceStore();
 
@@ -200,17 +308,101 @@
     return peers.length === 1 ? peers[0] : null;
   }
 
-  function messagePreview(room: RoomListItemView): string | null {
+  const PREVIEW_LABELS = {
+    image: 'nav.previewImage',
+    video: 'nav.previewVideo',
+    audio: 'nav.previewAudio',
+    voice: 'nav.previewVoice',
+    file: 'nav.previewFile',
+    sticker: 'nav.previewSticker',
+    location: 'nav.previewLocation',
+    poll: 'nav.previewPoll',
+  } as const;
+
+  function messagePreview(room: RoomListItemView): RoomPreview | null {
     const mode = preferences.messagePreviews;
     const shown = room.is_direct
       ? mode === 'direct' || mode === 'all'
       : mode === 'rooms' || mode === 'all';
-    return shown ? room.latest_event?.body || null : null;
+    const event = room.latest_event;
+    if (!shown || !event) return null;
+    let text = event.body;
+    if (event.kind !== 'text') {
+      const label = i18n.t(PREVIEW_LABELS[event.kind]);
+      text = text ? i18n.t('nav.previewCaption', { label, caption: text }) : label;
+    }
+    if (!text) return null;
+    const sender = event.own ? i18n.t('nav.previewYou') : event.sender_label;
+    return { sender, text, emotes: event.emotes };
+  }
+
+  // `byId` is a method on the room list: the merge helpers below get the
+  // lookup through this wrapper so it keeps its receiver.
+  function byRoomId(roomId: string): RoomListItemView | undefined {
+    return roomList.byId(roomId);
+  }
+
+  // A merged row's preview shows the newest child's last message, read
+  // through that child so its own `is_direct` decides whether the preview
+  // preference lets the row show it.
+  function mergeRowPreview(mergeId: string): RoomPreview | null {
+    const merge = mergedRooms.merges[mergeId];
+    if (!merge) return null;
+    const newest = mergePreviewRoom(merge, byRoomId);
+    return newest === null ? null : messagePreview(newest);
+  }
+
+  // A merged row hides the unread dot only while every one of its joined
+  // children hides its own.
+  function mergeRowDotHidden(mergeId: string): boolean {
+    const merge = mergedRooms.merges[mergeId];
+    if (!merge) return false;
+    return mergeDotHidden(merge, byRoomId, unreadDot);
+  }
+
+  // The merge row's children whose rooms are joined, empty while the merge
+  // entry is not loaded or no child resolves to a joined room.
+  function rowChildRoomIds(item: RoomNavRow): string[] {
+    if (item.merge === undefined) return [];
+    const merge = mergedRooms.merges[item.merge.id];
+    if (!merge) return [];
+    return joinedChildRoomIds(merge, byRoomId);
+  }
+
+  // Thread rows rendered under a row, each carrying the room id of the room
+  // it belongs to: a room row shows its own rows, a merge row the rows of
+  // every joined child, pinned first and then newest activity.
+  function rowThreadRows(item: RoomNavRow): MergeThreadRow[] {
+    if (item.merge === undefined) {
+      return (threadSidebar?.rows(item.roomId) ?? []).map((thread) => ({
+        ...thread,
+        roomId: item.roomId,
+      }));
+    }
+    return mergeThreadRows(rowChildRoomIds(item), (roomId) => threadSidebar?.rows(roomId) ?? []);
+  }
+
+  // A merge row addresses its thread rows by root event and child room, a
+  // room row by root event alone.
+  function threadSelected(item: RoomNavRow, thread: MergeThreadRow): boolean {
+    if (item.merge === undefined) return linkedThread === thread.id;
+    const target = parseMergeThreadTarget(page.url.searchParams, rowChildRoomIds(item));
+    return target !== null && target.rootEventId === thread.id && target.roomId === thread.roomId;
+  }
+
+  // The discovery revision of a row: a merge's revision changes whenever the
+  // newest event of any joined child changes.
+  function rowThreadRevision(item: RoomNavRow): string {
+    if (item.merge === undefined) return item.room?.latest_event?.event_id ?? '';
+    const merge = mergedRooms.merges[item.merge.id];
+    if (!merge) return '';
+    return mergeThreadRevision(merge, byRoomId);
   }
 
   const peerProfiles = new PeerProfiles(core);
   let settingsRoomId = $state<string | null>(null);
   let leaveRoomId = $state<string | null>(null);
+  let inviteRoomId = $state<string | null>(null);
 
   let directSection = $derived(pathname.startsWith('/direct'));
   let unspacedSection = $derived(pathname.startsWith('/rooms'));
@@ -260,14 +452,14 @@
   // Held by id so the dialogs follow the live summary.
   let settingsRoom = $derived(roomList.byId(settingsRoomId) ?? null);
   let leaveRoom = $derived(roomList.byId(leaveRoomId) ?? null);
+  let inviteRoom = $derived(roomList.byId(inviteRoomId) ?? null);
 
   type RoomNavItem = SpaceTreeSpace | RoomNavRow;
 
-  const closedCategories = new SvelteSet<string>();
   const roomListId = $props.id();
   const favouritesListId = `${roomListId}-favourites`;
-  let roomsClosed = $state(false);
-  let favouritesClosed = $state(false);
+  let roomsClosed = $derived(sectionClosed('rooms'));
+  let favouritesClosed = $derived(sectionClosed('favourites'));
 
   const SECTION_ICONS: Record<NavSectionKind, Component> = {
     direct: ChatsIcon,
@@ -296,7 +488,9 @@
   );
   let TitleIcon = $derived(SECTION_ICONS[section]);
   let spacedRoomIds = $derived(claimedRoomIds(roomList.rooms));
-  let sortKey = $derived<'directSort' | 'roomSort'>(directSection ? 'directSort' : 'roomSort');
+  let sortKey = $derived<SortKey>(
+    activeSpace ? 'spaceSort' : directSection ? 'directSort' : 'roomSort'
+  );
   let favouriteView = $derived(activeSpaceId ?? section);
   let navSection = $derived(roomList.section(favouriteView));
   // A merge's children are hidden only from the flat DM list; they stay
@@ -342,6 +536,7 @@
       (item) => ({
         name: item.room?.display_name ?? '',
         timestamp: item.room?.latest_event?.timestamp ?? 0,
+        unread: item.room ? hasUnread(roomList.badgeUnreadFor(item.room)) : false,
       })
     )
   );
@@ -352,7 +547,10 @@
     )
   );
   $effect(() => {
-    publishVisibleRoomOrder(sectionRooms.map((row) => row.roomId));
+    publishVisibleRoomOrder(
+      sectionRooms.map((row) => row.roomId),
+      section === 'home' ? HOME_SECTION : activeSpaceId
+    );
   });
   let calendarRooms = $derived(listedRooms(navSection?.calendars));
   let subspaces = $derived(
@@ -364,7 +562,7 @@
   );
   let visibleSubspaces = $derived<RoomNavItem[]>(
     flattenSpaceTree(subspaces, {
-      closed: (key) => closedCategories.has(key),
+      closed: sectionClosed,
       keep: stillShownRow,
     })
   );
@@ -448,11 +646,6 @@
     return resolve('/(app)/home/[roomId]', { roomId: routeId });
   }
 
-  function toggleCategory(key: string) {
-    if (closedCategories.has(key)) closedCategories.delete(key);
-    else closedCategories.add(key);
-  }
-
   function isRoom(item: RoomNavItem): item is RoomNavRow {
     return item.kind === 'room';
   }
@@ -506,6 +699,7 @@
     {onNavigate}
     titleIcon={TitleIcon}
     {collapsed}
+    actions={roomSortControl}
     menuItems={listMenuItems}
   />
 
@@ -513,12 +707,19 @@
     <RoomListMenuItems
       {activeSpace}
       {favouriteView}
-      {sortKey}
+      sortKey={collapsed ? sortKey : undefined}
       markReadDisabled={!sectionUnread}
       onMarkRead={markSectionRead}
+      onInvite={(room) => {
+        inviteRoomId = room.room_id;
+      }}
       onSettings={openSettings}
       onLeave={openLeave}
     />
+  {/snippet}
+
+  {#snippet roomSortControl()}
+    <RoomListSortButton {sortKey} spaceId={activeSpace?.room_id ?? null} />
   {/snippet}
 
   {#snippet optionsButton(room: RoomListItemView, parentSpaceId: string | null)}
@@ -571,10 +772,15 @@
     {@const peerId = dmRoom?.is_direct ? dmPeerId(dmRoom) : null}
     {@const peerPresence = peerId ? presenceStore.peek(peerId) : null}
     {@const peerStatus = peerId ? resolveUserStatus(peerProfiles.get(peerId), peerPresence) : null}
-    {@const preview = room ? messagePreview(room) : null}
+    {@const preview = room ? messagePreview(room) : merge ? mergeRowPreview(merge.id) : null}
     {@const closed =
       sectionClosed &&
       !((item.merge !== undefined || room !== undefined) && (active || hasUnread(counts)))}
+    {@const childRoomIds = rowChildRoomIds(item)}
+    {@const sidebarThreads = !collapsed && !closed ? rowThreadRows(item) : []}
+    {@const selectedThread =
+      active && sidebarThreads.some((thread) => threadSelected(item, thread))}
+    {@const revision = rowThreadRevision(item)}
     <div
       class={['room-row-wrap', { 'closed-row': closed, merged: !!merge }]}
       data-row-key={item.key}
@@ -613,12 +819,22 @@
           {href}
           style:--room-depth={collapsed ? 0 : item.depth}
           onclick={() => onNavigate?.(href)}
+          ondblclick={room?.room_kind === 'voice'
+            ? () => {
+                voiceJoin.roomId = room.room_id;
+              }
+            : undefined}
           aria-label={collapsed
             ? countLabel
               ? `${roomLabel}, ${countLabel}`
               : roomLabel
             : undefined}
-          aria-current={active ? 'page' : undefined}
+          aria-current={active && !selectedThread ? 'page' : undefined}
+          {@attach childRoomIds.length > 0 && threadSidebar && !collapsed && !closed
+            ? mergeThreadDiscovery(childRoomIds, revision, preferences.showActiveThreadsInSidebar)
+            : threadSidebar && room?.state === 'joined' && !collapsed && !closed
+              ? threadDiscovery(item.roomId, revision, preferences.showActiveThreadsInSidebar)
+              : undefined}
           {@attach peerId !== null && !collapsed
             ? whenVisible(() => {
                 peerProfiles.request(peerId);
@@ -664,6 +880,8 @@
                 >
                   {@render glyph()}
                 </Avatar>
+              {:else if room && room.group_members.length > 0}
+                <GroupAvatar members={room.group_members.slice(0, 2)} />
               {:else if room && (room.is_direct || unspacedSection)}
                 <Avatar class="room-avatar-icon" id={item.roomId} {name} size="small" />
               {:else}
@@ -721,6 +939,9 @@
             {typing}
             {collapsed}
             {notifyMode}
+            dotHidden={merge !== undefined
+              ? mergeRowDotHidden(merge.id)
+              : room !== undefined && unreadDot(room.room_id) === 'hide'}
           />
         </a>
         <!-- eslint-enable svelte/no-navigation-without-resolve -->
@@ -736,12 +957,13 @@
         {#if room && !collapsed}
           <span class="room-options-slot">
             {#if room.room_kind === 'voice'}
-              <button
+              <IconButton
+                variant="ghost"
+                size="small"
                 class="room-options-trigger"
-                type="button"
-                tabindex="-1"
+                tabindex={-1}
                 aria-hidden="true"
-                aria-label={i18n.t(active && voiceChat.open ? 'call.hideChat' : 'call.showChat')}
+                label={i18n.t(active && voiceChat.open ? 'call.hideChat' : 'call.showChat')}
                 aria-pressed={active && voiceChat.open}
                 onclick={() => {
                   voiceChat.open = !(active && voiceChat.open);
@@ -749,7 +971,7 @@
                 }}
               >
                 <ChatCircleIcon weight={active && voiceChat.open ? 'fill' : 'regular'} />
-              </button>
+              </IconButton>
             {/if}
             {@render optionsButton(room, item.parentSpaceId ?? null)}
           </span>
@@ -769,6 +991,73 @@
         </div>
       {/if}
     </div>
+    {#if sidebarThreads.length > 0}
+      {@const parentLines = (item.threads ?? [])
+        .filter((line) => line.kind !== 'last')
+        .map((line) => ({ ...line, kind: 'through' as const }))}
+      {#each sidebarThreads as thread, index (thread.roomId + ':' + thread.id)}
+        {@const name = thread.title || i18n.t('timeline.thread')}
+        {@const threadHref = merge
+          ? mergeThreadHref(merge.id, { rootEventId: thread.id, roomId: thread.roomId })
+          : href +
+            '?thread=' +
+            encodeURIComponent(thread.id) +
+            (room?.room_kind === 'calendar' ? '&timeline=events' : '')}
+        {@const isSelected = active && threadSelected(item, thread)}
+        {@const threadTarget = { roomId: thread.roomId, thread }}
+        <div class="room-row-wrap thread-row">
+          <RoomThreadLines
+            threads={[
+              ...parentLines,
+              {
+                level: item.depth,
+                kind: index === sidebarThreads.length - 1 ? ('last' as const) : ('branch' as const),
+              },
+            ]}
+            collapsed={false}
+          />
+          <!-- eslint-disable svelte/no-navigation-without-resolve -- the parent room href is already resolved -->
+          <a
+            class={['room-row selection-current selection-layer', { unread: thread.unread }]}
+            style:--room-depth={item.depth + 1}
+            href={threadHref}
+            role="treeitem"
+            aria-level={3}
+            aria-selected={isSelected}
+            aria-current={isSelected ? 'page' : undefined}
+            aria-label={thread.unread ? i18n.t('nav.unreadThread', { name }) : name}
+            oncontextmenu={mouseContextMenu((event) => {
+              openThreadContextMenu(event, threadTarget);
+            })}
+            {@attach longPress({
+              onPress: (event) => {
+                openThreadContextMenu(event, threadTarget);
+              },
+            })}
+            onclick={() => onNavigate?.(threadHref)}
+          >
+            <ThreadIcon size={16} aria-hidden="true" />
+            <span>{name}</span>
+            {#if thread.pinned || thread.unread}
+              <span class="thread-row-status" aria-hidden="true">
+                {#if thread.pinned}<PushPinIcon size={14} weight="fill" />{/if}
+                {#if thread.unread}<span class="thread-unread-dot"></span>{/if}
+              </span>
+            {/if}
+          </a>
+          <!-- eslint-enable svelte/no-navigation-without-resolve -->
+          <span class="room-options-slot">
+            <RoomOptionsButton
+              label={i18n.t('timeline.threadMenu')}
+              open={optionsThreadKey === `${thread.roomId}:${thread.id}`}
+              onToggle={(trigger) => {
+                toggleThreadOptionsMenu(trigger, threadTarget);
+              }}
+            />
+          </span>
+        </div>
+      {/each}
+    {/if}
     {#if room && (voicePlacement === 'both' || voicePlacement === 'below') && live > 0}
       <CallParticipantList
         {participants}
@@ -862,6 +1151,13 @@
 
     <RoomInvites {collapsed} {invites} />
 
+    {#if !collapsed && activeSpaceId}
+      <JoinRequestsCard
+        roomId={activeSpaceId}
+        onAll={() => navigateTo(`${resolve('/(app)/inbox')}?tab=requests`)}
+      />
+    {/if}
+
     <div
       role="tree"
       data-focus-region="rooms"
@@ -875,7 +1171,7 @@
             closed={favouritesClosed}
             controls={favouritesListId}
             onToggle={() => {
-              favouritesClosed = !favouritesClosed;
+              toggleSection('favourites');
             }}
           />
         {/if}
@@ -892,7 +1188,7 @@
           closed={roomsClosed}
           controls={roomListId}
           onToggle={() => {
-            roomsClosed = !roomsClosed;
+            toggleSection('rooms');
           }}
         />
       {/if}
@@ -924,7 +1220,7 @@
             {#each visibleSubspaces as item (item.key)}
               {#if item.kind === 'category'}
                 {@const name = item.room.display_name}
-                {@const isClosed = closedCategories.has(item.key)}
+                {@const isClosed = sectionClosed(item.key)}
                 <div class="room-row-wrap">
                   <RoomThreadLines threads={item.threads} {collapsed} />
                   {#snippet categoryTrigger({ props }: { props: Record<string, unknown> })}
@@ -946,7 +1242,7 @@
                       aria-label={collapsed ? `${name} (${i18n.t('nav.space')})` : undefined}
                       aria-expanded={!isClosed}
                       onclick={() => {
-                        toggleCategory(item.key);
+                        toggleSection(item.key);
                       }}
                     >
                       {#if !collapsed}<span class="category-name"><bdi>{name}</bdi></span>{/if}
@@ -1005,6 +1301,14 @@
   }}
 />
 
+<RoomInviteDialog
+  open={inviteRoom !== null}
+  room={inviteRoom}
+  onOpenChange={(open) => {
+    if (!open) inviteRoomId = null;
+  }}
+/>
+
 <LeaveRoomDialog
   open={leaveRoom !== null}
   room={leaveRoom}
@@ -1015,6 +1319,12 @@
 
 {#if contextRoom}
   {@const fromTrigger = contextAnchor !== null && 'focus' in contextAnchor}
+  {@const pinRoomId = contextRoom.room_id}
+  {@const pinnable =
+    onTogglePin !== undefined &&
+    contextRoom.room_kind === 'space' &&
+    contextRoom.state === 'joined'}
+  {@const pinned = pinnedSpaceIds.has(pinRoomId)}
   {#key contextRoom.room_id}
     <RoomOptionsMenu
       room={contextRoom}
@@ -1026,6 +1336,8 @@
       onSettings={openSettings}
       onLeave={openLeave}
       onLobby={openLobby}
+      onPin={pinnable && !pinned ? () => onTogglePin?.(pinRoomId) : undefined}
+      onUnpin={pinnable && pinned ? () => onTogglePin?.(pinRoomId) : undefined}
     />
   {/key}
 {/if}
@@ -1041,6 +1353,55 @@
       bind:open={contextMergeOpen}
     />
   {/if}
+{/if}
+
+{#if contextThread && threadSidebar}
+  {@const fromTrigger = contextThreadAnchor !== null && 'focus' in contextThreadAnchor}
+  {@const target = contextThread}
+  {#key `${target.roomId}:${target.thread.id}`}
+    <ActionMenu
+      bind:open={contextThreadOpen}
+      label={i18n.t('timeline.threadMenu')}
+      class="room-options-menu"
+      anchor={contextThreadAnchor}
+      align={fromTrigger ? 'end' : 'start'}
+      side={fromTrigger ? 'bottom' : 'right'}
+    >
+      <IconContext values={{ 'aria-hidden': 'true' }}>
+        <ActionMenuItem
+          disabled={!threadSidebar.ready}
+          onSelect={() => {
+            saveThreadSidebarAction(
+              threadSidebar.togglePin(target.roomId, target.thread.id),
+              'timeline.threadPinFailed',
+              'personal pin'
+            );
+          }}
+        >
+          {#if threadSidebar.hasPin(target.roomId, target.thread.id)}
+            <PushPinSlashIcon />
+            {i18n.t('timeline.threadUnpin')}
+          {:else}
+            <PushPinIcon />
+            {i18n.t('timeline.threadPin')}
+          {/if}
+        </ActionMenuItem>
+        <ActionMenuItem
+          disabled={!threadSidebar.ready}
+          onSelect={() => {
+            saveThreadSidebarAction(
+              threadSidebar.setDismissed(target.roomId, target.thread.id, true),
+              'timeline.threadDismissFailed',
+              'sidebar dismissal'
+            );
+          }}
+        >
+          <EyeSlashIcon />
+          {i18n.t('timeline.threadDismissSidebar')}
+        </ActionMenuItem>
+      </IconContext>
+    </ActionMenu>
+  {/key}
 {/if}
 
 <style>
@@ -1163,17 +1524,36 @@
 
   @media (any-hover: hover) and (any-pointer: fine) and (not (any-pointer: coarse)) {
     .room-list:not(.collapsed)
-      .room-row-wrap:not(:has(:global(.room-status > *), :global(.voice-live))):is(
-        :hover,
-        :focus-within
-      )
+      .room-row-wrap:not(
+        :has(:global(.room-status > *), :global(.voice-live), .thread-row-status)
+      ):is(:hover, :focus-within)
       .room-row,
     .room-list:not(.collapsed)
-      .room-row-wrap:not(:has(:global(.room-status > *), :global(.voice-live))):has(
-        :global(.room-options-trigger[data-state='open'])
-      )
+      .room-row-wrap:not(
+        :has(:global(.room-status > *), :global(.voice-live), .thread-row-status)
+      ):has(:global(.room-options-trigger[data-state='open']))
       .room-row {
       padding-inline-end: calc(var(--space-100) + var(--space-600));
+    }
+
+    .room-list:not(.collapsed)
+      .room-row-wrap:has(.room-options-slot > :global(:nth-child(2))):is(
+        :hover,
+        :focus-within,
+        :has(:global(.room-options-trigger[data-state='open']))
+      )
+      .room-row {
+      padding-inline-end: calc(var(--space-100) + 2 * var(--space-600));
+    }
+
+    .room-list:not(.collapsed)
+      .room-row-wrap:has(.room-options-slot > :global(:nth-child(2))):is(
+        :hover,
+        :focus-within,
+        :has(:global(.room-options-trigger[data-state='open']))
+      )
+      :is(:global(.room-status), :global(.voice-live)) {
+      display: none;
     }
 
     .room-options-slot {
@@ -1198,12 +1578,10 @@
       pointer-events: auto;
     }
 
-    .room-row-wrap:hover :global(.room-status),
-    .room-row-wrap:hover :global(.voice-live),
-    .room-row-wrap:focus-within :global(.room-status),
-    .room-row-wrap:focus-within :global(.voice-live),
-    .room-row-wrap:has(:global(.room-options-trigger[data-state='open'])) :global(.room-status),
-    .room-row-wrap:has(:global(.room-options-trigger[data-state='open'])) :global(.voice-live) {
+    .room-row-wrap:is(:hover, :focus-within)
+      :is(:global(.room-status), :global(.voice-live), .thread-row-status),
+    .room-row-wrap:has(:global(.room-options-trigger[data-state='open']))
+      :is(:global(.room-status), :global(.voice-live), .thread-row-status) {
       opacity: 0;
       pointer-events: none;
     }
@@ -1287,6 +1665,38 @@
 
   .room-row.unread {
     font-weight: var(--font-weight-bold);
+  }
+
+  .thread-row .room-row {
+    font-size: var(--font-size-small);
+    min-height: 1.875rem;
+  }
+
+  .thread-row :global(svg) {
+    flex: none;
+  }
+
+  .thread-row .room-row > span:first-of-type {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .thread-row-status {
+    align-items: center;
+    display: inline-flex;
+    flex: none;
+    gap: var(--space-100);
+  }
+
+  .thread-unread-dot {
+    background: var(--primary-main);
+    border-radius: var(--radii-round);
+    flex: none;
+    height: var(--space-200);
+    width: var(--space-200);
   }
 
   .room-avatar {

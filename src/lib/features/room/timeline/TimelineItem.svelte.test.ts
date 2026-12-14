@@ -431,7 +431,13 @@ test('badges a message with its own readers, and only in that placement', async 
 test('a deleted message keeps its receipts on the tombstone line', async () => {
   const deleted = withRowFields({
     ...item(false),
-    content: { kind: 'redacted', reason: null, redacted_by: null } as const,
+    content: {
+      kind: 'redacted',
+      reason: null,
+      redacted_by: null,
+      redaction_id: null,
+      pruned: false,
+    } as const,
     read_by: ['@bob:example.org'],
   });
   render(TimelineItemHarness, {
@@ -572,8 +578,12 @@ test('strips a per-message-profile fallback from a thread summary', async () => 
           thread_summary: {
             num_replies: 2,
             latest_event_id: '$reply',
+            latest_timestamp: null,
+            latest_sender: null,
+            current_user_participated: null,
             latest_body: 'Josie: the latest reply',
             latest_fallback: null,
+            latest_emotes: [],
           },
         },
         collapsed: false,
@@ -611,8 +621,12 @@ test('keeps a thread summary body without a fallback', async () => {
           thread_summary: {
             num_replies: 2,
             latest_event_id: null,
+            latest_timestamp: null,
+            latest_sender: null,
+            current_user_participated: null,
             latest_body: 'we shipped it: finally',
             latest_fallback: null,
+            latest_emotes: [],
           },
         },
         collapsed: false,
@@ -636,8 +650,12 @@ test('names a verification request as the latest thread reply', async () => {
           thread_summary: {
             num_replies: 1,
             latest_event_id: '$reply',
+            latest_timestamp: null,
+            latest_sender: null,
+            current_user_participated: null,
             latest_body: null,
             latest_fallback: { kind: 'verification_request' },
+            latest_emotes: [],
           },
         },
         collapsed: false,
@@ -874,11 +892,9 @@ test.each(['connected', 'compact', 'expanded'] as const)(
     const name = document.querySelector<HTMLElement>('.reply-preview .reply-name');
     expect(name?.style.getPropertyValue('--name-color-on-light')).toBe('#2244aa');
     expect(name?.style.getPropertyValue('--name-color-on-dark')).toBe('#88aaff');
-    expect(core.userProfile).toHaveBeenCalledWith(
-      '@bob:example.org',
-      false,
-      expect.any(AbortSignal)
-    );
+    expect(core.userProfile).toHaveBeenCalledWith('@bob:example.org', false, {
+      signal: expect.any(AbortSignal) as AbortSignal,
+    });
   }
 );
 
@@ -1233,7 +1249,13 @@ test('long pressing a reaction opens its people list without toggling it', async
 
 test('renders a redacted row and a worded state change without throwing', async () => {
   for (const content of [
-    { kind: 'redacted', reason: null, redacted_by: null } as const,
+    {
+      kind: 'redacted',
+      reason: null,
+      redacted_by: null,
+      redaction_id: null,
+      pruned: false,
+    } as const,
     {
       kind: 'state_event',
       event_type: 'm.room.topic',
@@ -1459,7 +1481,13 @@ test('a deleted message keeps its sender, its time and its menu', async () => {
       item: {
         item: withRowFields({
           ...item(false),
-          content: { kind: 'redacted', reason: null, redacted_by: null },
+          content: {
+            kind: 'redacted',
+            reason: null,
+            redacted_by: null,
+            redaction_id: null,
+            pruned: false,
+          },
         }),
         collapsed: false,
         roomId: '!room:example.org',

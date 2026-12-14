@@ -7,8 +7,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::tasks::JoinHandleExt as _;
 use matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState;
-use matrix_sdk::executor::{JoinHandleExt as _, spawn};
+use matrix_sdk::executor::spawn;
 use matrix_sdk::ruma::OwnedUserId;
 use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncStateEvent, TimelineEventType};
 use matrix_sdk::ruma::serde::Raw;
@@ -20,6 +21,7 @@ use tokio::sync::broadcast::{
     error::{RecvError, TryRecvError},
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio_stream::{StreamExt as _, StreamMap, wrappers::BroadcastStream};
 use web_time::Instant;
 
 use super::{
@@ -27,6 +29,7 @@ use super::{
     invites::{Invitations, Invite},
     notify, sticky,
 };
+use crate::SignedIn;
 use crate::{Core, protocol::CoreEvent};
 
 type Event = (Room, Value, Instant);
@@ -114,9 +117,9 @@ impl WatchedRoom {
         loop {
             match self.sticky.try_recv() {
                 Ok(update) => {
-                    for (key, _) in update.removed {
-                        if !values.iter().any(|value| matches_key(value, &key)) {
-                            self.remove_sticky_key(&key, now);
+                    for removal in update.removed {
+                        if !values.iter().any(|value| matches_key(value, &removal.key)) {
+                            self.remove_sticky_key(&removal.key, now);
                         }
                     }
                 }
@@ -136,7 +139,6 @@ impl WatchedRoom {
     fn remove_sticky_key(&mut self, key: &StickyKey, now: u64) {
         for kind in [
             "m.rtc.invite",
-            "m.rtc.notification",
             notify::NOTIFICATION_EVENT_TYPE,
             "m.rtc.decline",
             notify::DECLINE_EVENT_TYPE,
@@ -183,7 +185,7 @@ async fn enqueue<T>(send: &UnboundedSender<Event>, room: Room, raw: &Raw<T>) {
     }
 }
 
-pub(super) fn watch(core: &Arc<Core>, client: &Client, generation: u64) {
+pub(super) fn watch(core: &SignedIn, client: &Client, generation: u64) {
     let (send, receive) = unbounded_channel();
     let messages = send.clone();
     let handler = client.add_event_handler(move |raw: Raw<AnySyncMessageLikeEvent>, room: Room| {
@@ -201,7 +203,13 @@ pub(super) fn watch(core: &Arc<Core>, client: &Client, generation: u64) {
     });
     core.track_session_handler(client, handler);
     core.track_session_task(
-        spawn(run(core.clone(), client.clone(), generation, receive)).abort_on_drop(),
+        spawn(run(
+            Arc::clone(core.core()),
+            client.clone(),
+            generation,
+            receive,
+        ))
+        .abort_on_drop(),
     );
 }
 
@@ -212,24 +220,92 @@ async fn run(
     mut receive: UnboundedReceiver<Event>,
 ) {
     let mut watcher = Watcher::default();
-    let mut updates = client.subscribe_to_all_room_updates();
     loop {
-        let mut changed = HashSet::new();
+        core.wait_for_stores().await;
+        let done = core
+            .until_stores_close(serve(
+                &core,
+                &client,
+                generation,
+                &mut watcher,
+                &mut receive,
+            ))
+            .await;
+        if done.is_some() {
+            break;
+        }
+    }
+}
+
+/// Steps on events and room updates, and while an invitation is live until it lapses, so an idle
+/// account never wakes. Returns once the channels close.
+async fn serve(
+    core: &Core,
+    client: &Client,
+    generation: u64,
+    watcher: &mut Watcher,
+    receive: &mut UnboundedReceiver<Event>,
+) {
+    let mut updates = client.subscribe_to_all_room_updates();
+    // A sync that only carries sticky events changes no room, so each joined room is listened to.
+    let mut sticky: StreamMap<ruma::OwnedRoomId, BroadcastStream<StickyEventsUpdate>> =
+        StreamMap::new();
+    listen_to_sticky(&mut sticky, client);
+    // Every joined room, once: sticky events may have arrived while nothing was listening.
+    watcher.step(core, client, generation, None).await;
+    loop {
+        let wake = watcher.next_wake(crate::now_ms());
+        let mut touched = HashSet::new();
+        let mut all = false;
         tokio::select! {
             event = receive.recv() => {
                 let Some((room, value, received)) = event else { break; };
                 watcher.observe(&room, &value, received).await;
+                touched.insert(room.room_id().to_owned());
             }
-            update = updates.recv() => match update {
-                Ok(update) => changed.extend(update.iter_all_room_ids().cloned()),
-                Err(RecvError::Lagged(_)) => {
-                    changed.extend(client.joined_rooms().iter().map(|room| room.room_id().to_owned()));
+            update = updates.recv() => {
+                match update {
+                    Ok(update) => touched.extend(update.iter_all_room_ids().cloned()),
+                    Err(RecvError::Lagged(_)) => all = true,
+                    Err(RecvError::Closed) => break,
                 }
-                Err(RecvError::Closed) => break,
-            },
-            () = matrix_sdk::sleep::sleep(Duration::from_secs(1)) => {}
+                listen_to_sticky(&mut sticky, client);
+            }
+            Some((room_id, _)) = sticky.next(), if !sticky.is_empty() => {
+                touched.insert(room_id);
+            }
+            () = async {
+                match wake {
+                    Some(wake) => matrix_sdk::sleep::sleep(wake).await,
+                    None => std::future::pending().await,
+                }
+            } => {}
         }
-        watcher.step(&core, &client, generation, &changed).await;
+        watcher
+            .step(core, client, generation, (!all).then_some(&touched))
+            .await;
+    }
+}
+
+fn listen_to_sticky(
+    sticky: &mut StreamMap<ruma::OwnedRoomId, BroadcastStream<StickyEventsUpdate>>,
+    client: &Client,
+) {
+    let joined = client.joined_rooms();
+    let keys: HashSet<_> = sticky.keys().cloned().collect();
+    for room in &joined {
+        if !keys.contains(room.room_id()) {
+            sticky.insert(
+                room.room_id().to_owned(),
+                BroadcastStream::new(room.sticky_events().subscribe()),
+            );
+        }
+    }
+    let live: HashSet<_> = joined.iter().map(|room| room.room_id()).collect();
+    for id in keys {
+        if !live.contains(&*id) {
+            sticky.remove(&id);
+        }
     }
 }
 
@@ -237,6 +313,8 @@ async fn run(
 #[derive(Default)]
 struct Watcher {
     rooms: HashMap<ruma::OwnedRoomId, WatchedRoom>,
+    /// When the last step ran: an invitation live then may have lapsed since.
+    stepped: u64,
 }
 
 impl Watcher {
@@ -256,15 +334,45 @@ impl Watcher {
         watched.invitations.apply(value, crate::now_ms(), allowed);
     }
 
+    /// How long until a live invitation next needs a look: it is retried, its slot rechecked and
+    /// its end announced once a second, and nothing is due while none is live.
+    fn next_wake(&self, now: u64) -> Option<Duration> {
+        let expiry = self
+            .rooms
+            .values()
+            .filter_map(|watched| watched.invitations.next_expiry(now))
+            .min()?;
+        Some(Duration::from_millis(
+            expiry.saturating_sub(now).clamp(1, 1_000),
+        ))
+    }
+
+    /// Reads `rooms`, or every joined room when `None`, plus those with a live invitation.
     #[tracing::instrument(skip_all, target = "sable_core::tasks", name = "calls.invite.step")]
     async fn step(
         &mut self,
         core: &Core,
         client: &Client,
         generation: u64,
-        changed: &HashSet<ruma::OwnedRoomId>,
+        changed: Option<&HashSet<ruma::OwnedRoomId>>,
     ) {
-        for room in client.joined_rooms() {
+        let live = self.stepped;
+        self.stepped = crate::now_ms();
+        let due: Vec<_> =
+            match changed {
+                None => client.joined_rooms(),
+                Some(changed) => changed
+                    .iter()
+                    .chain(self.rooms.iter().filter_map(|(id, watched)| {
+                        watched.invitations.next_expiry(live).map(|_| id)
+                    }))
+                    .collect::<HashSet<_>>()
+                    .into_iter()
+                    .filter_map(|id| client.get_room(id))
+                    .filter(|room| room.state() == matrix_sdk::RoomState::Joined)
+                    .collect(),
+            };
+        for room in due {
             let values: Vec<_> = sticky::live_events(&room)
                 .into_iter()
                 .map(sticky::Event::into_value)
@@ -278,7 +386,7 @@ impl Watcher {
                 .or_insert_with(|| WatchedRoom::new(&room));
             let reread = !watched.members_read
                 || !watched.sticky.is_empty()
-                || changed.contains(room.room_id());
+                || changed.is_none_or(|changed| changed.contains(room.room_id()));
             watched.reconcile_sticky(&values, crate::now_ms());
             for value in values {
                 let allowed = watched.allowed(&room, &value).await;
@@ -344,7 +452,7 @@ async fn refresh_slots(room: &Room, watched: &mut WatchedRoom) {
         watched.slot_checked.insert(slot.clone(), now);
         let mut found = None;
         for kind in slot_types(&slot) {
-            if let Some(content) = super::fetched_slot(room, kind, &slot).await {
+            if let Ok(Some(content)) = super::fetched_slot(room, kind, &slot).await {
                 found = Some(content);
                 break;
             }
@@ -453,10 +561,8 @@ async fn present_invite(core: &Core, room: &Room, invite: &Invite, generation: u
 
 /// Later call members arrive through `observe`.
 async fn read_call_members(room: &Room, watched: &mut WatchedRoom) {
-    for kind in ["org.matrix.msc3401.call.member", "m.call.member"] {
-        for event in cached_state(room, kind).await {
-            watched.invitations.apply(&event, crate::now_ms(), false);
-        }
+    for event in cached_state(room, "org.matrix.msc3401.call.member").await {
+        watched.invitations.apply(&event, crate::now_ms(), false);
     }
     watched.members_read = true;
 }
@@ -481,7 +587,7 @@ pub(super) async fn invite_event(room: &Room, event: &Value) -> Option<Value> {
     let mut event = event.clone();
     if !matches!(
         event["type"].as_str(),
-        Some("m.rtc.invite" | "m.rtc.notification" | notify::NOTIFICATION_EVENT_TYPE)
+        Some("m.rtc.invite" | notify::NOTIFICATION_EVENT_TYPE)
     ) || event["content"].get("slot_id").is_none()
         || event.get("sticky").is_some()
         || event.get("msc4354_sticky").is_some()
@@ -549,7 +655,7 @@ pub(super) async fn active_invite(room: &Room, event: &Value) -> Option<(Invite,
         })
     {
         for event_type in slot_types(&parsed.slot) {
-            if let Some(content) = super::fetched_slot(room, event_type, &parsed.slot).await {
+            if let Ok(Some(content)) = super::fetched_slot(room, event_type, &parsed.slot).await {
                 values.push(serde_json::json!({"type":event_type, "state_key":parsed.slot, "content":content}));
                 break;
             }
@@ -560,7 +666,6 @@ pub(super) async fn active_invite(room: &Room, event: &Value) -> Option<(Invite,
             "m.room.create",
             "m.room.power_levels",
             "org.matrix.msc3401.call.member",
-            "m.call.member",
         ] {
             values.extend(cached_state(room, event_type).await);
         }
@@ -775,20 +880,20 @@ mod tests {
             .await;
 
         reads.reset();
-        watcher.step(&core, &client, 0, &HashSet::new()).await;
+        watcher.step(&core, &client, 0, None).await;
         assert_eq!(
             reads.state(),
-            2,
-            "the first pass reads both call member types"
+            1,
+            "the first pass reads the call member state"
         );
 
         reads.reset();
         for _ in 0..10 {
-            watcher.step(&core, &client, 0, &HashSet::new()).await;
+            watcher.step(&core, &client, 0, Some(&HashSet::new())).await;
         }
         let other = room_id!("!other:example.org").to_owned();
         watcher
-            .step(&core, &client, 0, &HashSet::from([other]))
+            .step(&core, &client, 0, Some(&HashSet::from([other])))
             .await;
         assert_eq!(
             reads.state(),
@@ -801,14 +906,19 @@ mod tests {
                 &core,
                 &client,
                 0,
-                &HashSet::from([room.room_id().to_owned()]),
+                Some(&HashSet::from([room.room_id().to_owned()])),
             )
             .await;
         assert_eq!(
             reads.state(),
-            2,
+            1,
             "an update to the room reads its call state again"
         );
+    }
+
+    #[test]
+    fn an_idle_watcher_has_nothing_to_wake_for() {
+        assert_eq!(Watcher::default().next_wake(crate::now_ms()), None);
     }
 
     #[tokio::test]
@@ -829,7 +939,7 @@ mod tests {
             .await;
 
         reads.reset();
-        watcher.step(&core, &client, 0, &HashSet::new()).await;
+        watcher.step(&core, &client, 0, None).await;
         assert_eq!(reads.state(), 0);
     }
 

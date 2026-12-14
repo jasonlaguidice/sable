@@ -18,7 +18,7 @@ import { goto } from '#lib/test-support/app-navigation.js';
 
 import { recordCallDebug } from './call-debug.svelte.js';
 import { CallSession } from './call-session.svelte.js';
-import { takeCallSnapshot } from './call-snapshot';
+import { pendingReport } from '#lib/features/feedback/report-problem.svelte.js';
 import type { CallPin } from './call-layout';
 import type { CallParticipant } from './call-transport';
 import { idleTransportState } from './call-transport';
@@ -83,6 +83,7 @@ function mountBothSharing(
         backend_id: null,
         joined_ts: 0,
         screen_sharing: false,
+        deafened: false,
       },
       {
         user_id: otherUserId,
@@ -91,6 +92,7 @@ function mountBothSharing(
         backend_id: null,
         joined_ts: 0,
         screen_sharing: false,
+        deafened: false,
       },
     ],
     transport: {
@@ -280,7 +282,6 @@ test('the debug overlay follows its own switch under developer tools', () => {
   preferences.developerTools = true;
   recordCallDebug({
     requested: 'auto',
-    nativeForced: false,
     mode: 'compatibility',
     reason: undefined,
     stickyAvailable: undefined,
@@ -305,11 +306,121 @@ test('the debug overlay follows its own switch under developer tools', () => {
   }
 });
 
-test('reporting a problem from a call opens the bug report with a call snapshot', async () => {
+test('reporting a problem from a call opens the support room with a call snapshot', async () => {
   mountBothSharing();
   await userEvent.setup().click(screen.getByRole('button', { name: 'Report a problem' }));
   await vi.waitFor(() => {
     expect(goto).toHaveBeenCalledOnce();
   });
-  expect(takeCallSnapshot()).toMatchObject({ lifecycle: 'active', members: 2, participants: 1 });
+  expect(goto).toHaveBeenCalledWith(expect.stringContaining('/to/%23general%3Asable.moe'));
+  expect(pendingReport.current?.room).toBe('#general:sable.moe');
+  expect(pendingReport.current?.description).toContain('"lifecycle": "active"');
+  expect(pendingReport.current?.description).toContain('"members": 2');
+  pendingReport.current = null;
+});
+
+function watchingScreenWith(other: CallParticipant) {
+  const session = new CallSession({} as CoreClient);
+  session.lifecycle = 'active';
+  session.mediaReady = true;
+  session.watchedScreenShareIds = [shared.id];
+  session.transport = {
+    ...idleTransportState(),
+    connection: 'connected',
+    self: { identity: '@here:x', local: true },
+    participants: [{ identity: '@there:x', screenShare: shared }, other],
+  };
+  return session;
+}
+
+test('collapses the participant strip and still shows who is speaking', async () => {
+  const user = userEvent.setup();
+  const session = watchingScreenWith({
+    identity: '@talker:x',
+    microphone: { id: 'mic', muted: false, subscribed: true },
+    speaking: true,
+  });
+  const { container } = render(CallViewHarness, { session, members: [] });
+  const strip = () => screen.queryByRole('list', { name: /participants?$/ });
+
+  expect(strip()).toBeInTheDocument();
+  expect(container.querySelector('.speakers')).not.toBeInTheDocument();
+
+  await user.click(screen.getByRole('button', { name: 'Hide participants', expanded: true }));
+  expect(session.participantsCollapsed).toBe(true);
+  expect(strip()).not.toBeInTheDocument();
+  expect(container.querySelector('.featured video')).toBeInTheDocument();
+  expect(container.querySelector('.speakers')).toHaveTextContent('@talker:x');
+
+  session.transport = {
+    ...session.transport,
+    participants: session.transport.participants.map((participant) =>
+      participant.identity === '@talker:x' ? { ...participant, speaking: false } : participant
+    ),
+  };
+  await vi.waitFor(() => {
+    expect(container.querySelector('.speakers')).not.toBeInTheDocument();
+  });
+
+  await user.click(screen.getByRole('button', { name: 'Show participants', expanded: false }));
+  expect(session.participantsCollapsed).toBe(false);
+  expect(strip()).toBeInTheDocument();
+});
+
+function collapsedOnScreen() {
+  const session = watchingScreenWith({
+    identity: '@third:x',
+    camera: { id: 'cam', muted: false, subscribed: true },
+  });
+  session.participantsCollapsed = true;
+  return { session, ...render(CallViewHarness, { session, members: [] }) };
+}
+
+test('a screen shared while participants are collapsed can still be watched', async () => {
+  const { session } = collapsedOnScreen();
+  expect(screen.queryByRole('list', { name: /participants?$/ })).not.toBeInTheDocument();
+
+  session.transport = {
+    ...session.transport,
+    participants: session.transport.participants.map((participant) =>
+      participant.identity === '@third:x'
+        ? { ...participant, screenShare: { ...shared, id: 'new' } }
+        : participant
+    ),
+  };
+
+  const strip = await screen.findByRole('list', { name: '1 participant' });
+  expect(
+    within(strip).getByRole('button', { name: 'Watch @third:x’s screen' })
+  ).toBeInTheDocument();
+  expect(within(strip).queryByText('@here:x')).not.toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Show participants' })).toBeInTheDocument();
+});
+
+test('participants come back when the spotlight ends while they are collapsed', async () => {
+  const { session } = collapsedOnScreen();
+
+  session.transport = {
+    ...session.transport,
+    participants: session.transport.participants.map((participant) =>
+      participant.identity === '@there:x' ? { identity: '@there:x' } : participant
+    ),
+  };
+  await vi.waitFor(() => {
+    expect(session.participantsCollapsed).toBe(false);
+  });
+
+  session.transport = {
+    ...session.transport,
+    participants: session.transport.participants.map((participant) =>
+      participant.identity === '@there:x' ? { ...participant, screenShare: shared } : participant
+    ),
+  };
+  expect(await screen.findByRole('list', { name: /participants?$/ })).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Hide participants' })).toBeInTheDocument();
+});
+
+test('offers no participant collapse in the grid', () => {
+  mountBothSharing({ identity: 'me:AAAA', local: true }, [], '@there:x', []);
+  expect(screen.queryByRole('button', { name: 'Hide participants' })).not.toBeInTheDocument();
 });

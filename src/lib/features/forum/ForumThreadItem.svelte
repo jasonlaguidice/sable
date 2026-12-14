@@ -74,6 +74,8 @@
   );
   let deleteOpen = $state(false);
   let sheetOpen = $state(false);
+  let hovered = $state(false);
+  let focused = $state(false);
 
   let displayName = $derived(sender.name);
   let summary = $derived(replyPreviewBody(thread.item.content).replace(/\s+/g, ' ').trim());
@@ -118,6 +120,7 @@
     onPin: onPin ? () => onPin(thread.eventId) : undefined,
     pinned,
     onDelete: canDelete ? () => (deleteOpen = true) : undefined,
+    deleteLabel: 'forum.deleteThread',
   });
   const openMessageMenu = useMessageMenu();
   const rowPress = new LongPress({
@@ -150,6 +153,11 @@
     onpointerup={rowPress.end}
     onpointercancel={rowPress.end}
     oncontextmenu={openContextMenu}
+    onpointerenter={(event) => (hovered = event.pointerType !== 'touch')}
+    onpointerleave={() => (hovered = false)}
+    onfocusin={() => (focused = true)}
+    onfocusout={(event) =>
+      (focused = event.currentTarget.contains(event.relatedTarget as Node | null))}
   >
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
     <div
@@ -243,15 +251,16 @@
         </div>
       {/if}
     </div>
-    <MessageActions {...actions} />
+    <MessageActions {...actions} engaged={hovered || focused} />
   </article>
 </li>
 
 <DeleteMessageDialog
   bind:open={deleteOpen}
-  preview={thread.preview}
   title={i18n.t('forum.deleteThreadTitle')}
-  description={i18n.t('forum.deleteThreadExplain')}
+  description={thread.title
+    ? i18n.t('forum.deleteNamedThreadExplain', { title: thread.title })
+    : i18n.t('forum.deleteThreadExplain')}
   confirmLabel={i18n.t('forum.deleteThread')}
   onConfirm={(reason) => onDelete(thread.eventId, reason)}
 />
@@ -299,7 +308,8 @@
     background: var(--surface-container-hover);
   }
 
-  @media (any-hover: hover) and (any-pointer: fine) {
+  /* Not any-hover: phones report it, and a tap there shows actions that vanish on release. */
+  @media (hover: hover) and (pointer: fine) {
     .forum-thread-card:hover :global(.message-actions),
     .forum-thread-card:focus-within :global(.message-actions) {
       opacity: 1;

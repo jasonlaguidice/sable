@@ -50,7 +50,7 @@
 
   let hasAlerts = $derived(alertProviders.some((provider) => provider.priority !== null));
 
-  const messagesHref = $derived(resolve(preferences.showHome ? '/(app)/home' : '/(app)/rooms'));
+  const messagesHref = $derived(resolve(preferences.showHome ? '/(app)/home' : '/(app)/direct'));
   const mobileTools = $derived([
     { href: messagesHref, icon: ChatsIcon, label: 'nav.messages' },
     {
@@ -61,7 +61,7 @@
     { href: resolve('/(app)/inbox'), icon: BellIcon, label: 'nav.inbox' },
   ] as const);
   const mobileSlotCount = $derived(mobileTools.length + 1 + (hasAlerts ? 1 : 0));
-  const roomListPaths = $derived([messagesHref, '/direct', '/space/']);
+  const roomListPaths = $derived([messagesHref, '/rooms', '/direct', '/space/']);
   const desktopTools = [
     { href: resolve('/(app)/inbox'), icon: BellIcon, label: 'nav.inbox' },
     { href: resolve('/(app)/settings'), icon: GearIcon, label: 'nav.settings' },
@@ -244,10 +244,10 @@
     box-sizing: border-box;
     color: var(--surface-on-container);
     display: flex;
-    flex: 0 0 var(--sidebar-footer-height);
+    flex: 0 0 calc(var(--sidebar-footer-height) + var(--edge-inset-bottom));
     justify-content: space-between;
-    min-height: var(--sidebar-footer-height);
-    padding: 0 var(--space-300);
+    min-height: calc(var(--sidebar-footer-height) + var(--edge-inset-bottom));
+    padding: 0 var(--space-300) var(--edge-inset-bottom);
   }
 
   .desktop-tool-actions {

@@ -45,7 +45,8 @@
 }
 
 .composer {
-  background: var(--surface-var-container);
+  backdrop-filter: var(--composer-backdrop, none);
+  background: var(--composer-container, var(--surface-var-container));
   border: var(--border-width) solid var(--surface-var-container-line);
   border-radius: var(--radius);
   color: var(--surface-var-on-container);
@@ -197,7 +198,8 @@
 }
 
 .composer-send,
-.composer-voice {
+.composer-voice,
+.composer-newline {
   border-radius: var(--radius);
   color: var(--primary-main);
   height: var(--target);
@@ -206,12 +208,14 @@
   width: var(--target);
 }
 
-.composer-voice {
+.composer-voice,
+.composer-newline {
   color: var(--surface-var-on-container);
 }
 
 .composer-send::after,
-.composer-voice::after {
+.composer-voice::after,
+.composer-newline::after {
   border-radius: inherit;
   content: '';
   inset: calc((var(--target) - var(--target-hit)) / 2);
@@ -223,10 +227,17 @@
   color: var(--sec-main);
 }
 
+.composer-send[aria-busy='true']:disabled {
+  color: var(--primary-main);
+  opacity: 1;
+}
+
 .composer-send:not(:disabled):hover,
 .composer-send:not(:disabled):focus-visible,
 .composer-voice:not(:disabled):hover,
-.composer-voice:not(:disabled):focus-visible {
+.composer-voice:not(:disabled):focus-visible,
+.composer-newline:hover,
+.composer-newline:focus-visible {
   background: var(--surface-container-hover);
 }
 

@@ -64,9 +64,7 @@
 >
   <div class="schedule">
     <h2>{i18n.t('composer.scheduleTitle')}</h2>
-    {#if encrypted !== true}
-      <p class="explain">{i18n.t('composer.scheduleExplain')}</p>
-    {/if}
+    <p class="explain">{i18n.t('composer.scheduleExplain')}</p>
 
     {#if empty}
       <Alert variant="warning">{i18n.t('composer.scheduleEmpty')}</Alert>

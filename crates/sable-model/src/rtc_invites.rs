@@ -27,10 +27,7 @@ fn kind(value: &Value) -> &str {
 }
 
 fn invite_type(value: &Value) -> bool {
-    matches!(
-        kind(value),
-        "m.rtc.invite" | "m.rtc.notification" | NOTIFICATION_EVENT_TYPE
-    )
+    matches!(kind(value), "m.rtc.invite" | NOTIFICATION_EVENT_TYPE)
 }
 
 fn decline_type(value: &Value) -> bool {
@@ -301,10 +298,7 @@ impl Invitations {
             }
             return;
         }
-        if matches!(
-            event_type,
-            "org.matrix.msc3401.call.member" | "m.call.member"
-        ) {
+        if event_type == "org.matrix.msc3401.call.member" {
             if let (Some(sender), Some(key)) =
                 (value["sender"].as_str(), value["state_key"].as_str())
             {
@@ -519,7 +513,6 @@ impl Invitations {
                     Some("leave") => event["origin_server_ts"]
                         .as_u64()
                         .is_some_and(|ts| ts >= invite.origin()),
-                    None => kind(event) == RTC_MEMBER_EVENT_TYPE && content.get("member").is_some(),
                     _ => false,
                 }
             })
@@ -538,6 +531,20 @@ impl Invitations {
             .filter(|invite| invite.expires > now)
             .map(|invite| invite.slot.clone())
             .collect()
+    }
+
+    /// When the first invitation still counting lapses, or `None` once none can.
+    #[must_use]
+    pub fn next_expiry(&self, now: u64) -> Option<u64> {
+        self.entries
+            .values()
+            .filter(|entry| !entry.removed && entry.expires > now)
+            .filter_map(|entry| entry.invite.as_ref())
+            .chain(self.legacy.values())
+            .chain(self.shown.values())
+            .map(|invite| invite.expires)
+            .filter(|expires| *expires > now)
+            .min()
     }
 
     #[must_use]

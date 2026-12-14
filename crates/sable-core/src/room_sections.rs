@@ -1,5 +1,6 @@
 //! The sidebar's sections, favourites, space trees and badges, built from the room list rows.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
@@ -10,6 +11,7 @@ use matrix_sdk::ruma::OwnedRoomId;
 use sable_model::space_graph::{SpaceGraph, SpaceNode};
 
 use crate::api::rooms::RoomKind;
+use crate::notifications::badge::PushBadgeRoom;
 use crate::protocol::{
     BadgeModeView, NotificationModeView, RoomBadgeView, RoomListItemView, RoomListOptionsView,
     RoomSectionView, RoomSectionsUpdate, RoomSortView, RoomSpacesView, RoomStateView, RoomTag,
@@ -28,6 +30,11 @@ pub(crate) struct RoomSections {
     badges: Vec<RoomBadgeView>,
     quiet_rooms: Vec<OwnedRoomId>,
     app_badge: u32,
+    #[cfg_attr(
+        not(any(target_os = "ios", test)),
+        expect(dead_code, reason = "only the iOS notification extension reads it")
+    )]
+    push_badge: BTreeMap<String, PushBadgeRoom>,
     room_spaces: Arc<Vec<RoomSpacesView>>,
     space_inputs: Option<u64>,
 }
@@ -66,13 +73,21 @@ impl RoomSections {
                 })
             })
             .collect();
-        let app_badge = rows
+        let push_badge: BTreeMap<_, _> = rows
             .iter()
             .filter(|row| joined(row) && !is_space(row))
             .map(|row| {
                 let counts = lists.badge(row);
-                counts.notifying.max(counts.highlight)
+                let room = PushBadgeRoom {
+                    count: counts.notifying.max(counts.highlight),
+                    every: lists.badge_mode(row) == Some(BadgeModeView::All),
+                };
+                (row.room_id.to_string(), room)
             })
+            .collect();
+        let app_badge = push_badge
+            .values()
+            .map(|room| room.count)
             .fold(0, u32::saturating_add);
 
         let space_inputs = Some(space_inputs(rows));
@@ -87,9 +102,18 @@ impl RoomSections {
             badges,
             quiet_rooms,
             app_badge,
+            push_badge,
             room_spaces,
             space_inputs,
         }
+    }
+
+    #[cfg_attr(
+        not(any(target_os = "ios", test)),
+        expect(dead_code, reason = "only the iOS notification extension reads it")
+    )]
+    pub(crate) const fn push_badge(&self) -> &BTreeMap<String, PushBadgeRoom> {
+        &self.push_badge
     }
 
     pub(crate) fn update(&mut self, next: Self) -> Option<RoomSectionsUpdate> {
@@ -142,6 +166,7 @@ fn space_inputs(rows: &[Row]) -> u64 {
         for edge in &row.space_children {
             edge.room_id.hash(&mut hasher);
             edge.via.hash(&mut hasher);
+            edge.private.hash(&mut hasher);
         }
         row.space_children.len().hash(&mut hasher);
     }
@@ -167,17 +192,39 @@ const fn add_unread(total: &mut RoomUnreadView, counts: RoomUnreadView) {
     total.marked |= counts.marked;
 }
 
-/// A muted room's counts are already empty.
-fn badge_counts(row: &Row, quiet: bool, options: &RoomListOptionsView) -> RoomUnreadView {
-    let counts = row.counts;
+/// `None` for a muted room.
+fn badge_mode(
+    row: &Row,
+    quiet: bool,
+    shown: bool,
+    options: &RoomListOptionsView,
+) -> Option<BadgeModeView> {
     let mode = match row.notification.room {
-        Some(NotificationModeView::Mute) => return counts,
+        Some(NotificationModeView::Mute) => return None,
         Some(NotificationModeView::All) => BadgeModeView::All,
         Some(NotificationModeView::Mentions) => BadgeModeView::Mentions,
         None if row.is_direct => options.badge_default_direct,
         None => options.badge_default_group,
     };
-    match if quiet { BadgeModeView::Quiet } else { mode } {
+    Some(match (quiet || mode == BadgeModeView::Quiet, shown) {
+        (true, true) => BadgeModeView::Mentions,
+        (true, false) => BadgeModeView::Quiet,
+        (false, _) => mode,
+    })
+}
+
+/// A muted room's counts are already empty.
+fn badge_counts(
+    row: &Row,
+    quiet: bool,
+    shown: bool,
+    options: &RoomListOptionsView,
+) -> RoomUnreadView {
+    let counts = row.counts;
+    let Some(mode) = badge_mode(row, quiet, shown, options) else {
+        return counts;
+    };
+    match mode {
         BadgeModeView::Quiet => RoomUnreadView {
             unread: counts.highlight,
             notifying: 0,
@@ -238,7 +285,7 @@ impl<'a> Lists<'a> {
             .iter()
             .filter(|row| is_space(row) && joined(row) && !row.is_tombstoned)
             .flat_map(|space| &space.space_children)
-            .filter(|edge| !edge.via.is_empty())
+            .filter(|edge| edge.lists_room())
             .map(|edge| edge.room_id.as_str())
             .collect();
 
@@ -267,7 +314,21 @@ impl<'a> Lists<'a> {
     }
 
     fn badge(&self, row: &Row) -> RoomUnreadView {
-        badge_counts(row, self.quiet.contains(row.room_id.as_str()), self.options)
+        badge_counts(
+            row,
+            self.quiet.contains(row.room_id.as_str()),
+            self.options.shown_rooms.contains(&row.room_id),
+            self.options,
+        )
+    }
+
+    fn badge_mode(&self, row: &Row) -> Option<BadgeModeView> {
+        badge_mode(
+            row,
+            self.quiet.contains(row.room_id.as_str()),
+            self.options.shown_rooms.contains(&row.room_id),
+            self.options,
+        )
     }
 
     fn grouped(&self, key: &str) -> bool {
@@ -282,6 +343,20 @@ impl<'a> Lists<'a> {
         match sort {
             RoomSortView::Recent => {
                 rows.sort_by_key(|row| self.position.get(row.room_id.as_str()).copied());
+            }
+            RoomSortView::UnreadFirst => {
+                rows.sort_by(|left, right| {
+                    let left_unread = has_unread(self.badge(left));
+                    let right_unread = has_unread(self.badge(right));
+                    match (left_unread, right_unread) {
+                        (true, false) => Ordering::Less,
+                        (false, true) => Ordering::Greater,
+                        _ => self
+                            .position
+                            .get(left.room_id.as_str())
+                            .cmp(&self.position.get(right.room_id.as_str())),
+                    }
+                });
             }
             RoomSortView::NameAsc | RoomSortView::NameDesc => {
                 let mut keyed: Vec<_> = rows
@@ -379,7 +454,17 @@ impl<'a> Lists<'a> {
 
     fn space(&self, space: &'a Row) -> RoomSectionView {
         let key = space.room_id.as_str();
-        let tree = SpaceTree::new(self.rows, self.options.subspace_depth).build(space);
+        let mut tree = SpaceTree::new(self.rows, self.options.subspace_depth).build(space);
+        let sort = self
+            .options
+            .space_sorts
+            .get(key)
+            .copied()
+            .unwrap_or(self.options.space_sort)
+            .room_sort();
+        if let Some(sort) = sort {
+            self.sort_tree(&mut tree, sort);
+        }
         let calendars = tree
             .iter()
             .filter_map(|node| match node {
@@ -406,7 +491,7 @@ impl<'a> Lists<'a> {
                     favourites.push(*row);
                 }
             });
-            self.sort(&mut favourites, self.options.room_sort);
+            self.sort(&mut favourites, sort.unwrap_or(self.options.room_sort));
         }
         let shown = if grouped {
             self.without_favourites(tree)
@@ -441,6 +526,34 @@ impl<'a> Lists<'a> {
             unread,
             unread_rooms,
             descendants,
+        }
+    }
+
+    /// Subspaces keep their canonical place below the rooms.
+    fn sort_tree(&self, nodes: &mut [SpaceTreeNodeView], sort: RoomSortView) {
+        let mut rows: Vec<&'a Row> = nodes
+            .iter()
+            .filter_map(|node| match node {
+                SpaceTreeNodeView::Room { room_id, .. } => {
+                    self.by_id.get(room_id.as_str()).copied()
+                }
+                _ => None,
+            })
+            .collect();
+        self.sort(&mut rows, sort);
+        let rank: HashMap<&str, usize> = rows
+            .iter()
+            .enumerate()
+            .map(|(index, row)| (row.room_id.as_str(), index))
+            .collect();
+        nodes.sort_by_key(|node| match node {
+            SpaceTreeNodeView::Room { room_id, .. } => (false, rank.get(room_id.as_str()).copied()),
+            _ => (true, None),
+        });
+        for node in nodes {
+            if let SpaceTreeNodeView::Category { children, .. } = node {
+                self.sort_tree(children, sort);
+            }
         }
     }
 

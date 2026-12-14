@@ -13,8 +13,9 @@ use super::cold::{
 };
 use super::device_activity::DEVICE_ACTIVITY_EVENT;
 use super::media::{
-    PUSH_AVATAR_SIZE, PUSH_IMAGE_HEIGHT, PUSH_IMAGE_WIDTH, PUSH_MEDIA_DIRECTORY, PushImage,
-    PushMedia, cached_push_media, message_image, prune_push_media, push_sender_name,
+    PUSH_AVATAR_SIZE, PUSH_IMAGE_HEIGHT, PUSH_IMAGE_WIDTH, PUSH_MEDIA_DIRECTORY,
+    PUSH_MEDIA_RESERVE, PUSH_MEDIA_TIMEOUT, PushImage, PushMedia, cached_push_media,
+    fetch_push_media, message_image, prune_push_media, push_sender_name,
 };
 use super::push_cache;
 use super::view::fetch_push_event_with;
@@ -52,6 +53,22 @@ pub struct PushSession {
     host: push_cache::ColdHost,
     store_dir: std::path::PathBuf,
     pub(super) room_id: ruma::OwnedRoomId,
+}
+
+/// A notification reply as it was sent: `text` drops a profile shorthand, and `profile` is
+/// set when it went out as a per-message profile.
+#[derive(Debug, serde::Serialize)]
+pub struct SentReply {
+    pub text: String,
+    pub profile: Option<SentProfile>,
+}
+
+/// `avatar` is a cached file path.
+#[derive(Debug, serde::Serialize)]
+pub struct SentProfile {
+    pub id: String,
+    pub name: String,
+    pub avatar: Option<String>,
 }
 
 const READ_ROOMS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -235,6 +252,14 @@ impl PushSession {
     }
 
     pub async fn fetch(&self, event_id: &str) -> PushFetchView {
+        self.fetch_marked(event_id, &|_| {}).await
+    }
+
+    pub async fn fetch_marked(
+        &self,
+        event_id: &str,
+        mark: &(dyn Fn(&'static str) + Sync),
+    ) -> PushFetchView {
         let Ok(event_id) = EventId::parse(event_id) else {
             return PushFetchView::Unavailable;
         };
@@ -251,10 +276,14 @@ impl PushSession {
                 setup.clone(),
                 &self.room_id,
                 &event_id,
+                mark,
             ))
         };
         let result = fetch().await;
-        if matches!(result, PushFetchView::Unavailable) && self.host.refresh().await {
+        if matches!(result, PushFetchView::Unavailable) && {
+            mark("fetch_refresh");
+            self.host.refresh().await
+        } {
             fetch().await
         } else {
             result
@@ -347,12 +376,18 @@ impl PushSession {
 
     /// `sender` asks for the avatars, `content` for the message's image and per-message
     /// profile; leave out the content when the notification may not show the message.
+    /// `payload_avatar` is the sender avatar the SDK resolved with the pushed event, which
+    /// this store may have no member for. Pictures not fetched before `deadline` are omitted;
+    /// the avatars are fetched before the message's image.
     pub async fn media(
         &self,
         sender: Option<&str>,
         payload_name: Option<&str>,
+        payload_avatar: Option<&str>,
         content: Option<&serde_json::Value>,
+        deadline: tokio::time::Instant,
     ) -> PushMedia {
+        let deadline = deadline.checked_sub(PUSH_MEDIA_RESERVE).unwrap_or(deadline);
         let sender_name = self.sender_name(sender, payload_name, content).await;
         let client = self.host.client();
         let Some(room) = client.get_room(&self.room_id) else {
@@ -365,21 +400,8 @@ impl PushSession {
         let profile_avatar = profile
             .as_ref()
             .and_then(|profile| profile.avatar_url.as_deref());
-        let sender_url = match (profile_avatar, sender) {
-            (Some(url), _) => Some(url)
-                .filter(|url| !url.is_empty())
-                .map(ruma::OwnedMxcUri::from),
-            (None, Some(sender)) => match ruma::UserId::parse(sender) {
-                Ok(sender) => room
-                    .get_member_no_sync(&sender)
-                    .await
-                    .ok()
-                    .flatten()
-                    .and_then(|member| member.avatar_url().map(ToOwned::to_owned)),
-                Err(_) => None,
-            },
-            (None, None) => None,
-        };
+        let sender_url =
+            sender_avatar_url(client, &room, sender, payload_avatar, profile_avatar).await;
         let room_url = match sender {
             Some(_) => crate::view::room_avatar_url(&room)
                 .await
@@ -401,10 +423,26 @@ impl PushSession {
                 .map(ToOwned::to_owned)
         });
         let own_url = own.and_then(|member| member.avatar_url().map(ToOwned::to_owned));
+        let reply_as = match sender {
+            Some(_) => crate::personas::stored_reply_profile(client, &self.room_id)
+                .await
+                .inspect_err(|error| tracing::warn!("reply profile unavailable: {error}"))
+                .ok()
+                .flatten()
+                .and_then(|profile| profile.display_name)
+                .or_else(|| own_name.clone()),
+            None => None,
+        };
         let room_name = match sender {
             Some(_) => super::view::direct_name(&room)
                 .await
                 .or_else(|| room.cached_display_name().map(|name| name.to_string())),
+            None => None,
+        };
+        let direct = match sender {
+            Some(_) => {
+                Some(room.is_direct().await.unwrap_or(false) && crate::view::is_one_to_one(&room))
+            }
             None => None,
         };
         let image = match content {
@@ -415,48 +453,46 @@ impl PushSession {
         };
         let directory = self.store_dir.join(PUSH_MEDIA_DIRECTORY);
         prune_push_media(&directory).await;
+        let fetch = |source: Option<ruma::events::room::MediaSource>, bounds| {
+            let directory = &directory;
+            async move {
+                fetch_push_media(client, directory, source.ok_or("no_url")?, bounds, deadline).await
+            }
+        };
         let avatar = |url: Option<ruma::OwnedMxcUri>| {
-            let source = url.map(ruma::events::room::MediaSource::Plain);
-            cached_push_media(
-                client,
-                &directory,
-                source,
+            fetch(
+                url.map(ruma::events::room::MediaSource::Plain),
                 Some((PUSH_AVATAR_SIZE, PUSH_AVATAR_SIZE)),
             )
         };
-        let (sender, room, own_avatar, image) = futures_util::join!(
-            avatar(sender_url),
-            avatar(room_url),
-            avatar(own_url),
-            cached_push_media(
-                client,
-                &directory,
-                image,
-                Some((PUSH_IMAGE_WIDTH, PUSH_IMAGE_HEIGHT))
-            ),
-        );
+        let (sender, room, own_avatar) =
+            futures_util::join!(avatar(sender_url), avatar(room_url), avatar(own_url));
+        let image = fetch(image, Some((PUSH_IMAGE_WIDTH, PUSH_IMAGE_HEIGHT))).await;
+        let (room, own_avatar, image) = (room.ok(), own_avatar.ok(), image.ok());
         PushMedia {
             sender_name,
-            sender: sender.map(|(path, _)| path),
+            sender_avatar_issue: sender.as_ref().err().copied(),
+            sender: sender.ok().map(|(path, _)| path),
             sender_profile: profile.and_then(|profile| profile.id.or(profile.display_name)),
             room: room.map(|(path, _)| path),
             image: image.map(|(path, mimetype)| PushImage { path, mimetype }),
             own_name,
+            reply_as,
             own_avatar: own_avatar.map(|(path, _)| path),
             room_name,
+            direct,
         }
     }
 
-    /// Sends `text` to the room, then marks `event_id` read, and returns the body that was
-    /// sent, which drops a profile shorthand. Retrying with the same `transaction_id` never
-    /// sends it twice.
+    /// Sends `text` to the room, then marks `event_id` read, and returns what was sent.
+    /// Retrying with the same `transaction_id` never sends it twice.
     pub async fn reply(
         &self,
         text: &str,
         transaction_id: &str,
         event_id: &str,
         private_receipt: bool,
-    ) -> Option<String> {
+    ) -> Option<SentReply> {
         let room = self.host.client().get_room(&self.room_id)?;
         let (text, profile) = match self
             .host
@@ -481,20 +517,58 @@ impl PushSession {
             crate::personas::stamp_profile(&mut content, profile);
         }
         let transaction = ruma::OwnedTransactionId::from(transaction_id);
-        let sent = self
-            .host
-            .retry(|| {
-                room.send_raw("m.room.message", content.clone())
-                    .with_transaction_id(&transaction)
-                    .into_future()
-            })
-            .await;
+        let message = self.host.retry(|| {
+            room.send_raw("m.room.message", content.clone())
+                .with_transaction_id(&transaction)
+                .into_future()
+        });
+        let (sent, profile) = futures_util::join!(message, self.sent_profile(&room, profile));
         if let Err(error) = sent {
             tracing::warn!("notification reply not sent: {error}");
             return None;
         }
         self.mark_read(event_id, private_receipt).await;
-        Some(text)
+        Some(SentReply { text, profile })
+    }
+
+    async fn sent_profile(
+        &self,
+        room: &matrix_sdk::Room,
+        profile: Option<crate::protocol::PerMessageProfileView>,
+    ) -> Option<SentProfile> {
+        let profile = profile?;
+        let name = match profile.display_name {
+            Some(name) => name,
+            None => room
+                .get_member_no_sync(room.own_user_id())
+                .await
+                .ok()
+                .flatten()
+                .and_then(|member| {
+                    member
+                        .display_name()
+                        .and_then(visible_name)
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_else(|| room.own_user_id().to_string()),
+        };
+        let source = profile
+            .avatar_url
+            .as_deref()
+            .and_then(crate::media::mxc_only)
+            .map(|url| ruma::events::room::MediaSource::Plain(url.into()));
+        let avatar = cached_push_media(
+            self.host.client(),
+            &self.store_dir.join(PUSH_MEDIA_DIRECTORY),
+            source,
+            Some((PUSH_AVATAR_SIZE, PUSH_AVATAR_SIZE)),
+        )
+        .await;
+        Some(SentProfile {
+            id: profile.id.unwrap_or_else(|| name.clone()),
+            name,
+            avatar: avatar.map(|(path, _)| path),
+        })
     }
 
     /// In the event's thread, or the main timeline, as the app's timelines would.
@@ -561,11 +635,47 @@ pub async fn cold_push_media(
     content: Option<&serde_json::Value>,
 ) -> PushMedia {
     match PushSession::cached(&cold_push_store_dir(data_dir), user_id, device_id, room_id).await {
-        Some(session) => session.media(sender, payload_name, content).await,
+        Some(session) => {
+            let deadline = tokio::time::Instant::now() + PUSH_MEDIA_TIMEOUT;
+            session
+                .media(sender, payload_name, None, content, deadline)
+                .await
+        }
         None => PushMedia {
             sender_name: push_sender_name(sender, payload_name, content),
             ..PushMedia::default()
         },
+    }
+}
+
+/// Per-message profile, then the nickname override (a cleared one means none), then the avatar
+/// resolved with the push, then the sender's member avatar.
+async fn sender_avatar_url(
+    client: &matrix_sdk::Client,
+    room: &matrix_sdk::Room,
+    sender: Option<&str>,
+    payload_avatar: Option<&str>,
+    profile_avatar: Option<&str>,
+) -> Option<ruma::OwnedMxcUri> {
+    let nickname_avatar = match (profile_avatar, sender) {
+        (None, Some(sender)) => crate::profile_overrides::notification_avatar(client, sender).await,
+        _ => None,
+    };
+    match (profile_avatar, nickname_avatar, payload_avatar, sender) {
+        (Some(url), _, _, _) | (None, None, Some(url), Some(_)) => {
+            crate::media::mxc_only(url).map(ruma::OwnedMxcUri::from)
+        }
+        (None, Some(url), _, _) => url.map(ruma::OwnedMxcUri::from),
+        (None, None, None, Some(sender)) => match ruma::UserId::parse(sender) {
+            Ok(sender) => room
+                .get_member_no_sync(&sender)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|member| member.avatar_url().map(ToOwned::to_owned)),
+            Err(_) => None,
+        },
+        (None, None, _, None) => None,
     }
 }
 

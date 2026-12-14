@@ -1,6 +1,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { expect, test as base, type Page } from '@playwright/test';
+import { expect, test as base, type BrowserContext, type Page } from '@playwright/test';
+import en from '../../../src/locales/en.json' with { type: 'json' };
 import { AuthFlow } from '../pages/AuthFlow';
 import { AppShell } from '../pages/AppShell';
 import { RoomTimeline } from '../pages/RoomTimeline';
@@ -58,7 +59,7 @@ const SEARCH_SENDER_NAME = 'Alice';
 const SEARCH_MESSAGES_PER_ROOM = 20;
 
 export type SearchCorpus = {
-  statePath: string;
+  context: BrowserContext;
   generalId: string;
   randomId: string;
   clubId: string;
@@ -134,6 +135,37 @@ async function signInThroughUi(page: Page, homeserverUrl: string, username: stri
   await expect(page).toHaveURL(/\/rooms$/, { timeout: 30_000 });
 }
 
+/** storageState saves the non-extractable sealing key as `{}`. A plain session is sealed again when restored. */
+async function unsealSession(page: Page): Promise<void> {
+  await page.evaluate(async () => {
+    const settled = <T>(request: IDBRequest<T>): Promise<T> =>
+      new Promise((resolve, reject) => {
+        request.onsuccess = () => {
+          resolve(request.result);
+        };
+        request.onerror = () => {
+          reject(request.error ?? new Error('Could not unseal the saved session'));
+        };
+      });
+    const database = await settled(indexedDB.open('sable-next-session'));
+    const read = (name: string) =>
+      settled<unknown>(database.transaction('session').objectStore('session').get(name));
+    const key = await read('sealing-key');
+    // WebKit cannot store the key, so its session is already plain.
+    if (key instanceof CryptoKey) {
+      const { iv, data } = (await read('current')) as {
+        iv: Uint8Array<ArrayBuffer>;
+        data: ArrayBuffer;
+      };
+      const bytes = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, data);
+      const store = database.transaction('session', 'readwrite').objectStore('session');
+      store.delete('sealing-key');
+      await settled(store.put(new Uint8Array(bytes), 'current'));
+    }
+    database.close();
+  });
+}
+
 async function saveSignedInState(
   browser: import('@playwright/test').Browser,
   baseURL: string | undefined,
@@ -151,6 +183,9 @@ async function saveSignedInState(
     timeout: 30_000,
   });
   await settle?.(page);
+  // Off the app, so its worker cannot seal the session again.
+  await page.goto('/robots.txt');
+  await unsealSession(page);
   await mkdir(dirname(path), { recursive: true });
   await writeFile(path, JSON.stringify(await context.storageState({ indexedDB: true })));
   await context.close();
@@ -290,62 +325,39 @@ export const test = base.extend<Fixtures, WorkerFixtures>({
         await readerAdmin.join(elsewhereId);
       }
 
-      const statePath = join('tests/e2e/.auth', `search-${suffix}.json`);
-      await saveSignedInState(
-        browser,
-        workerInfo.project.use.baseURL,
-        homeserver.baseUrl,
-        `search-${suffix}`,
-        statePath,
-        async (page) => {
-          const shell = new AppShell(page);
-          for (const roomId of [generalId, randomId, clubhouseId]) {
-            await shell.openRoom(roomId);
-            await expect(
-              page.locator('.timeline-viewport .item[data-event-id]').first()
-            ).toBeVisible({ timeout: 30_000 });
-          }
-          await expect
-            .poll(
-              async () => {
-                const state = (await page.context().storageState({ indexedDB: true })) as {
-                  origins: {
-                    indexedDB?: {
-                      name: string;
-                      stores: { records: { key: unknown }[] }[];
-                    }[];
-                  }[];
-                };
-                return state.origins
-                  .flatMap((origin) => origin.indexedDB ?? [])
-                  .filter((database) => database.name.endsWith('::sable-search'))
-                  .flatMap((database) =>
-                    database.stores.flatMap((store) =>
-                      store.records.map((record) =>
-                        typeof record.key === 'string' ? record.key : ''
-                      )
-                    )
-                  );
-              },
-              { timeout: 150_000, intervals: [1_000] }
-            )
-            .toEqual(
-              expect.arrayContaining(
-                [generalId, randomId, clubhouseId].map((roomId) => `sable.search.room.${roomId}`)
-              )
-            );
-        },
-        async (page) => {
-          await page.addInitScript(() => {
-            localStorage.setItem(
-              'sable-preferences',
-              JSON.stringify({ searchFlushInterval: '20' })
-            );
-          });
-        }
-      );
+      const context = await browser.newContext({
+        baseURL: workerInfo.project.use.baseURL,
+        storageState: SIGNED_OUT,
+      });
+      await context.addInitScript(() => {
+        localStorage.setItem('sable-preferences', JSON.stringify({ searchFlushInterval: '20' }));
+      });
+      const page = await context.newPage();
+      await signInThroughUi(page, homeserver.baseUrl, `search-${suffix}`);
+      const shell = new AppShell(page);
+      for (const roomId of [generalId, randomId, clubhouseId]) {
+        await shell.openRoom(roomId);
+        await expect(page.locator('.timeline-viewport .item[data-event-id]').first()).toBeVisible({
+          timeout: 30_000,
+        });
+      }
+      await page.goto('/search');
+      const field = page.getByRole('combobox', { name: en.common.searchMessages });
+      for (const phrase of ['Welcome to General', 'Welcome to Random', 'Clubhouse notice board']) {
+        await expect
+          .poll(
+            async () => {
+              await field.fill(`"${phrase}"`);
+              return page.locator('.hit-message', { hasText: phrase }).count();
+            },
+            { timeout: 150_000, intervals: [1_000] }
+          )
+          .toBeGreaterThan(0);
+      }
+      await page.close();
 
-      await use({ statePath, generalId, randomId, clubId, clubhouseId, sender });
+      await use({ context, generalId, randomId, clubId, clubhouseId, sender });
+      await context.close();
     },
     { scope: 'worker', timeout: 180_000 },
   ],
@@ -454,11 +466,11 @@ export const test = base.extend<Fixtures, WorkerFixtures>({
     await use(new MatrixAdmin(homeserver.baseUrl, homeserver.accessToken, userId));
   },
 
-  scratchRoom: async ({ bootstrap }, use, testInfo) => {
+  scratchRoom: async ({ admin }, use, testInfo) => {
     const name = `Scratch ${String(testInfo.parallelIndex)} ${testInfo.testId}`;
-    const roomId = await bootstrap.createRoom({ name });
+    const roomId = await admin.createRoom({ name });
     // Sync orders rooms by activity, so an empty one can stay outside the window.
-    await bootstrap.sendMessage(roomId, 'Scratch room opened');
+    await admin.sendMessage(roomId, 'Scratch room opened');
     await use({ roomId, name });
   },
   freshLogin: async ({ page, homeserver }, use, testInfo) => {

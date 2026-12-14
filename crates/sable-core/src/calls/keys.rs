@@ -270,6 +270,15 @@ impl KeyDistributor {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn identity(&self) -> &str {
+        &self.identity
+    }
+
+    pub(crate) fn set_identity(&mut self, identity: String) {
+        self.identity = identity;
+    }
+
     pub(crate) const fn set_wire(&mut self, wire: super::membership::RtcWire) {
         self.wire = wire;
     }
@@ -563,6 +572,7 @@ mod tests {
             expires_at_ms: None,
             foci: Vec::new(),
             screen_sharing: false,
+            deafened: false,
             wire: super::super::membership::RtcWire::Deployed,
             focus_servers: std::collections::HashMap::default(),
         }
@@ -958,6 +968,7 @@ mod sdk_tests {
             expires_at_ms: None,
             foci: Vec::new(),
             screen_sharing: false,
+            deafened: false,
             wire: super::super::membership::RtcWire::Deployed,
             focus_servers: std::collections::HashMap::default(),
         }

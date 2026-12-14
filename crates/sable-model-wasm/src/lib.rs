@@ -111,13 +111,16 @@ pub fn parse_search_query(input: &str) -> Result<String, JsError> {
 }
 
 #[wasm_bindgen(js_name = parseMatrixLink)]
-pub fn parse_matrix_link(href: &str) -> Result<String, JsError> {
-    json(&matrix_link::parse_matrix_link(href))
+pub fn parse_matrix_link(href: &str, link_host: Option<String>) -> Result<String, JsError> {
+    json(&matrix_link::parse_matrix_link(href, link_host.as_deref()))
 }
 
 #[wasm_bindgen(js_name = parseJoinAddress)]
-pub fn parse_join_address(input: &str) -> Result<String, JsError> {
-    json(&matrix_link::parse_join_address(input))
+pub fn parse_join_address(input: &str, link_host: Option<String>) -> Result<String, JsError> {
+    json(&matrix_link::parse_join_address(
+        input,
+        link_host.as_deref(),
+    ))
 }
 
 #[wasm_bindgen(js_name = mentionUri)]
@@ -152,11 +155,17 @@ pub fn drafts_from_text(command: &str, args: &str) -> Result<String, JsError> {
 }
 
 #[wasm_bindgen(js_name = buildInvocation)]
-pub fn build_invocation(command: &str, drafts: &str, prefix: &str) -> Result<String, JsError> {
+pub fn build_invocation(
+    command: &str,
+    drafts: &str,
+    prefix: &str,
+    link_host: Option<String>,
+) -> Result<String, JsError> {
     json(&bot_commands::build_invocation(
         &decode::<BotCommand>(command)?,
         &decode::<ArgumentDrafts>(drafts)?,
         prefix,
+        link_host.as_deref(),
     ))
 }
 
@@ -245,20 +254,35 @@ pub fn active_elsewhere(content: &str, own_device_id: &str, now_ms: f64) -> bool
 }
 
 #[wasm_bindgen(js_name = slashCommandNames)]
-pub fn slash_command_names() -> Result<String, JsError> {
-    json(&slash::SLASH_COMMANDS.as_slice())
+pub fn slash_command_names(developer: bool) -> Result<String, JsError> {
+    json(&slash::command_names(developer))
 }
 
 #[wasm_bindgen(js_name = parseSlash)]
-pub fn parse_slash(body: &str, formatted: Option<String>, now_ms: f64) -> Result<String, JsError> {
-    json(&slash::parse_slash(body, formatted.as_deref(), now_ms))
+pub fn parse_slash(
+    body: &str,
+    formatted: Option<String>,
+    now_ms: f64,
+    link_host: Option<String>,
+) -> Result<String, JsError> {
+    json(&slash::parse_slash(
+        body,
+        formatted.as_deref(),
+        now_ms,
+        link_host.as_deref(),
+    ))
 }
 
 #[wasm_bindgen(js_name = markdownToContent)]
-pub fn markdown_to_content(markdown: &str, pills: &str) -> Result<String, JsError> {
+pub fn markdown_to_content(
+    markdown: &str,
+    pills: &str,
+    link_host: Option<String>,
+) -> Result<String, JsError> {
     json(&markdown::markdown_to_content(
         markdown,
         &decode::<Vec<ComposerPill>>(pills)?,
+        link_host.as_deref(),
     ))
 }
 
@@ -611,9 +635,9 @@ pub fn permission_groups(is_space: bool) -> Result<String, JsError> {
     json(&power_levels::permission_groups(is_space))
 }
 
-#[wasm_bindgen(js_name = levelAt)]
-pub fn level_at(levels: &str, location: &str) -> Result<String, JsError> {
-    json(&power_levels::level_at(
+#[wasm_bindgen(js_name = effectiveLevel)]
+pub fn effective_level(levels: &str, location: &str) -> Result<String, JsError> {
+    json(&power_levels::effective_level(
         &decode::<RoomPowerLevelsView>(levels)?,
         &decode::<PowerLevelLocation>(location)?,
     ))

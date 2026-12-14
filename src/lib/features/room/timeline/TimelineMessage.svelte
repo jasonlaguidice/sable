@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { ReplyView } from '#src/generated/protocol';
+  import CheckIcon from 'phosphor-svelte/lib/CheckIcon';
 
   import './timeline-highlight.css';
   import { mediaProgress } from '#lib/ui/media-progress.svelte.js';
@@ -230,8 +231,8 @@
     actionable={row.actionable}
     onReact={row.actions.onReact}
     {onToggleReaction}
-    onViewReactions={(index: number) => {
-      row.dialogs.open(item, { kind: 'reactions', active: index });
+    onViewReactions={(key: string) => {
+      row.dialogs.open(item, { kind: 'reactions', active: key });
     }}
   />
 {/snippet}
@@ -330,7 +331,10 @@
       `layout-${layout}`,
       {
         collapsed,
+        editing,
         highlighted,
+        selecting: row.selecting,
+        'multi-selected': row.multiSelected,
         pressed: row.press.pressing,
         'has-connected-reply':
           item.in_reply_to !== null && preferences.replyPreviewStyle === 'connected',
@@ -343,6 +347,7 @@
       },
     ]}
     data-selected={selected ? 'true' : undefined}
+    data-multi-selected={row.multiSelected ? 'true' : undefined}
     aria-labelledby={named ? `${labelId}-head` : undefined}
     aria-describedby={`${labelId}-body`}
     style:--pmp-on-light={nameColorOnLight(sender.tint?.color_on_light) ?? undefined}
@@ -354,7 +359,7 @@
     style:--timeline-emote-align={defaultEmoteSize ? 'bottom' : undefined}
     style:transform={row.swipe.offset === 0
       ? undefined
-      : `translateX(${String(-row.swipe.offset)}px)`}
+      : `translateX(calc(${String(-row.swipe.offset)}px * var(--inline-sign)))`}
     style:transition={row.swipe.dragging ? 'none' : undefined}
     onpointerdown={row.pointerDown}
     onpointermove={row.press.move}
@@ -367,12 +372,27 @@
     oncontextmenu={row.openContextMenu}
     {@attach row.attach}
   >
-    {#if row.swipe.offset > 0}
+    {#if row.selecting && row.actionable}
+      <button
+        type="button"
+        class={['select-toggle', { checked: row.multiSelected }]}
+        role="checkbox"
+        aria-checked={row.multiSelected}
+        aria-label={i18n.t(
+          row.multiSelected ? 'timeline.deselectMessageFrom' : 'timeline.selectMessageFrom',
+          { sender: sender.name }
+        )}
+      >
+        <span class="select-box" aria-hidden="true">
+          {#if row.multiSelected}<CheckIcon weight="bold" />{/if}
+        </span>
+      </button>
+    {/if}
+    {#if row.swipeIndicator}
       <TimelineSwipeAction
         offset={row.swipe.offset}
         armed={row.swipe.action !== 'none'}
-        edit={row.swipe.action === 'edit'}
-        members={row.swipeOpensMembers}
+        gesture={row.swipeIndicator}
       />
     {/if}
     {#if layout !== 'compact' && !collapsed}
@@ -517,14 +537,24 @@
               {onMatrixLink}
             />
             <!-- After the body, where the edit happened. -->
-            {#if item.content.edited}
+            {#if item.content.edited && row.actions.onEditHistory && !row.selecting}
+              <button
+                class="edited edited-action"
+                type="button"
+                aria-label={i18n.t('timeline.editHistory')}
+                onclick={row.actions.onEditHistory}>{i18n.t('timeline.edited')}</button
+              >
+            {:else if item.content.edited}
               <span class="edited">{i18n.t('timeline.edited')}</span>
             {/if}
             {@render inlineReceiptSlot()}
           </div>
         {:else if item.content.kind === 'redacted'}
           <div
-            class={{ 'content-bubble': layout === 'bubble', 'has-receipts': inlineReceipts }}
+            class={[
+              'redacted-row',
+              { 'content-bubble': layout === 'bubble', 'has-receipts': inlineReceipts },
+            ]}
             style:--receipt-reserve={inlineReceipts ? `${String(receiptWidth)}px` : undefined}
             {@attach inlineReceipts ? receiptReserve : undefined}
           >
@@ -584,7 +614,13 @@
           {@const target = threadTarget}
           <TimelineThreadSummary
             summary={threadSummary}
+            {roomId}
+            rootId={target}
+            rootSender={item.sender}
+            {members}
+            {currentUserId}
             persona={threadPersona}
+            {preview}
             onOpen={() => {
               onOpenThread(target);
             }}
@@ -691,11 +727,14 @@
   }
 
   .message {
+    --row-inset-start: var(--page-gutter);
+
     display: flex;
     gap: var(--timeline-row-gap);
     margin-inline: calc(-1 * var(--page-gutter));
     overflow-wrap: anywhere;
-    padding: var(--timeline-row-padding) var(--page-gutter);
+    padding: var(--timeline-row-padding) var(--page-gutter) var(--timeline-row-padding)
+      calc(var(--row-inset-start) + var(--selection-gutter));
     position: relative;
   }
 
@@ -724,11 +763,12 @@
   .message.mention-silent,
   .message.mention-loud {
     --mention-gutter: calc(var(--space-200) + var(--border-width) * 4);
+    --row-inset-start: var(--space-200);
 
     border-inline-start: calc(var(--border-width) * 4) solid;
     border-radius: 0 var(--radius) var(--radius) 0;
     margin-inline: calc(-1 * var(--mention-gutter)) calc(-1 * var(--space-200));
-    padding-inline: var(--space-200);
+    padding-inline: calc(var(--row-inset-start) + var(--selection-gutter)) var(--space-200);
   }
 
   .message.mention-silent {
@@ -754,7 +794,11 @@
     outline-offset: calc(-1 * var(--focus-ring-offset));
   }
 
-  .message:has(:focus-visible):not([data-selected='true'], :has(.reply-preview:focus-visible)) {
+  .message:has(:focus-visible):not(
+      [data-selected='true'],
+      [data-multi-selected='true'],
+      :has(.reply-preview:focus-visible)
+    ) {
     background: var(--bg-container-hover);
     border-radius: var(--radius);
     color: var(--bg-on-container);
@@ -762,22 +806,16 @@
 
   .message.collapsed {
     padding-inline-start: calc(
-      var(--page-gutter) + var(--avatar-size-small) + var(--timeline-row-gap)
+      var(--row-inset-start) + var(--selection-gutter) + var(--avatar-size-small) +
+        var(--timeline-row-gap)
     );
     padding-top: 0;
-  }
-
-  .message.collapsed.mention-silent,
-  .message.collapsed.mention-loud {
-    padding-inline-start: calc(
-      var(--avatar-size-small) + var(--timeline-row-gap) + var(--space-200)
-    );
   }
 
   .collapsed-pending {
     display: flex;
     inset-block-start: 0;
-    inset-inline-start: var(--page-gutter);
+    inset-inline-start: calc(var(--row-inset-start) + var(--selection-gutter));
     justify-content: center;
     position: absolute;
     width: var(--avatar-size-small);
@@ -789,17 +827,12 @@
     font-size: var(--font-size-x-small);
     font-variant-numeric: tabular-nums;
     height: calc(var(--font-size-editor) * var(--line-height-body));
-    inset-inline-start: 0;
+    inset-inline-start: var(--selection-gutter);
     justify-content: flex-end;
     white-space: nowrap;
     width: calc(
       var(--page-gutter) + var(--avatar-size-small) + var(--timeline-row-gap) - var(--space-100)
     );
-  }
-
-  .message.collapsed.mention-silent > .collapsed-pending,
-  .message.collapsed.mention-loud > .collapsed-pending {
-    inset-inline-start: var(--space-200);
   }
 
   .message.collapsed :global(.message-actions) {
@@ -860,8 +893,10 @@
        negative margin assumes survives. */
     .message.mention-silent,
     .message.mention-loud {
+      --row-inset-start: calc(var(--page-gutter) - var(--space-100));
+
       margin-inline: calc(-1 * var(--page-gutter));
-      padding-inline: calc(var(--page-gutter) - var(--space-100)) var(--page-gutter);
+      padding-inline: calc(var(--row-inset-start) + var(--selection-gutter)) var(--page-gutter);
     }
 
     /* The rule above resets the whole shorthand, and a collapsed row still
@@ -869,7 +904,8 @@
     .message.collapsed.mention-silent,
     .message.collapsed.mention-loud {
       padding-inline-start: calc(
-        var(--page-gutter) - var(--space-100) + var(--avatar-size-small) + var(--timeline-row-gap)
+        var(--row-inset-start) + var(--selection-gutter) + var(--avatar-size-small) +
+          var(--timeline-row-gap)
       );
     }
   }
@@ -878,7 +914,8 @@
   @media (hover: hover) and (pointer: fine) {
     .message:hover,
     .message.menu-open {
-      background-color: var(--surface-container-hover);
+      backdrop-filter: var(--message-hover-backdrop, none);
+      background-color: var(--message-hover-container, var(--surface-container-hover));
     }
 
     .message:hover :global(.message-actions) {
@@ -966,23 +1003,26 @@
     inset-inline-end: calc(var(--space-200) + var(--font-size-body));
   }
 
+  .redacted-row {
+    align-items: center;
+    column-gap: var(--space-200);
+    display: flex;
+    flex-wrap: wrap;
+  }
+
+  .redacted-row > :global(.revealed) {
+    flex-basis: 100%;
+  }
+
   .receipt-space {
     display: inline-block;
     inline-size: var(--receipt-reserve);
     user-select: none;
   }
 
-  .has-receipts:global([data-receipt-narrow]) {
-    padding-inline-end: calc(var(--receipt-reserve) + var(--space-200));
-  }
-
   /* Move the badge, not the text: Firefox left-aligns an RTL line after a <br> on reflow. */
   .has-receipts:global([data-receipt-flip]) .receipt-slot {
     inset-inline: 0 auto;
-  }
-
-  .has-receipts:global([data-receipt-narrow]) .receipt-space {
-    display: none;
   }
 
   .message header {
@@ -1075,7 +1115,10 @@
     line-height: var(--line-height-body);
   }
 
-  .has-edited :global(.formatted-body) {
+  .has-edited :global(.formatted-body),
+  .message:not(.layout-bubble)
+    .has-edited
+    :global(.formatted-body > :is(p, sub[data-md='-#']):last-child) {
     display: inline;
   }
 
@@ -1088,7 +1131,8 @@
     flex-shrink: 0;
   }
 
-  .message-time-action {
+  .message-time-action,
+  .edited-action {
     background: none;
     border: 0;
     cursor: pointer;
@@ -1098,8 +1142,15 @@
     white-space: nowrap;
   }
 
-  .message-time-action:hover {
+  .message-time-action:hover,
+  .edited-action:hover {
     text-decoration: underline;
+  }
+
+  @media (pointer: coarse) {
+    .edited-action {
+      pointer-events: none;
+    }
   }
 
   .edited {
@@ -1167,7 +1218,7 @@
   }
 
   .message.layout-compact.collapsed {
-    padding-inline: var(--page-gutter);
+    padding-inline: calc(var(--row-inset-start) + var(--selection-gutter)) var(--page-gutter);
   }
 
   .compact-gutter {
@@ -1385,7 +1436,7 @@
   }
 
   .message.layout-bubble.own.align-own.collapsed {
-    padding-inline: var(--page-gutter);
+    padding-inline: calc(var(--row-inset-start) + var(--selection-gutter)) var(--page-gutter);
   }
 
   @supports not (color: color-mix(in srgb, black, white)) {

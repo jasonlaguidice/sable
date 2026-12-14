@@ -27,11 +27,7 @@
     <dt>{i18n.t('call.debugMode')}</dt>
     <dd>{i18n.t(`call.debugModes.${debug.mode}`)}</dd>
     <dt>{i18n.t('call.debugRequested')}</dt>
-    <dd>
-      {debug.nativeForced
-        ? i18n.t('call.debugNativeForced')
-        : i18n.t(REQUESTED_LABELS[debug.requested])}
-    </dd>
+    <dd>{i18n.t(REQUESTED_LABELS[debug.requested])}</dd>
     <dt>{i18n.t('call.debugReason')}</dt>
     <dd>{debug.reason ? i18n.t(`call.debugReasons.${debug.reason}`) : '-'}</dd>
     <dt>{i18n.t('call.debugSticky')}</dt>
@@ -63,7 +59,7 @@
 
   .debug.overlay {
     backdrop-filter: blur(0.5rem);
-    background: var(--tile-scrim);
+    background: var(--call-tile-scrim);
     border-radius: var(--radii-300);
     color: var(--picker-white);
     inset: calc(var(--space-200) + var(--control-height-300) + var(--space-200)) auto auto

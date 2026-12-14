@@ -550,7 +550,13 @@ test('live location expires without another SDK update and keeps its last known 
 
 test('a deleted message keeps its reason', async () => {
   render(MessageBody, {
-    item: item({ kind: 'redacted', reason: 'spam', redacted_by: null }),
+    item: item({
+      kind: 'redacted',
+      reason: 'spam',
+      redacted_by: null,
+      redaction_id: null,
+      pruned: false,
+    }),
     canRedactOthers: false,
   });
   await tick();
@@ -558,9 +564,31 @@ test('a deleted message keeps its reason', async () => {
   expect(screen.getByText(/spam/)).toBeInTheDocument();
 });
 
+test('a message a server pruned reads as not available rather than deleted', async () => {
+  render(MessageBody, {
+    item: item({
+      kind: 'redacted',
+      reason: null,
+      redacted_by: null,
+      redaction_id: null,
+      pruned: true,
+    }),
+    canRedactOthers: false,
+  });
+  await tick();
+
+  expect(screen.getByText('Message not available')).toBeInTheDocument();
+});
+
 test('a message deleted by someone else names them', async () => {
   render(MessageBody, {
-    item: item({ kind: 'redacted', reason: 'spam', redacted_by: null }),
+    item: item({
+      kind: 'redacted',
+      reason: 'spam',
+      redacted_by: null,
+      redaction_id: null,
+      pruned: false,
+    }),
     canRedactOthers: false,
     redactedBy: '@mod:x',
   });
@@ -601,6 +629,37 @@ test('media is held behind a prompt where the media preview setting says so (MSC
   await user.click(screen.getByRole('button', { name: 'Show media' }));
 
   expect(screen.queryByRole('button', { name: 'Show media' })).not.toBeInTheDocument();
+  mediaPreviewSettings.global = {};
+});
+
+test('an image caption stays visible while the image is held behind the prompt', () => {
+  mediaPreviewSettings.global = { media_previews: 'private' };
+  render(MessageBodyMediaHarness, {
+    props: { item: item(attachment('image')), joinRule: 'public' },
+  });
+
+  expect(screen.getByRole('button', { name: 'Show media' })).toBeInTheDocument();
+  expect(document.querySelector('.privacy-media')).not.toBeInTheDocument();
+  expect(screen.getByRole('link', { name: '@ana' })).toBeInTheDocument();
+  mediaPreviewSettings.global = {};
+});
+
+test('a gallery caption stays visible while the gallery is held behind the prompt', () => {
+  mediaPreviewSettings.global = { media_previews: 'private' };
+  render(MessageBodyMediaHarness, {
+    props: {
+      item: item({
+        kind: 'gallery',
+        body: 'Ana',
+        html: '<a href="https://matrix.to/#/@ana:example.org">Ana</a>',
+        items: [],
+      }),
+      joinRule: 'public',
+    },
+  });
+
+  expect(screen.getByRole('button', { name: 'Show media' })).toBeInTheDocument();
+  expect(screen.getByRole('link', { name: '@ana' })).toBeInTheDocument();
   mediaPreviewSettings.global = {};
 });
 

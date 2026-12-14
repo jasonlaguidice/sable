@@ -9,7 +9,7 @@ use matrix_sdk::ruma::events::room::message::{
     GalleryMessageEventContent, MessageType, RoomMessageEventContent,
 };
 use matrix_sdk::ruma::events::sticker::StickerEventContent;
-use matrix_sdk::ruma::{OwnedUserId, UserId};
+use matrix_sdk::ruma::{EventId, OwnedUserId, UserId};
 use matrix_sdk_base::crypto::types::events::UtdCause;
 use matrix_sdk_ui::timeline::{
     EncryptedMessage, LiveLocationState, MsgLikeKind, PollState, TimelineItemContent,
@@ -27,7 +27,9 @@ use super::media::{
     media_source, video_playback, video_thumbnail,
 };
 use super::raw::RawFields;
-use super::state::{membership_change, membership_reason, pinned_change, state_change};
+use super::state::{
+    membership_change, membership_reason, pinned_change, removes_events, state_change,
+};
 
 fn text_message(
     msgtype: &MessageType,
@@ -358,6 +360,8 @@ fn unparsed(event_type: &str, raw: &RawFields) -> TimelineItemContentView {
         TimelineItemContentView::Redacted {
             reason: raw.redaction_reason(),
             redacted_by: raw.redacted_by(),
+            redaction_id: raw.redaction_id(),
+            pruned: raw.pruned(),
         }
     } else {
         TimelineItemContentView::Malformed {
@@ -370,7 +374,7 @@ fn unparsed_message_like(event_type: &str, raw: &RawFields) -> TimelineItemConte
     // MSC4075 withdraws an invite with a content that holds only its sticky key.
     let withdrawal = matches!(
         event_type,
-        "m.rtc.invite" | "m.rtc.notification" | "org.matrix.msc4075.rtc.notification"
+        "m.rtc.invite" | "org.matrix.msc4075.rtc.notification"
     ) && raw
         .content
         .as_ref()
@@ -387,8 +391,39 @@ fn unparsed_message_like(event_type: &str, raw: &RawFields) -> TimelineItemConte
             content: raw.content.clone(),
             redacts: None,
         }
+    } else if let Some((msgtype, raw)) = without_invalid_reply(event_type, raw) {
+        message_type_content(&msgtype, false, None, &raw)
     } else {
         unparsed(event_type, raw)
+    }
+}
+
+fn without_invalid_reply(event_type: &str, raw: &RawFields) -> Option<(MessageType, RawFields)> {
+    if event_type != "m.room.message" {
+        return None;
+    }
+    let mut content = raw.content.clone()?;
+    let relates_to = content.get_mut("m.relates_to")?.as_object_mut()?;
+    let reply_id = relates_to.get("m.in_reply_to")?.get("event_id")?.as_str()?;
+    if EventId::parse(reply_id).is_ok() {
+        return None;
+    }
+    relates_to.remove("m.in_reply_to");
+    let message = serde_json::from_value::<RoomMessageEventContent>(content.clone()).ok()?;
+    let raw = RawFields {
+        content: Some(content),
+        ..RawFields::default()
+    };
+    Some((message.msgtype, raw))
+}
+
+fn sticker_content(sticker: &StickerEventContent) -> TimelineItemContentView {
+    TimelineItemContentView::Sticker {
+        body: sticker.body.clone(),
+        source: media_source(&sticker.source.clone().into()),
+        mime: sticker.info.mimetype.clone(),
+        width: sticker.info.width.map(u64::from),
+        height: sticker.info.height.map(u64::from),
     }
 }
 
@@ -408,9 +443,20 @@ pub(super) fn content(
                         message_type_content(&msgtype, false, None, &forwarded_raw)
                     },
                 ),
+            // Room versions before 11 prune `redacts` off a redacted redaction, so the SDK
+            // shows it as a deleted message of its own.
+            MsgLikeKind::Redacted if raw.event_type.as_deref() == Some("m.room.redaction") => {
+                TimelineItemContentView::HiddenEvent {
+                    event_type: "m.room.redaction".to_owned(),
+                    content: raw.content.clone(),
+                    redacts: None,
+                }
+            }
             MsgLikeKind::Redacted => TimelineItemContentView::Redacted {
                 reason: raw.redaction_reason(),
                 redacted_by: raw.redacted_by(),
+                redaction_id: raw.redaction_id(),
+                pruned: false,
             },
             MsgLikeKind::UnableToDecrypt(message) => TimelineItemContentView::UnableToDecrypt {
                 reason: utd_cause(message),
@@ -423,14 +469,7 @@ pub(super) fn content(
             },
             MsgLikeKind::Sticker(sticker) => {
                 let forwarded = forwarded_sticker(raw).or_else(|| forwarded_fallback_sticker(raw));
-                let sticker = forwarded.as_ref().unwrap_or_else(|| sticker.content());
-                TimelineItemContentView::Sticker {
-                    body: sticker.body.clone(),
-                    source: serde_json::to_string(&sticker.source).unwrap_or_default(),
-                    mime: sticker.info.mimetype.clone(),
-                    width: sticker.info.width.map(u64::from),
-                    height: sticker.info.height.map(u64::from),
-                }
+                sticker_content(forwarded.as_ref().unwrap_or_else(|| sticker.content()))
             }
             MsgLikeKind::Poll(state) => TimelineItemContentView::Poll {
                 poll: poll(state, own_user_id),
@@ -448,6 +487,7 @@ pub(super) fn content(
             change: membership_change(change.change()),
             display_name: change.display_name().and_then(visible_name),
             reason: membership_reason(change.content()),
+            removes_events: removes_events(change.content()),
         },
 
         TimelineItemContent::ProfileChange(change) => TimelineItemContentView::ProfileChange {
@@ -526,6 +566,19 @@ mod tests {
     use crate::view::raw::RawFields;
 
     #[test]
+    fn plain_stickers_use_a_bare_media_uri() {
+        let sticker = serde_json::from_value::<StickerEventContent>(json!({
+            "body": "Sticker",
+            "info": { "w": 2500, "h": 2500, "mimetype": "image/png" },
+            "url": "mxc://example.org/sticker",
+        }))
+        .unwrap();
+
+        let view = serde_json::to_value(sticker_content(&sticker)).unwrap();
+        assert_eq!(view["source"], "mxc://example.org/sticker");
+    }
+
+    #[test]
     fn supported_forwards_render_the_nested_original_content() {
         let raw = serde_json::from_value::<RawFields>(serde_json::json!({
             "content": {
@@ -600,6 +653,33 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_to_a_transaction_id_still_shows_the_message() {
+        let view = |reply_id: &str| {
+            let raw = serde_json::from_value::<RawFields>(json!({ "content": {
+                "msgtype": "m.text",
+                "body": "hello",
+                "m.relates_to": {
+                    "rel_type": "m.thread",
+                    "event_id": "$root",
+                    "is_falling_back": true,
+                    "m.in_reply_to": { "event_id": reply_id },
+                },
+            }}))
+            .unwrap();
+            let unparsed = TimelineItemContent::FailedToParseMessageLike {
+                event_type: "m.room.message".into(),
+                error: Arc::new(serde_json::from_str::<u8>("x").unwrap_err()),
+            };
+            serde_json::to_value(content(&unparsed, None, &raw, None)).unwrap()
+        };
+
+        let message = view("q7Lm2xR9-40211");
+        assert_eq!(message["kind"], "message");
+        assert_eq!(message["body"], "hello");
+        assert_eq!(view("$valid")["kind"], "malformed");
+    }
+
+    #[test]
     fn fluffychat_cute_events_have_a_dedicated_view() {
         let msgtype = |content| serde_json::from_value::<MessageType>(content).unwrap();
 
@@ -629,6 +709,28 @@ mod tests {
         let serialized = serde_json::to_value(unparsed("m.room.message", &raw)).unwrap();
         assert_eq!(serialized["kind"], "redacted");
         assert_eq!(serialized["reason"], serde_json::Value::Null);
+        assert_eq!(serialized["pruned"], true);
+    }
+
+    #[test]
+    fn a_stripped_event_with_a_redaction_behind_it_is_not_pruned() {
+        let pruned = |unsigned| {
+            let raw = serde_json::from_value::<RawFields>(json!({
+                "content": {},
+                "unsigned": unsigned,
+            }))
+            .unwrap();
+            serde_json::to_value(unparsed("m.room.message", &raw)).unwrap()["pruned"].clone()
+        };
+
+        assert_eq!(
+            pruned(json!({ "redacted_because": { "sender": "@mod:x", "content": {} } })),
+            false
+        );
+        assert_eq!(
+            pruned(json!({ "org.continuwuity.redacted_by": "$redaction" })),
+            false
+        );
     }
 
     #[test]
@@ -645,6 +747,24 @@ mod tests {
 
         assert_eq!(redacted("@mod:x")["redacted_by"], "@mod:x");
         assert_eq!(redacted("@alice:x")["redacted_by"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn a_deletion_carries_its_redaction_for_the_reason_to_be_removed() {
+        let raw = serde_json::from_value::<RawFields>(json!({
+            "sender": "@alice:x",
+            "content": {},
+            "unsigned": { "redacted_because": {
+                "event_id": "$redaction",
+                "sender": "@alice:x",
+                "content": { "reason": "oops" },
+            } },
+        }))
+        .unwrap();
+        let view = serde_json::to_value(unparsed("m.room.message", &raw)).unwrap();
+
+        assert_eq!(view["redaction_id"], "$redaction");
+        assert_eq!(view["reason"], "oops");
     }
 
     #[test]

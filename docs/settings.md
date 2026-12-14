@@ -4,43 +4,19 @@
 # Settings reference
 
 These names and values are accepted by `settingsDefaults` and `settingsLocked` in
-[`config.json`](web.md#configuration). Invalid values are ignored, and numbers outside
-their range are clamped.
+[`config.json`](https://docs.sable.moe/installation/self-hosting/#configuration). Invalid
+values are ignored, and numbers outside their range are clamped.
 
-[`/.well-known/sable`](web.md#homeserver-configuration) accepts the same settings
-except those marked deployment only.
+[`/.well-known/sable`](https://docs.sable.moe/installation/homeserver-configuration/)
+accepts the same settings except those marked deployment only.
 
-## Appearance
+## Language & region
 
 - `language` (Language): One of `system`, `ar`, `bg`, `ca`, `cs`, `de`, `en`, `es`, `fi`, `fr`, `hu`, `it`, `mi`, `nl`, `pl`, `pt`, `pt-BR`, `ro`, `ru`, `th`, `tok`, `tr`, `uk`, `zh-Hans`. Default `system`.
-- `theme` (Light or dark): One of `system`, `dark`, `light`. Default `system`.
-- `underlineLinks` (Always underline links): `true` or `false`. Default `true`.
-- `renderRoomColors` (Use room colours instead of profile colours): `true` or `false`. Default `true`.
-- `renderProfileColors` (Show profile name colours): `true` or `false`. Default `true`.
-- `reducedMotion` (Reduce motion): `true` or `false`. The default depends on the platform.
-- `pageZoom` (Interface scale): Number from 0.75 to 1.5. Default `1`.
-- `textScale` (Text size): Number from 0.75 to 1.5. Default `1`.
-- `highContrast` (Increase contrast): `true` or `false`. Default `false`.
-- `alwaysShowAltText` (Always show image descriptions): `true` or `false`. Default `false`.
-- `nameColorCorrection` (Improve name colour readability): One of `strong`, `weak`, `off`. Default `strong`.
-- `showRoomIcon` (Room icons): One of `always`, `sometimes`, `collapsed`, `never`. Default `always`.
-- `voiceParticipantPlacement` (Voice room participants): One of `both`, `below`, `inline`. Default `both`.
-- `showRoomBanners` (Room banners above the list): `true` or `false`. Default `true`.
-- `bannerFit` (Banner size): One of `fixed`, `image`. Default `fixed`.
-- `showDmTopics` (Show topics in direct messages): `true` or `false`. Default `true`.
-- `messagePreviews` (Message previews): One of `off`, `direct`, `rooms`, `all`. Default `off`.
-- `subspaceHierarchyLimit` (Subspace nesting depth): One of `2`, `3`, `4`, `5`, `6`, `7`, `8`, `9`, `10`. Default `3`.
-- `showHome` (All rooms in the sidebar): `true` or `false`. Default `false`.
-- `restoreLastRoom` (Restore last viewed room): `true` or `false`. Default `true`.
-- `showUnreadCounts` (Show counts on quiet rooms): `true` or `false`. Default `false`.
-- `badgeCountDMsOnly` (Show counts on quiet direct messages): `true` or `false`. Default `true`.
-- `showEasterEggs` (Show :3 instead of 1k+ on huge counts): `true` or `false`. Default `true`.
-- `showPingCounts` (Show counts on mentions): `true` or `false`. Default `true`.
-- `showUnreadDots` (Show dots on rooms with unread messages but no mention): `true` or `false`. Default `true`.
-- `uniformIcons` (Fill transparent room icons): `true` or `false`. Default `false`.
-- `tintRoomIcons` (Theme vector room icons): `true` or `false`. Default `false`.
-- `showBridgeBadges` (Show the bridged network on room icons): `true` or `false`. Default `true`.
-- `showSpaceEvents` (Show today’s events in spaces): `true` or `false`. Default `true`.
+- `clockFormat` (Clock format): One of `system`, `12`, `24`. Default `system`.
+- `dateFormat` (Date format): One of `auto`, `dmy`, `mdy`, `ymd`. Default `auto`.
+- `timeZone` (Time zone): An IANA time zone name or `auto`. Default `auto`.
+- `weekStartDay` (First day of the calendar week): One of `system`, `sunday`, `monday`, `saturday`. Default `system`.
 
 ## Timeline
 
@@ -50,22 +26,6 @@ except those marked deployment only.
 - `avatarsInMessageHeaders` (Display avatars in message headers): `true` or `false`. Default `true`.
 - `messageSpacing` (Message spacing): One of `none`, `compact`, `cozy`, `roomy`. Default `cozy`.
 - `timelineEmoteSize` (Emote size): One of `default`, `20`, `24`, `32`, `48`, `64`. Default `default`.
-- `searchIndexLimit` (Search index size): One of `128`, `256`, `512`, `1024`, `2048`, `4096`. Default `512`. Deployment only.
-- `searchCrawlPause` (Crawl request interval): One of `1`, `2`, `3`, `5`, `10`, `30`. Default `3`. Deployment only.
-- `searchTricklePause` (Slow-crawl request interval): One of `5`, `10`, `30`, `60`. Default `10`. Deployment only.
-- `searchFlushInterval` (Index save interval): One of `20`, `60`, `120`, `300`. Default `60`. Deployment only.
-- `searchBatchSize` (Events per crawl request): One of `25`, `50`, `100`. Default `50`. Deployment only.
-- `searchBaseEvents` (Events before slow indexing): One of `5000`, `10000`, `20000`, `50000`. Default `20000`. Deployment only.
-- `searchMaxEvents` (Session crawl cap): One of `50000`, `100000`, `200000`, `500000`. Default `50000`. Deployment only.
-- `searchCrawler` (Index message history): `true` or `false`. Default `true`. Deployment only.
-- `searchUnmeteredOnly` (Only transfer search history on unmetered networks): `true` or `false`. Default `true`. Deployment only.
-- `searchSharing` (Share the search index between devices): `true` or `false`. Default `true`. Deployment only.
-- `serverSearch` (Search on the server): `true` or `false`. Default `true`. Deployment only.
-- `showSearch` (Show search in the sidebar): `true` or `false`. Default `false`.
-- `hour24Clock` (24-hour clock): `true` or `false`. Default `false`.
-- `dateFormat` (Date format): One of `auto`, `dmy`, `mdy`, `ymd`. Default `auto`.
-- `timeZone` (Time zone): An IANA time zone name or `auto`. Default `auto`.
-- `weekStart` (First day of the calendar week): One of `sunday`, `monday`, `saturday`. Default `sunday`.
 - `hideMembershipEvents` (Hide joins and leaves): `true` or `false`. Default `false`.
 - `hideProfileChanges` (Hide name and avatar changes): `true` or `false`. Default `true`.
 - `hideTopicChanges` (Hide topic changes): `true` or `false`. Default `false`.
@@ -79,12 +39,17 @@ except those marked deployment only.
 - `replyPreviewStyle` (Reply preview): One of `connected`, `compact`, `expanded`. Default `connected`.
 - `captionPosition` (Caption placement): One of `above`, `below`, `inline`, `hidden`. Default `below`.
 - `usernameClick` (Name click action): One of `mention`, `profile`. Default `mention`.
-- `doubleTapReact` (Double tap to react): `true` or `false`. Default `true`.
-- `messageSwipeAction` (Swipe left on a message to): One of `reply`, `members`. Default `reply`.
+- `doubleTapAction` (Double tap a message to): One of `none`, `react`, `reply`, `thread`, `edit`, `copy`, `matrix-link`, `link`, `pin`, `bookmark`, `forward`, `download`, `select`, `mark-unread`, `reactions`, `receipts`, `edit-history`, `source`, `report`, `delete`. Default `react`.
+- `messageSwipeAction` (Swipe left on a message to): One of `none`, `react`, `reply`, `thread`, `edit`, `copy`, `matrix-link`, `link`, `pin`, `bookmark`, `forward`, `download`, `select`, `mark-unread`, `reactions`, `receipts`, `edit-history`, `source`, `report`, `delete`, `members`. Default `reply`.
+- `messageLongSwipeAction` (Long swipe left on a message to): One of `none`, `react`, `reply`, `thread`, `edit`, `copy`, `matrix-link`, `link`, `pin`, `bookmark`, `forward`, `download`, `select`, `mark-unread`, `reactions`, `receipts`, `edit-history`, `source`, `report`, `delete`, `members`. Default `edit`.
+- `messageSwipeEndAction` (Swipe right on a message to): One of `none`, `react`, `reply`, `thread`, `edit`, `copy`, `matrix-link`, `link`, `pin`, `bookmark`, `forward`, `download`, `select`, `mark-unread`, `reactions`, `receipts`, `edit-history`, `source`, `report`, `delete`, `members`. Default `none`.
+- `messageLongSwipeEndAction` (Long swipe right on a message to): One of `none`, `react`, `reply`, `thread`, `edit`, `copy`, `matrix-link`, `link`, `pin`, `bookmark`, `forward`, `download`, `select`, `mark-unread`, `reactions`, `receipts`, `edit-history`, `source`, `report`, `delete`, `members`. Default `none`.
 - `showSingleReactionCount` (Show the count on single reactions): `true` or `false`. Default `true`.
 - `showAllTimestamps` (Show the time on every message): `true` or `false`. Default `false`.
 - `showRoleTooltip` (Show role name on hover): `true` or `false`. Default `false`.
 - `hideMessageShields` (Hide minor security warnings): `true` or `false`. Default `false`.
+- `expandedMessageActions` (Show all message actions): `true` or `false`. Default `false`.
+- `messageActionReactions` (Show recent reactions in the hover toolbar): `true` or `false`. Default `true`.
 - `hideTypingIndicators` (Hide typing indicators): `true` or `false`. Default `false`.
 - `groupMembersByPresence` (Group members by presence): `true` or `false`. Default `true`.
 - `filterPronounsByLanguage` (Match pronouns to interface language): `true` or `false`. Default `true`.
@@ -93,12 +58,71 @@ except those marked deployment only.
 - `pronounPillLimit` (Pronoun pills per message): One of `1`, `2`, `3`, `all`. Default `3`.
 - `pronounPillLength` (Pronoun pill length): One of `12`, `16`, `24`, `all`. Default `all`.
 
+## Appearance
+
+- `theme` (Light or dark): One of `system`, `dark`, `light`. Default `system`.
+- `deploymentTheme` (Use this server’s theme): `true` or `false`. Default `true`.
+- `saturation` (Saturation): Number from 0 to 2. Default `1`. Deployment only.
+- `showEncryptionStatusIcon` (Show encryption status icon): `true` or `false`. Default `true`.
+
+## Accessibility
+
+- `underlineLinks` (Always underline links): `true` or `false`. Default `true`.
+- `renderRoomColors` (Use room colours instead of profile colours): `true` or `false`. Default `true`.
+- `renderProfileColors` (Show profile name colours): `true` or `false`. Default `true`.
+- `reducedMotion` (Reduce motion): `true` or `false`. The default depends on the platform.
+- `pageZoom` (Interface scale): Number from 0.75 to 1.5. Default `1`.
+- `textScale` (Text size): Number from 0.75 to 1.5. Default `1`.
+- `highContrast` (Increase contrast): `true` or `false`. Default `false`.
+- `alwaysShowAltText` (Always show image descriptions): `true` or `false`. Default `false`.
+- `nameColorCorrection` (Improve name colour readability): One of `strong`, `weak`, `off`. Default `strong`.
+- `autoplayGifs` (Autoplay animated images): `true` or `false`. Default `true`.
+- `pauseAnimationsWhenInactive` (Pause animations when the window is inactive): `true` or `false`. Default `false`.
+- `autoplayStickers` (Autoplay stickers and emoji): `true` or `false`. Default `true`.
+
 ## Emoji & stickers
 
 - `twitterEmoji` (Twitter emoji): `true` or `false`. Default `true`.
 - `pixelatedImages` (Pixelated image scaling): One of `always`, `smart`, `never`. Default `never`.
 - `gifProvider` (GIF search provider): One of `default`, `klipy`, `tenor`, `giphy`. Default `default`. Deployment only.
 - `reuploadGifs` (Upload picked GIFs to your homeserver): `true` or `false`. Default `false`.
+
+## Sidebar
+
+- `showRoomIcon` (Room icons): One of `always`, `sometimes`, `collapsed`, `never`. Default `always`.
+- `voiceParticipantPlacement` (Voice room participants): One of `both`, `below`, `inline`. Default `both`.
+- `showRoomBanners` (Room banners above the list): `true` or `false`. Default `true`.
+- `bannerFit` (Banner size): One of `fixed`, `image`. Default `fixed`.
+- `showDmTopics` (Show topics in direct messages): `true` or `false`. Default `true`.
+- `messagePreviews` (Message previews): One of `off`, `direct`, `rooms`, `all`. Default `off`.
+- `subspaceHierarchyLimit` (Subspace nesting depth): One of `2`, `3`, `4`, `5`, `6`, `7`, `8`, `9`, `10`. Default `3`.
+- `showHome` (Show Home with all rooms): `true` or `false`. Default `false`.
+- `restoreLastRoom` (Restore last viewed room): `true` or `false`. Default `true`.
+- `showUnreadCounts` (Show counts on quiet rooms): `true` or `false`. Default `false`.
+- `badgeCountDMsOnly` (Show counts on quiet direct messages): `true` or `false`. Default `true`.
+- `showEasterEggs` (Show :3 instead of 1k+ on huge counts): `true` or `false`. Default `true`.
+- `showPingCounts` (Show counts on mentions): `true` or `false`. Default `true`.
+- `showUnreadDots` (Show dots on rooms with unread messages but no mention): `true` or `false`. Default `true`.
+- `uniformIcons` (Fill transparent room icons): `true` or `false`. Default `false`.
+- `tintRoomIcons` (Theme vector room icons): `true` or `false`. Default `false`.
+- `showBridgeBadges` (Show the bridged network on room icons): `true` or `false`. Default `true`.
+- `showSpaceEvents` (Show today’s events in spaces): `true` or `false`. Default `true`.
+- `showActiveThreadsInSidebar` (Show recent threads in the sidebar): `true` or `false`. Default `true`.
+
+## Search
+
+- `searchIndexLimit` (Search index size): One of `128`, `256`, `512`, `1024`, `2048`, `4096`. Default `512`. Deployment only.
+- `searchCrawlPause` (Crawl request interval): One of `1`, `2`, `3`, `5`, `10`, `30`. Default `3`. Deployment only.
+- `searchTricklePause` (Slow-crawl request interval): One of `5`, `10`, `30`, `60`. Default `10`. Deployment only.
+- `searchFlushInterval` (Index save interval): One of `20`, `60`, `120`, `300`. Default `60`. Deployment only.
+- `searchBatchSize` (Events per crawl request): One of `25`, `50`, `100`. Default `50`. Deployment only.
+- `searchBaseEvents` (Events before slow indexing): One of `5000`, `10000`, `20000`, `50000`. Default `20000`. Deployment only.
+- `searchMaxEvents` (Session crawl cap): One of `50000`, `100000`, `200000`, `500000`. Default `50000`. Deployment only.
+- `searchCrawler` (Index message history): `true` or `false`. Default `true`. Deployment only.
+- `searchUnmeteredOnly` (Only transfer search history on unmetered networks): `true` or `false`. Default `true`. Deployment only.
+- `searchSharing` (Share the search index between devices): `true` or `false`. Default `true`. Deployment only.
+- `serverSearch` (Search on the server): `true` or `false`. Default `true`. Deployment only.
+- `showSearch` (Show search in the sidebar): `true` or `false`. Default `false`.
 
 ## Developer
 
@@ -121,6 +145,7 @@ except those marked deployment only.
 - `alwaysInlineEditor` (Always inline editor): `true` or `false`. Default `false`.
 - `enterForNewline` (Newline on touch screens, send otherwise): One of `adaptive`, `newline`, `send`. Default `adaptive`.
 - `sedEdits` (Edit your last message with s/old/new): `true` or `false`. Default `false`.
+- `botCommands` (Bot commands): `true` or `false`. Default `true`.
 - `linkMscReferences` (Link MSC references): One of `ask`, `always`, `never`. Default `ask`.
 - `inlineEditing` (Edit messages in the timeline): `true` or `false`. Default `false`.
 - `mentionInReplies` (Default reply notifications): `true` or `false`. Default `true`.
@@ -137,6 +162,8 @@ except those marked deployment only.
 - `sendAttachmentAsCaption` (Use message text as attachment caption): `true` or `false`. Default `true`.
 - `sendAttachmentsAsGallery` (Combine attachments into a gallery): `true` or `false`. Default `false`.
 - `imageMetadata` (Image metadata): One of `location`, `all`, `keep`. Default `location`. Deployment only.
+- `matrixLinkSelector` (External Matrix links): One of `sable`, `matrix`, `custom`. Default `sable`.
+- `matrixLinkCustom` (Custom link host): Text. Default empty.
 
 ## Per-message profiles
 
@@ -163,11 +190,9 @@ except those marked deployment only.
 ## Media
 
 - `mediaAutoLoad` (Load media automatically): One of `on`, `private`, `off`. Default `on`.
-- `autoplayGifs` (Autoplay animated images): `true` or `false`. Default `true`.
-- `pauseAnimationsWhenInactive` (Pause animations when the window is inactive): `true` or `false`. Default `false`.
-- `autoplayStickers` (Autoplay stickers and emoji): `true` or `false`. Default `true`.
 - `urlPreviews` (Server-side embeds): `true` or `false`. Default `false`.
 - `themeFileCards` (Show install cards for theme files): `true` or `false`. Default `true`.
+- `compactEmbeds` (Compact embeds): `true` or `false`. Default `false`.
 - `encryptedUrlPreviews` (Server-side embeds in encrypted rooms): `true` or `false`. Default `false`. Deployment only.
 - `clientEmbeds` (Client-side embeds): `true` or `false`. Default `false`. Deployment only.
 - `encryptedClientEmbeds` (Client-side embeds in encrypted rooms): `true` or `false`. Default `false`. Deployment only.
@@ -182,6 +207,7 @@ except those marked deployment only.
 
 - `systemNotifications` (System alerts): `true` or `false`. Default `true`. Deployment only.
 - `inAppBanners` (In-app banners): `true` or `false`. Default `false`. Deployment only.
+- `syncOnPush` (Sync on notification): `true` or `false`. Default `false`. Deployment only.
 - `notificationSounds` (Play notification sounds): `true` or `false`. Default `true`. Deployment only.
 - `notifyOnce` (One alert per room): `true` or `false`. Default `true`.
 - `pushInactiveTimeout` (Alert other devices after): One of `off`, `1`, `5`, `10`, `15`, `30`. Default `1`. Deployment only.
@@ -197,6 +223,7 @@ except those marked deployment only.
 
 - `ringForGroupCalls` (Show call screen for groups and voice channels): `true` or `false`. Default `false`.
 - `alwaysShowCallButton` (Show call button in rooms with more than 10 members): `true` or `false`. Default `false`.
+- `confirmCallSwitch` (Ask before leaving a call to join another): `true` or `false`. Default `true`.
 - `callScreenPreview` (Show a shared screen outside the call): `true` or `false`. Default `true`.
 - `callMode` (Call mode): One of `auto`, `legacy`, `compatibility`, `matrix_2`. Default `auto`. Deployment only.
 - `incomingCallSound` (In-app incoming call sound): `true` or `false`. Default `true`.
@@ -229,6 +256,7 @@ except those marked deployment only.
 - `hardwareVideoEncode` (Hardware video encoding): `true` or `false`. Default `true`. Deployment only.
 - `hardwareVideoDecode` (Hardware video decoding): `true` or `false`. Default `true`. Deployment only.
 - `smoothScrolling` (Smooth scrolling): `true` or `false`. Default `true`. Deployment only.
+- `inputMode` (Input mode): One of `auto`, `touch`, `mouse`. Default `auto`. Deployment only.
 - `launchAtLogin` (Open {{appName}} when you sign in): `true` or `false`. Default `false`. Deployment only.
 - `startMinimized` (Start hidden): `true` or `false`. Default `false`. Deployment only.
 
@@ -241,14 +269,19 @@ except those marked deployment only.
 ## Other
 
 - `quickCss`: Text. Default empty. Deployment only.
+- `chatBackgroundImage`: Text. Default empty.
+- `chatBackgroundColor`: Text. Default empty.
 - `fontFamily`: Text. Default empty.
 - `fontFamilyMono`: Text. Default empty.
 - `codeLigatures`: `true` or `false`. Default `true`.
 - `roomBannerHeight`: Number from 56 to 500. Default `190`.
+- `hour24Clock`: `true` or `false`. Default `false`. Read by older versions; use `clockFormat`.
+- `weekStart`: One of `sunday`, `monday`, `saturday`. Default `sunday`. Read by older versions; use `weekStartDay`.
 - `doubleTapReaction`: Text. Default `❤️`.
 - `memberSort`: One of `name-asc`, `name-desc`, `newest`, `oldest`. Default `name-asc`.
-- `roomSort`: One of `recent`, `name-asc`, `name-desc`. Default `recent`.
-- `directSort`: One of `recent`, `name-asc`, `name-desc`. Default `recent`.
+- `roomSort`: One of `recent`, `unread-first`, `name-asc`, `name-desc`. Default `recent`.
+- `directSort`: One of `recent`, `unread-first`, `name-asc`, `name-desc`. Default `recent`.
+- `spaceSort`: One of `canonical`, `recent`, `unread-first`, `name-asc`, `name-desc`. Default `canonical`.
 - `composerButtonOrder`: List of `gif`, `sticker`, `emoticon`, `persona`, `format`, `separator:0`, `separator:1`, `separator:2`, `separator:3`, `separator:4`, `separator:5`, `separator:6`, `separator:7`, `separator:8`. Default `["gif","sticker","emoticon","separator:0","persona","format"]`.
 - `personaGrid`: `true` or `false`. Default `true`.
 - `personaAlternateAvatar`: `true` or `false`. Default `false`.
@@ -281,5 +314,4 @@ except those marked deployment only.
 - `soundsOutgoingCallVolume`: Number from 0 to 2. Default `1`. Deployment only.
 - `telemetryAsked`: `true` or `false`. Default `false`. Deployment only.
 - `autoUpdateCheck`: `true` or `false`. Default `true`. Deployment only.
-- `updateChannel`: One of `stable`, `nightly`. The default depends on the platform. Deployment only.
 - `askDownloadLocation`: `true` or `false`. Default `true`. Deployment only.

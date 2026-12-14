@@ -1,6 +1,5 @@
 <script lang="ts">
   import ReplyIcon from 'phosphor-svelte/lib/ArrowBendUpRightIcon';
-  import { SvelteSet } from 'svelte/reactivity';
 
   import type {
     MemberView,
@@ -12,7 +11,6 @@
 
   import { i18n } from '#lib/i18n.js';
   import { preferences } from '#lib/settings/preferences.svelte.js';
-  import MediaImage from '#lib/ui/MediaImage.svelte';
   import {
     hasRoomMediaPreviews,
     useRoomMediaPreviews,
@@ -20,6 +18,7 @@
   import { findMember, stripReplyFallback, useSenderColors } from '../members/members.js';
   import SenderName from '../members/SenderName.svelte';
   import { replyText } from '../messages/reply-fallback.js';
+  import PreviewSegments from '../messages/PreviewSegments.svelte';
   import { previewSegments } from '../messages/reply-preview.js';
   import { stateEventText } from './state-event-text';
 
@@ -39,7 +38,6 @@
 
   const senderColors = useSenderColors();
   const roomMedia = hasRoomMediaPreviews() ? useRoomMediaPreviews() : null;
-  const failedEmotes = new SvelteSet<string>();
 
   let roomName = $derived.by(() => {
     const member = findMember(members, sender);
@@ -63,8 +61,9 @@
     ) {
       return [stateEventText(target, i18n.t)];
     }
-    const text = stripReplyFallback(replyText(reply, i18n.t), persona);
-    return roomMedia?.hidden ? [text] : previewSegments(text, reply.emotes);
+    const full = replyText(reply, i18n.t);
+    const text = stripReplyFallback(full, persona);
+    return previewSegments(text, roomMedia?.hidden ? [] : reply.emotes, full.length - text.length);
   });
   let colors = $derived(
     senderColors(sender, profile, {
@@ -77,22 +76,7 @@
 {#snippet copy()}
   <span class="reply-copy"
     ><SenderName displayName={name} {colors} nameClass="reply-name" compact />
-    <span class="reply-body" dir="auto"
-      >{#each segments as segment, index (index)}{#if typeof segment === 'string' || failedEmotes.has(segment.source)}{typeof segment ===
-          'string'
-            ? segment
-            : segment.alt}{:else}<MediaImage
-            class="reply-emote"
-            source={segment.source}
-            alt={segment.alt}
-            title={segment.alt}
-            width={64}
-            height={64}
-            original
-            emoticon
-            onfailed={(source) => failedEmotes.add(source)}
-          />{/if}{/each}</span
-    ></span
+    <span class="reply-body" dir="auto"><PreviewSegments {segments} /></span></span
   >
 {/snippet}
 
@@ -150,15 +134,6 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-
-  .reply-body :global(.reply-emote) {
-    display: inline-block;
-    height: 1.25em;
-    max-width: 6em;
-    object-fit: contain;
-    vertical-align: middle;
-    width: calc(1.25em * var(--media-ratio, 1));
   }
 
   /* WebKit uses a clipped inline-block's bottom as its baseline. */
@@ -248,12 +223,13 @@
     white-space: normal;
   }
 
-  .reply-expanded .reply-copy > span {
+  .reply-expanded .reply-body {
     -webkit-box-orient: vertical;
     display: -webkit-box;
-    -webkit-line-clamp: 6;
-    line-clamp: 6;
+    -webkit-line-clamp: 5;
+    line-clamp: 5;
     overflow: hidden;
+    white-space: pre-wrap;
   }
 
   .reply-preview:is(:hover, :focus-visible) .reply-body {

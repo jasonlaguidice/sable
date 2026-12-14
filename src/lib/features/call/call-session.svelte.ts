@@ -95,7 +95,10 @@ export function voiceStates(
         muted: (previous?.muted ?? true) && (participant.microphone?.muted ?? true),
         camera: (previous?.camera ?? false) || cameraVisible(participant),
         screen: (previous?.screen ?? false) || screenShareVisible(participant),
-        deafened: (previous?.deafened ?? false) || (participant.local === true && deafened),
+        deafened:
+          (previous?.deafened ?? false) ||
+          member.deafened ||
+          (participant.local === true && deafened),
       },
     });
   }
@@ -110,6 +113,8 @@ export function voiceStates(
 const isLivekit = (transport: CallTransport): transport is LivekitTransport =>
   'keyProvider' in transport;
 
+type CallJoinRequest = { roomId: string; media: CallMedia; serviceUrl: string | null };
+
 export type CallSessionDeps = {
   createTransport?: (encryptMedia: boolean) => CallTransport;
   e2eeSupported?: () => boolean;
@@ -120,21 +125,22 @@ export class CallSession {
   lifecycle = $state<CallLifecycle>('idle');
   failure = $state<CallFailure | null>(null);
   roomId = $state<string | null>(null);
+  pendingSwitch = $state<CallJoinRequest | null>(null);
   members = $state.raw<CallMemberView[]>([]);
   transport = $state.raw<CallTransportState>(idleTransportState());
   mediaReady = $state(false);
   encryptsMedia = $state(false);
   deafened = $state(false);
   microphoneEnabled = $state(false);
-  inputMode = $state<CallInputMode>(
-    hasNativeCalls() ? 'voice-activity' : preferences.callInputMode
-  );
+  inputMode = $state<CallInputMode>(preferences.callInputMode);
   desktopShortcutStatus = $state<'inactive' | 'error' | DesktopCallShortcutBackend>('inactive');
   connectedAt = $state<number | null>(null);
   layout = $state.raw<CallPin>({ pinned: null, gridForced: false });
+  participantsCollapsed = $state(false);
   watchedScreenShareIds = $state.raw<string[]>([]);
   views = $state(0);
   deviceError = $state<CallDeviceError | null>(null);
+  deviceErrorName: string | null = null;
   listenOnly = $state(false);
   #deviceErrorTimer: ReturnType<typeof setTimeout> | undefined;
   choosingScreenAudio = $state(false);
@@ -161,6 +167,9 @@ export class CallSession {
   #grant: CallGrant | undefined;
   #session: number | undefined;
   #screenSharing = false;
+  #publishedDeafened = false;
+  #deafenedSync = Promise.resolve();
+  #othersSharing: readonly string[] | null = null;
   #lease: CallOwnerLease | undefined;
   #unsubscribe: (() => void) | undefined;
   #unsubscribeTransport: (() => void) | undefined;
@@ -182,13 +191,14 @@ export class CallSession {
   #backendEnded = false;
   #ownKey: { resolve: () => void; reject: (error: Error) => void } | undefined;
   #telemetry: CallTelemetry | undefined;
-  #lastJoin: { roomId: string; media: CallMedia; serviceUrl: string | null } | undefined;
+  #lastJoin: CallJoinRequest | undefined;
   #talkSources = new SvelteSet<string>();
   #talkReleases = new SvelteMap<
     string,
     { timer: ReturnType<typeof setTimeout>; done: () => void }
   >();
   #microphoneUpdate = Promise.resolve();
+  #inputsListed = $state(false);
 
   constructor(client: CoreClient, deps: CallSessionDeps = {}) {
     this.#client = client;
@@ -219,6 +229,10 @@ export class CallSession {
     return this.#media?.capabilities.screenShare !== undefined;
   }
 
+  get sharesDeviceAudio(): boolean {
+    return this.#media?.capabilities.screenShare?.deviceAudio === true;
+  }
+
   get localVideo(): CallVideoOverlay | undefined {
     return this.#media?.capabilities.localVideo;
   }
@@ -232,7 +246,7 @@ export class CallSession {
   }
 
   get audioInputs(): CallTransportCapabilities['audioInputs'] {
-    return this.#media?.capabilities.audioInputs;
+    return this.#inputsListed ? this.#media?.capabilities.audioInputs : undefined;
   }
 
   async selectAudioRoute(routeId: string): Promise<void> {
@@ -241,6 +255,21 @@ export class CallSession {
 
   get canSwitchCamera(): boolean {
     return this.#media?.capabilities.camera !== undefined;
+  }
+
+  readonly pictureInPicture = $derived(
+    this.lifecycle === 'active' &&
+      this.views > 0 &&
+      this.transport.participants.some(
+        (participant) =>
+          cameraVisible(participant) ||
+          (screenShareVisible(participant) &&
+            this.watchedScreenShareIds.includes(participant.screenShare?.id ?? ''))
+      )
+  );
+
+  async setPictureInPicture(enabled: boolean): Promise<void> {
+    await this.#media?.capabilities.pictureInPicture?.setEnabled(enabled).catch(ignoreError);
   }
 
   readonly voiceStates = $derived.by(() => {
@@ -253,8 +282,32 @@ export class CallSession {
   }
 
   async join(roomId: string, media: CallMedia, serviceUrl: string | null = null): Promise<void> {
-    if (this.active) return;
+    if (this.active && this.roomId === roomId) return;
+    if (this.active && preferences.confirmCallSwitch) {
+      this.pendingSwitch = { roomId, media, serviceUrl };
+      return;
+    }
+    await this.switchTo(roomId, media, serviceUrl);
+  }
 
+  async switchTo(
+    roomId: string,
+    media: CallMedia,
+    serviceUrl: string | null = null
+  ): Promise<void> {
+    this.pendingSwitch = null;
+    if (this.active) await this.leave();
+    await this.#start(roomId, media, serviceUrl);
+  }
+
+  async confirmSwitch(always: boolean): Promise<void> {
+    const pending = this.pendingSwitch;
+    if (!pending) return;
+    if (always) setPreference('confirmCallSwitch', false);
+    await this.switchTo(pending.roomId, pending.media, pending.serviceUrl);
+  }
+
+  async #start(roomId: string, media: CallMedia, serviceUrl: string | null): Promise<void> {
     const lease = acquireCallOwner('livekit-js', roomId);
     if (!lease) {
       this.#fail('busy');
@@ -264,10 +317,12 @@ export class CallSession {
     this.#lease = lease;
     this.#lastJoin = { roomId, media, serviceUrl };
     this.microphoneEnabled = media.microphone;
-    this.inputMode = hasNativeCalls() ? 'voice-activity' : preferences.callInputMode;
+    this.inputMode = preferences.callInputMode;
     setPreference('callMicrophoneMuted', !media.microphone);
     this.layout = { pinned: null, gridForced: false };
+    this.participantsCollapsed = false;
     this.watchedScreenShareIds = [];
+    this.#inputsListed = false;
     this.clearDeviceError();
     const attempt = ++this.#attemptGeneration;
     const telemetry = new CallTelemetry({
@@ -293,11 +348,7 @@ export class CallSession {
           this.#client.rpc,
           roomId,
           serviceUrl,
-          hasNativeCalls()
-            ? 'legacy'
-            : preferences.callMode === 'auto'
-              ? null
-              : preferences.callMode,
+          preferences.callMode === 'auto' ? null : preferences.callMode,
           media.camera ? 'video' : 'audio'
         )
       );
@@ -306,6 +357,7 @@ export class CallSession {
         return;
       }
       this.#session = grant.session;
+      this.#syncDeafened();
 
       const supported =
         this.#deps.e2eeSupported ?? (await import('./key-provider')).isCallE2eeSupported;
@@ -330,14 +382,14 @@ export class CallSession {
                 : 'native';
             return { transport: injected, kind };
           }
-          if (grant.mode === 'legacy') {
-            const native = await createNativeTransport(
-              String(grant.session),
-              grant.identity,
-              this.#deps.roomName?.(roomId) ?? roomId
-            );
-            if (native) return { transport: native, kind: 'native' };
-          }
+          const native = await createNativeTransport(
+            String(grant.session),
+            grant.identity,
+            this.#deps.roomName?.(roomId) ?? roomId,
+            telemetry,
+            grant.encrypt_media
+          );
+          if (native) return { transport: native, kind: 'native' };
           if (grant.backends.length) {
             const multi = await import('./multi-sfu-transport');
             return {
@@ -371,7 +423,6 @@ export class CallSession {
       }
       recordCallDebug({
         requested: preferences.callMode,
-        nativeForced: hasNativeCalls(),
         mode: grant.mode,
         reason: grant.mode_reason,
         stickyAvailable: grant.sticky_available,
@@ -391,6 +442,7 @@ export class CallSession {
       });
       this.#unsubscribeTransport = transport.subscribe((state) => {
         this.transport = state;
+        this.#cueOthersSharing(state);
         const sharing = state.connection === 'connected' && state.screenShareEnabled;
         if (sharing !== this.#screenSharing && this.#session !== undefined) {
           this.#screenSharing = sharing;
@@ -496,6 +548,9 @@ export class CallSession {
         if (attempt !== this.#attemptGeneration) return;
       }
       this.connectedAt = Date.now();
+      void transport.capabilities.audioInputs?.list().then((inputs) => {
+        if (attempt === this.#attemptGeneration) this.#inputsListed = inputs.length > 0;
+      }, ignoreError);
       this.#cue('call_join');
       telemetry.finish('connected');
     } catch (error) {
@@ -538,6 +593,7 @@ export class CallSession {
     clearTimeout(this.#deviceErrorTimer);
     this.#deviceErrorTimer = undefined;
     this.deviceError = null;
+    this.deviceErrorName = null;
   }
 
   async #device(kind: CallDeviceError, action: () => Promise<void> | undefined): Promise<boolean> {
@@ -559,6 +615,7 @@ export class CallSession {
         return false;
       this.clearDeviceError();
       this.deviceError = error instanceof ScreenAudioError ? 'screenAudio' : kind;
+      this.deviceErrorName = error instanceof Error ? error.name : null;
       this.#deviceErrorTimer = setTimeout(() => {
         this.clearDeviceError();
       }, DEVICE_ERROR_TIMEOUT_MS);
@@ -570,6 +627,8 @@ export class CallSession {
     this.microphoneEnabled = enabled;
     if (enabled && this.deafened) {
       this.deafened = false;
+      void this.#media?.setDeafened?.(false).catch(ignoreError);
+      this.#syncDeafened();
     }
     setPreference('callMicrophoneMuted', !enabled);
     await this.#setMicrophone(this.#canTransmit());
@@ -619,7 +678,7 @@ export class CallSession {
   }
 
   setInputMode(mode: CallInputMode): void {
-    if (hasNativeCalls() || this.inputMode === mode) return;
+    if (this.inputMode === mode) return;
     this.inputMode = mode;
     this.#clearTalking();
     if (this.lifecycle === 'active') void this.#setMicrophone(this.#canTransmit());
@@ -667,9 +726,24 @@ export class CallSession {
     if (deafened === this.deafened) return;
     this.#clearTalking();
     this.deafened = deafened;
+    this.#syncDeafened();
     if (!this.#media) return;
+    void this.#media.setDeafened?.(deafened).catch(ignoreError);
     this.#cue(deafened ? 'deafen_on' : 'deafen_off');
     if (this.microphoneEnabled) void this.#setMicrophone(this.#canTransmit());
+  }
+
+  #syncDeafened(): void {
+    this.#deafenedSync = this.#deafenedSync.then(async () => {
+      const session = this.#session;
+      const deafened = this.deafened;
+      if (session === undefined || deafened === this.#publishedDeafened) return;
+      this.#publishedDeafened = deafened;
+      await this.#client.rpc.calls.setDeafened({ session, deafened }).catch((error: unknown) => {
+        if (session === this.#session) this.#publishedDeafened = !deafened;
+        ignoreError(error);
+      });
+    });
   }
 
   async switchDevice(kind: MediaDeviceKind, deviceId: string): Promise<void> {
@@ -697,7 +771,7 @@ export class CallSession {
       this.#cue('screenshare_stop');
       return;
     }
-    if (screenAudioSupported()) this.choosingScreenAudio = true;
+    if (screenAudioSupported() || this.sharesDeviceAudio) this.choosingScreenAudio = true;
     else await this.#shareScreen(undefined);
   }
 
@@ -725,6 +799,8 @@ export class CallSession {
   }
 
   #fail(failure: CallFailure): void {
+    // A call that was up and dropped sounds like leaving it; one that never connected is silent.
+    if (this.connectedAt !== null) this.#cue('call_leave');
     this.failure = failure;
     this.lifecycle = 'failed';
     this.connectedAt = null;
@@ -868,6 +944,23 @@ export class CallSession {
     });
   }
 
+  /** Shares already running when the call connects stay silent. */
+  #cueOthersSharing(state: CallTransportState): void {
+    const sharing =
+      state.connection === 'connected'
+        ? state.participants
+            .filter((participant) => participant.screenShare?.muted === false)
+            .map((participant) => participant.identity)
+        : null;
+    const before = this.#othersSharing;
+    if (sharing && before) {
+      if (sharing.some((identity) => !before.includes(identity))) this.#cue('screenshare_start');
+      else if (before.some((identity) => !sharing.includes(identity)))
+        this.#cue('screenshare_stop');
+    }
+    this.#othersSharing = sharing;
+  }
+
   #cue(name: Parameters<typeof playSound>[0]): void {
     void playSound(name).catch((error: unknown) => {
       console.warn('[sable call] sound not played', name, error);
@@ -928,6 +1021,8 @@ export class CallSession {
     this.choosingScreenAudio = false;
     this.#session = undefined;
     this.#screenSharing = false;
+    this.#publishedDeafened = false;
+    this.#othersSharing = null;
     this.#buffer = [];
     this.#pendingKeys = [];
     this.#ownKeyPending = false;

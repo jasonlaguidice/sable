@@ -5,7 +5,7 @@ use std::time::Duration;
 use jni::objects::{JClass, JString};
 use jni::{Env, EnvUnowned};
 use sable_core::Core;
-use sable_core::notifications::{ColdPush, settle_refreshes};
+use sable_core::notifications::{ColdPush, PUSH_MEDIA_TIMEOUT, settle_refreshes};
 use sable_core::protocol::PushFetchView;
 
 pub(crate) static CORE: OnceLock<Arc<Core>> = OnceLock::new();
@@ -123,8 +123,10 @@ impl ColdArgs {
         device_id: &JString<'_>,
         room_id: &JString<'_>,
     ) -> Self {
+        let data_dir = store_dir.to_string();
+        sable_core::network_proxy::install(Path::new(&data_dir));
         Self {
-            data_dir: store_dir.to_string(),
+            data_dir,
             user_id: user_id.to_string(),
             device_id: device_id.to_string(),
             room_id: room_id.to_string(),
@@ -225,6 +227,40 @@ pub(crate) extern "system" fn Java_moe_sable_push_PushPayloadDecryptor_nativeFet
     result.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
+/// Waits for the sync to stop, which `sable_core` bounds by its own deadline, so the worker never
+/// returns while it holds the store.
+#[unsafe(no_mangle)]
+#[expect(unsafe_code, reason = "JNI entry point")]
+pub(crate) extern "system" fn Java_moe_sable_push_PushPayloadDecryptor_nativeSyncOnPush<'frame>(
+    mut unowned_env: EnvUnowned<'frame>,
+    _class: JClass<'frame>,
+    store_dir: JString<'frame>,
+    user_id: JString<'frame>,
+    device_id: JString<'frame>,
+    room_id: JString<'frame>,
+    event_id: JString<'frame>,
+    enabled: jni::sys::jboolean,
+) {
+    let result = unowned_env.with_env(|_env: &mut Env<'frame>| -> Result<_, jni::errors::Error> {
+        let args = ColdArgs::new(&store_dir, &user_id, &device_id, &room_id);
+        let event_id = event_id.to_string();
+        block_on(
+            CORE.get().is_some(),
+            sable_core::notifications::sync_on_push(
+                args.store(),
+                &args.user_id,
+                &args.device_id,
+                &args.room_id,
+                Some(event_id.as_str()).filter(|id| !id.is_empty()),
+                enabled,
+            ),
+        );
+        Ok(())
+    });
+
+    result.resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+}
+
 #[unsafe(no_mangle)]
 #[expect(unsafe_code, reason = "JNI entry point")]
 pub(crate) extern "system" fn Java_moe_sable_push_PushPayloadDecryptor_nativeActiveElsewhere<
@@ -297,6 +333,7 @@ pub(crate) extern "system" fn Java_moe_sable_push_PushPayloadDecryptor_nativePus
     room_id: JString<'frame>,
     sender: JString<'frame>,
     payload_name: JString<'frame>,
+    payload_avatar: JString<'frame>,
     content: JString<'frame>,
 ) -> JString<'frame> {
     let result = unowned_env.with_env(|env: &mut Env<'frame>| -> Result<_, jni::errors::Error> {
@@ -304,6 +341,8 @@ pub(crate) extern "system" fn Java_moe_sable_push_PushPayloadDecryptor_nativePus
         let sender = sender.to_string();
         let sender = Some(sender.as_str()).filter(|sender| !sender.is_empty());
         let payload_name = payload_name.to_string();
+        let payload_avatar = payload_avatar.to_string();
+        let payload_avatar = Some(payload_avatar.as_str()).filter(|avatar| !avatar.is_empty());
         let content = serde_json::from_str::<serde_json::Value>(&content.to_string()).ok();
         let fallback = sable_core::notifications::PushMedia {
             sender_name: sable_core::notifications::push_sender_name(
@@ -313,19 +352,31 @@ pub(crate) extern "system" fn Java_moe_sable_push_PushPayloadDecryptor_nativePus
             ),
             ..Default::default()
         };
-        let media = args.run(
-            Duration::from_secs(5),
-            fallback,
-            sable_core::notifications::cold_push_media(
-                args.store(),
-                &args.user_id,
-                &args.device_id,
-                &args.room_id,
-                sender,
-                Some(&payload_name),
-                content.as_ref(),
-            ),
-        );
+        let limit = PUSH_MEDIA_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + limit;
+        let media = args.run(limit, fallback, async {
+            match args.session().await {
+                Some(session) => {
+                    session
+                        .media(
+                            sender,
+                            Some(&payload_name),
+                            payload_avatar,
+                            content.as_ref(),
+                            deadline,
+                        )
+                        .await
+                }
+                None => sable_core::notifications::PushMedia {
+                    sender_name: sable_core::notifications::push_sender_name(
+                        sender,
+                        Some(&payload_name),
+                        content.as_ref(),
+                    ),
+                    ..Default::default()
+                },
+            }
+        });
 
         JString::from_str(env, serde_json::to_string(&media).unwrap_or_default())
     });
@@ -360,7 +411,8 @@ pub(crate) extern "system" fn Java_moe_sable_push_PushPayloadDecryptor_nativeRep
                 .reply(&text, &transaction_id, &event_id, private_receipt)
                 .await
         });
-        sent.map_or_else(|| Ok(JString::null()), |sent| JString::from_str(env, sent))
+        sent.and_then(|sent| serde_json::to_string(&sent).ok())
+            .map_or_else(|| Ok(JString::null()), |sent| JString::from_str(env, sent))
     });
     result.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
@@ -421,6 +473,7 @@ pub(crate) extern "system" fn Java_moe_sable_push_PushPayloadDecryptor_nativeMai
 ) -> JString<'frame> {
     let result = unowned_env.with_env(|env: &mut Env<'frame>| -> Result<_, jni::errors::Error> {
         let root = std::path::PathBuf::from(store_dir.to_string());
+        sable_core::network_proxy::install(&root);
         let success = serde_json::from_str(&operation.to_string())
             .ok()
             .and_then(|operation| {

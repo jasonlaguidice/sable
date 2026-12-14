@@ -5,6 +5,7 @@ import type { RoomListItemView } from '#src/generated/protocol';
 import { resolveMergeChildIcon } from './merge-child-icon.js';
 
 import { withCounts } from '#lib/rooms/summary-fixtures.js';
+import { spaceChild } from '#lib/test-support/room-views.js';
 
 function room(overrides: Partial<RoomListItemView>): RoomListItemView {
   return withCounts({
@@ -16,6 +17,7 @@ function room(overrides: Partial<RoomListItemView>): RoomListItemView {
     avatar_url: null,
     is_direct: true,
     direct_targets: [],
+    group_members: [],
     join_rule: 'invite',
     tags: [],
     state: 'joined',
@@ -28,7 +30,9 @@ function room(overrides: Partial<RoomListItemView>): RoomListItemView {
     supports_restricted: true,
     supports_knock_restricted: true,
     space_children: [],
+    can_manage_children: false,
     bridge: null,
+    media_previews: null,
     unread: 0,
     notifying: 0,
     highlight: 0,
@@ -56,15 +60,7 @@ test('a manual override wins over a resolvable parent space', () => {
     space({
       room_id: '!space:example.org',
       avatar_url: 'mxc://example.org/space-icon',
-      space_children: [
-        {
-          room_id: '!child:example.org',
-          via: [],
-          order: null,
-          origin_server_ts: 0,
-          suggested: false,
-        },
-      ],
+      space_children: [spaceChild({ room_id: '!child:example.org' })],
     }),
   ];
 
@@ -82,15 +78,7 @@ test('falls through to the parent space icon when there is no manual override', 
     space({
       room_id: '!space:example.org',
       avatar_url: 'mxc://example.org/space-icon',
-      space_children: [
-        {
-          room_id: '!child:example.org',
-          via: [],
-          order: null,
-          origin_server_ts: 0,
-          suggested: false,
-        },
-      ],
+      space_children: [spaceChild({ room_id: '!child:example.org' })],
     }),
   ];
 
@@ -105,15 +93,7 @@ test('resolves to null when no space claims the child room, so the caller shows 
     space({
       room_id: '!unrelated-space:example.org',
       avatar_url: 'mxc://example.org/unrelated',
-      space_children: [
-        {
-          room_id: '!other:example.org',
-          via: [],
-          order: null,
-          origin_server_ts: 0,
-          suggested: false,
-        },
-      ],
+      space_children: [spaceChild({ room_id: '!other:example.org' })],
     }),
   ];
 
@@ -141,15 +121,7 @@ test('a parent space that itself has no avatar still resolves to null', () => {
     space({
       room_id: '!space:example.org',
       avatar_url: null,
-      space_children: [
-        {
-          room_id: '!child:example.org',
-          via: [],
-          order: null,
-          origin_server_ts: 0,
-          suggested: false,
-        },
-      ],
+      space_children: [spaceChild({ room_id: '!child:example.org' })],
     }),
   ];
 
@@ -164,15 +136,7 @@ test('an invited (not yet joined) space does not count as a resolvable parent', 
       room_id: '!space:example.org',
       state: 'invited',
       avatar_url: 'mxc://example.org/space-icon',
-      space_children: [
-        {
-          room_id: '!child:example.org',
-          via: [],
-          order: null,
-          origin_server_ts: 0,
-          suggested: false,
-        },
-      ],
+      space_children: [spaceChild({ room_id: '!child:example.org' })],
     }),
   ];
 
@@ -187,15 +151,7 @@ test('a tombstoned space does not count as a resolvable parent', () => {
       room_id: '!space:example.org',
       is_tombstoned: true,
       avatar_url: 'mxc://example.org/space-icon',
-      space_children: [
-        {
-          room_id: '!child:example.org',
-          via: [],
-          order: null,
-          origin_server_ts: 0,
-          suggested: false,
-        },
-      ],
+      space_children: [spaceChild({ room_id: '!child:example.org' })],
     }),
   ];
 
@@ -209,15 +165,7 @@ test('an empty-string icon override is treated the same as no override', () => {
     space({
       room_id: '!space:example.org',
       avatar_url: 'mxc://example.org/space-icon',
-      space_children: [
-        {
-          room_id: '!child:example.org',
-          via: [],
-          order: null,
-          origin_server_ts: 0,
-          suggested: false,
-        },
-      ],
+      space_children: [spaceChild({ room_id: '!child:example.org' })],
     }),
   ];
 

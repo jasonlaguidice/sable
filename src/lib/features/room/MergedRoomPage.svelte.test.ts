@@ -277,6 +277,7 @@ function room(overrides: Partial<RoomListItemView>): RoomListItemView {
     avatar_url: null,
     is_direct: true,
     direct_targets: [],
+    group_members: [],
     join_rule: 'invite',
     tags: [],
     state: 'joined',
@@ -289,10 +290,12 @@ function room(overrides: Partial<RoomListItemView>): RoomListItemView {
     supports_restricted: true,
     supports_knock_restricted: true,
     space_children: [],
+    can_manage_children: false,
     unread: 0,
     highlight: 0,
     marked_unread: false,
     bridge: null,
+    media_previews: null,
     latest_event: null,
     ...overrides,
     notifying: overrides.notifying ?? overrides.unread ?? 0,
@@ -486,11 +489,11 @@ test("renders the merge's name and the primary child's avatar", async () => {
     ['!a:example.org', '!b:example.org'],
     '!a:example.org'
   );
-  // avatar_url is normally an mxc:// URI. A plain https:// URL here dodges
-  // Avatar's MediaImage/mxc path (fetchMedia never resolves in this file),
-  // so the assertion below can check the synchronous <img src> passthrough.
+  // avatar_url is normally an mxc:// URI. A blob: URL here dodges Avatar's
+  // MediaImage/mxc path (fetchMedia never resolves in this file), so the
+  // assertion below can check the synchronous <img src> passthrough.
   roomsFixture.rooms = [
-    room({ room_id: '!a:example.org', avatar_url: 'https://example.org/a.png' }),
+    room({ room_id: '!a:example.org', avatar_url: 'blob:https://example.org/a-avatar' }),
   ];
   activeMergedTimelineMock.mockReturnValue(fakeActive(fakeTimeline()));
 
@@ -499,7 +502,7 @@ test("renders the merge's name and the primary child's avatar", async () => {
 
   expect(document.querySelector('h1')?.textContent).toBe('Jane Doe');
   expect(document.querySelector('.merged-room-avatar img')?.getAttribute('src')).toBe(
-    'https://example.org/a.png'
+    'blob:https://example.org/a-avatar'
   );
 
   await unmount(instance);
@@ -663,7 +666,17 @@ test('reading the merged view fans a read receipt out per child room', async () 
 // covers it directly.
 
 function latest(timestamp: number, id = 'x'): RoomListItemView['latest_event'] {
-  return { sender: null, body: '', timestamp, sending: false, event_id: `$${id}` };
+  return {
+    sender: null,
+    own: false,
+    sender_label: null,
+    kind: 'text',
+    body: '',
+    emotes: [],
+    timestamp,
+    sending: false,
+    event_id: `$${id}`,
+  };
 }
 
 test('on open, auto-follow picks the child with the single most recent activity', async () => {
@@ -1010,6 +1023,7 @@ test('copying a message link resolves its own room, not the picker target', asyn
   activeMergedTimelineMock.mockReturnValue(fakeActive(timeline));
   const writeText = vi.fn().mockResolvedValue(undefined);
   const clipboard = vi.spyOn(navigator.clipboard, 'writeText').mockImplementation(writeText);
+  coreStub.roomViaServers.mockResolvedValueOnce(['example.org']);
 
   try {
     const instance = mount(MergedRoomPageHarness, { target: document.body, props: { mergeId } });
@@ -1018,7 +1032,7 @@ test('copying a message link resolves its own room, not the picker target', asyn
     await runAnimationFrames();
 
     // The picker still shows Telegram (the primary/default); the message is
-    // from Discord, so a routing bug would build a link off Telegram's alias.
+    // from Discord, so a routing bug would build a link off Telegram's room.
     expect(document.querySelector('.merge-target-button')?.getAttribute('aria-label')).toContain(
       'Telegram'
     );
@@ -1036,10 +1050,11 @@ test('copying a message link resolves its own room, not the picker target', asyn
 
     await vi.waitFor(() => {
       expect(writeText).toHaveBeenCalledWith(
-        'https://link.sable.moe/#/%23discord%3Aexample.org/%24m1'
+        'https://link.sable.moe/#/!b%3Aexample.org/%24m1?via=example.org'
       );
     });
-    expect(coreStub.roomViaServers).not.toHaveBeenCalled();
+    expect(coreStub.roomViaServers).toHaveBeenCalledWith('!b:example.org');
+    expect(coreStub.roomViaServers).not.toHaveBeenCalledWith('!a:example.org');
 
     await unmount(instance);
   } finally {
@@ -2135,4 +2150,38 @@ test("the room-level receipt footer shows who read the latest message in that me
     preferences.readReceiptPlacement = placement;
     preferences.hideReadReceipts = hideReceipts;
   }
+});
+
+test('reads the chat background from the primary child room, not the merge or first child', async () => {
+  coreStub.rpc.room_state.accountData.mockClear();
+  coreStub.rpc.room_state.accountData.mockResolvedValue(null);
+  const mergeId = mergedRooms.createMerge(
+    'Jane Doe',
+    ['!a:example.org', '!b:example.org'],
+    '!b:example.org'
+  );
+  roomsFixture.rooms = [room({ room_id: '!a:example.org' }), room({ room_id: '!b:example.org' })];
+  activeMergedTimelineMock.mockReturnValue(fakeActive(fakeTimeline()));
+
+  const instance = mount(MergedRoomPageHarness, { target: document.body, props: { mergeId } });
+  await tick();
+
+  // The primary is the merge's second child, so reading the first child (or
+  // every child) instead of the primary fails these assertions.
+  await vi.waitFor(() => {
+    expect(coreStub.rpc.room_state.accountData).toHaveBeenCalledWith(
+      expect.objectContaining({
+        room_id: '!b:example.org',
+        event_type: 'moe.sable.chat_background',
+      })
+    );
+  });
+  expect(coreStub.rpc.room_state.accountData).not.toHaveBeenCalledWith(
+    expect.objectContaining({
+      room_id: '!a:example.org',
+      event_type: 'moe.sable.chat_background',
+    })
+  );
+
+  await unmount(instance);
 });

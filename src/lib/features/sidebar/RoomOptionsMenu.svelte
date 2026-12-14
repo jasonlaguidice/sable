@@ -10,14 +10,15 @@
   import CircleDashedIcon from 'phosphor-svelte/lib/CircleDashedIcon';
   import ChecksIcon from 'phosphor-svelte/lib/ChecksIcon';
   import DotsThreeVerticalIcon from 'phosphor-svelte/lib/DotsThreeVerticalIcon';
-  import EyeIcon from 'phosphor-svelte/lib/EyeIcon';
   import EyeSlashIcon from 'phosphor-svelte/lib/EyeSlashIcon';
   import FingerprintIcon from 'phosphor-svelte/lib/FingerprintIcon';
   import FlagIcon from 'phosphor-svelte/lib/FlagIcon';
   import GearIcon from 'phosphor-svelte/lib/GearIcon';
   import ImageIcon from 'phosphor-svelte/lib/ImageIcon';
+  import GlobeIcon from 'phosphor-svelte/lib/GlobeIcon';
   import LinkIcon from 'phosphor-svelte/lib/LinkIcon';
   import ListBulletsIcon from 'phosphor-svelte/lib/ListBulletsIcon';
+  import PushPinIcon from 'phosphor-svelte/lib/PushPinIcon';
   import PushPinSlashIcon from 'phosphor-svelte/lib/PushPinSlashIcon';
   import SignInIcon from 'phosphor-svelte/lib/SignInIcon';
   import SignOutIcon from 'phosphor-svelte/lib/SignOutIcon';
@@ -48,9 +49,11 @@
     setMergeNotificationMode,
     type RoomModeSnapshot,
   } from '#lib/features/merge/merge-notifications.js';
+  import { mergeUnreadDot, setMergeUnreadDot } from '#lib/features/merge/merge-unread-dot.js';
   import { copyRoomLink } from '#lib/rooms/permalink.js';
+  import IconButton from '#lib/ui/primitives/IconButton.svelte';
   import type { MergedRoom } from '#lib/rooms/merged-rooms.svelte.js';
-  import { isQuiet, setQuiet } from '#lib/rooms/quiet-rooms.svelte.js';
+  import { setUnreadDot, unreadDot, type UnreadDot } from '#lib/rooms/quiet-rooms.svelte.js';
   import { useRoomList } from '#lib/rooms/room-list.svelte.js';
   import { preferences } from '#lib/settings/preferences.svelte.js';
   import { toasts } from '#lib/ui/toasts.svelte.js';
@@ -87,6 +90,7 @@
     onLobby?: (room: RoomListItemView) => void;
     onMoveUp?: () => void;
     onMoveDown?: () => void;
+    onPin?: () => void;
     onUnpin?: () => void;
     onRemoveFromFolder?: () => void;
     onChangeIcon?: () => void;
@@ -105,6 +109,7 @@
     onLobby,
     onMoveUp,
     onMoveDown,
+    onPin,
     onUnpin,
     onRemoveFromFolder,
     onChangeIcon,
@@ -147,9 +152,14 @@
       ? mergeHasUnread(merge, roomList.unreadForMerge)
       : readable.some((entry) => entry.unread > 0 || entry.highlight > 0 || entry.marked_unread)
   );
-  let quiet = $derived(room ? isQuiet(room.room_id) : false);
+  const unreadDotChoices: { dot: UnreadDot; label: string }[] = [
+    { dot: 'default', label: 'room.unreadDotDefault' },
+    { dot: 'show', label: 'room.unreadDotShow' },
+    { dot: 'hide', label: 'room.unreadDotHide' },
+  ];
+  let dot = $derived(room ? unreadDot(room.room_id) : 'default');
   let quietBySpace = $derived(
-    room !== undefined && !quiet && roomList.quietRoomIds.has(room.room_id)
+    room !== undefined && dot === 'default' && roomList.quietRoomIds.has(room.room_id)
   );
 
   // "Merge with…" only makes sense on a DM row, and only once there's at
@@ -175,6 +185,12 @@
     merge ? mergeNotificationMode(merge, (id) => roomList.byId(id)) : undefined
   );
 
+  // A merge's dot state is the state its joined children agree on, or
+  // 'mixed' while they disagree, which leaves nothing checked.
+  let mergedDot = $derived(
+    merge ? mergeUnreadDot(merge, (id) => roomList.byId(id), unreadDot) : 'mixed'
+  );
+
   function undoModes(snapshot: RoomModeSnapshot, message: string): void {
     toasts.undoable(message, {
       label: i18n.t('common.undo'),
@@ -191,6 +207,16 @@
         undoModes(snapshot, i18n.t('room.mergeModeApplied', { count: snapshot.roomIds.length }));
       })
       .catch(report);
+  }
+
+  // A pick in the merge's dot submenu writes every child, not only the
+  // joined ones: a child's dot state survives its absence from the room list.
+  function applyMergeDot(target: MergedRoom, dot: UnreadDot): void {
+    setMergeUnreadDot(
+      target.children.map((child) => child.roomId),
+      dot,
+      setUnreadDot
+    );
   }
 
   const manageable = new SvelteSet<string>();
@@ -314,12 +340,9 @@
       });
   }
 
-  /** One-directional, like v1: a DM becomes a group. */
-  function convertToGroup(): void {
+  function setDirect(direct: boolean): void {
     if (!room) return;
-    void core.rpc.account
-      .setDirect({ room_id: room.room_id, direct: false, user_id: null })
-      .catch(report);
+    void core.rpc.account.setDirect({ room_id: room.room_id, direct, user_id: null }).catch(report);
   }
 
   function addToSpaces(spaceIds: string[]): void {
@@ -379,11 +402,6 @@
     markRoomUnread(room.room_id, core.rpc.timeline);
   }
 
-  async function copyLink(): Promise<void> {
-    if (!room) return;
-    await copyRoomLink(core, room);
-  }
-
   async function copyId(): Promise<void> {
     if (!room) return;
     try {
@@ -397,14 +415,15 @@
 </script>
 
 {#snippet optionsTrigger({ props }: { props: Record<string, unknown> })}
-  <button
+  <IconButton
     {...props}
-    type="button"
+    variant="ghost"
+    size="small"
     class="room-options-trigger selection-open"
-    aria-label={i18n.t('room.menuLabel')}
+    label={i18n.t('room.menuLabel')}
   >
     <DotsThreeVerticalIcon />
-  </button>
+  </IconButton>
 {/snippet}
 
 <ActionMenu
@@ -414,7 +433,6 @@
   {anchor}
   {side}
   {align}
-  preventScroll={false}
   trigger={anchor ? undefined : optionsTrigger}
 >
   <IconContext values={{ 'aria-hidden': 'true' }}>
@@ -439,28 +457,35 @@
         <StarIcon weight={favourite ? 'fill' : 'regular'} />
         {i18n.t('room.menuFavourite')}
       </ActionMenuItem>
-      <ActionMenuItem
-        disabled={quietBySpace}
-        onSelect={() => {
-          setQuiet(room.room_id, !quiet);
-        }}
-      >
-        {#if quiet || quietBySpace}
-          <EyeIcon />
-        {:else}
+      <ActionMenuSub label={i18n.t('room.menuUnreadDot')} class="room-options-menu">
+        {#snippet trigger()}
           <EyeSlashIcon />
-        {/if}
-        {quietBySpace
-          ? i18n.t('room.menuUnreadHiddenBySpace')
-          : quiet
-            ? i18n.t('room.menuShowUnread')
-            : i18n.t('room.menuHideUnread')}
-      </ActionMenuItem>
+          {i18n.t('room.menuUnreadDot')}
+        {/snippet}
+        {#each unreadDotChoices as choice (choice.dot)}
+          {@const selected = dot === choice.dot}
+          {@const hiddenBySpace = quietBySpace && choice.dot === 'hide'}
+          <ActionMenuItem
+            checked={selected}
+            disabled={hiddenBySpace}
+            onSelect={() => {
+              setUnreadDot(room.room_id, choice.dot);
+            }}
+          >
+            <span class="menu-check" aria-hidden="true">{selected ? '✓' : ''}</span>
+            <span>{i18n.t(hiddenBySpace ? 'room.menuUnreadHiddenBySpace' : choice.label)}</span>
+          </ActionMenuItem>
+        {/each}
+      </ActionMenuSub>
 
       {#if room.is_direct}
-        <ActionMenuItem onSelect={convertToGroup}>
+        <ActionMenuItem
+          onSelect={() => {
+            setDirect(false);
+          }}
+        >
           <ChatCircleIcon />
-          {i18n.t('room.menuConvertToGroup')}
+          {i18n.t('room.menuConvertToRoom')}
         </ActionMenuItem>
         {#if mergeCandidatesAvailable}
           <ActionMenuItem
@@ -472,6 +497,15 @@
             {i18n.t('room.menuMergeWith')}
           </ActionMenuItem>
         {/if}
+      {:else if room.room_kind !== 'space'}
+        <ActionMenuItem
+          onSelect={() => {
+            setDirect(true);
+          }}
+        >
+          <ChatCircleIcon />
+          {i18n.t('room.menuConvertToDirect')}
+        </ActionMenuItem>
       {/if}
     {:else if merge}
       <ActionMenuItem
@@ -517,9 +551,13 @@
           {i18n.t('room.menuShowSpaceTimeline')}
         </ActionMenuItem>
       {/if}
-      <ActionMenuItem onSelect={copyLink}>
+      <ActionMenuItem onSelect={() => void copyRoomLink(core, room, null, 'matrix')}>
         <LinkIcon />
-        {i18n.t('room.menuCopyLink')}
+        {i18n.t('timeline.copyMatrixLink')}
+      </ActionMenuItem>
+      <ActionMenuItem onSelect={() => void copyRoomLink(core, room, null, 'external')}>
+        <GlobeIcon />
+        {i18n.t('timeline.copyExternalLink')}
       </ActionMenuItem>
       {#if preferences.developerTools}
         <ActionMenuItem onSelect={copyId}>
@@ -546,6 +584,12 @@
         <ActionMenuItem onSelect={onMoveDown}>
           <ArrowDownIcon />
           {i18n.t('room.menuMoveDown')}
+        </ActionMenuItem>
+      {/if}
+      {#if onPin}
+        <ActionMenuItem onSelect={onPin}>
+          <PushPinIcon />
+          {i18n.t('nav.pinToSidebar')}
         </ActionMenuItem>
       {/if}
       {#if onUnpin}
@@ -641,6 +685,25 @@
         </IconContext>
       </ActionMenuSub>
 
+      <ActionMenuSub label={i18n.t('room.menuUnreadDot')} class="room-options-menu">
+        {#snippet trigger()}
+          <EyeSlashIcon />
+          {i18n.t('room.menuUnreadDot')}
+        {/snippet}
+        {#each unreadDotChoices as choice (choice.dot)}
+          {@const selected = mergedDot === choice.dot}
+          <ActionMenuItem
+            checked={selected}
+            onSelect={() => {
+              applyMergeDot(merge, choice.dot);
+            }}
+          >
+            <span class="menu-check" aria-hidden="true">{selected ? '✓' : ''}</span>
+            <span>{i18n.t(choice.label)}</span>
+          </ActionMenuItem>
+        {/each}
+      </ActionMenuSub>
+
       <ActionMenuItem
         destructive
         onSelect={() => {
@@ -701,38 +764,9 @@
     --menu-max-height: var(--bits-floating-available-height, 100dvh);
   }
 
-  :global(.room-options-trigger) {
-    --target: 1.5rem;
-
-    align-items: center;
-    background: transparent;
-    border: 0;
-    border-radius: var(--radius);
-    color: var(--surface-var-on-container);
-    cursor: pointer;
-    display: inline-flex;
-    flex: none;
-    height: var(--target);
-    justify-content: center;
-    padding: 0;
-    position: relative;
-    width: var(--target);
-  }
-
-  :global(.room-options-trigger)::after {
-    border-radius: inherit;
-    content: '';
-    inset: calc((var(--target) - var(--target-hit)) / 2);
-    position: absolute;
-  }
-
-  :global(.room-options-trigger:hover) {
-    background: var(--surface-container-hover);
-    color: var(--surface-on-container);
-  }
-
-  :global(.room-options-trigger:focus-visible) {
-    outline: var(--focus-ring-width) solid var(--focus-ring);
-    outline-offset: var(--focus-ring-offset);
+  :global(.icon-button.room-options-trigger) {
+    --button-height: 1.5rem;
+    --ghost-hover: var(--surface-container-hover);
+    --ghost-active: var(--surface-container-active);
   }
 </style>

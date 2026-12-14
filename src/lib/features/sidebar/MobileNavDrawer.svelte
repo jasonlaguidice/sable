@@ -1,6 +1,7 @@
 <script lang="ts">
   import { clamp } from '#lib/clamp.js';
   import { untrack, type Snippet } from 'svelte';
+  import { on } from 'svelte/events';
   import { page } from '$app/state';
   import { i18n } from '#lib/i18n.js';
   import { isPlainClick } from '#lib/ui/plain-click.js';
@@ -12,7 +13,9 @@
   import UserQuickTools from '#lib/features/sidebar/UserQuickTools.svelte';
   import { providePageMeta } from '#lib/core/page-meta.js';
   import { HorizontalSwipe } from '#lib/ui/horizontal-swipe.svelte.js';
-  import { currentDirection } from '#lib/language.svelte.js';
+  import { inlineSign } from '#lib/language.svelte.js';
+  import { EDGE } from '#lib/platform/edge-navigation.js';
+  import { hasIosUserAgent } from '#lib/platform/os.js';
   import { AppLayout } from '#lib/ui/app-layout.svelte.js';
   import {
     backToRoomList,
@@ -32,7 +35,7 @@
 
   let position = $state<number | undefined>();
   const swipe = new HorizontalSwipe();
-  let sign = $derived(currentDirection() === 'rtl' ? -1 : 1);
+  let sign = $derived(inlineSign());
   let swipeWidth = 0;
   let cancelSettle: (() => void) | undefined;
   let cancelRoute: (() => void) | undefined;
@@ -48,9 +51,12 @@
   const BLANK_INDEX_PATHS = new Set(['/home', '/rooms']);
   let pathname = $derived(page.url.pathname);
   let settledPath = $state(page.url.pathname);
-  let routeChanging = $derived(pathname !== settledPath && page.params.roomId === undefined);
+  let routeChanging = $derived(
+    pathname !== settledPath &&
+      (page.params.roomId === undefined || MOBILE_TAB_PATHS.has(settledPath))
+  );
   let spaceIndex = $derived(/^\/space\/[^/]+$/.test(pathname));
-  let spaceLobby = $derived(/^\/space\/[^/]+\/lobby$/.test(pathname));
+  let spaceLobbyOrRules = $derived(/^\/space\/[^/]+\/(?:lobby|rules)$/.test(pathname));
   let settingsPage = $derived(/^\/settings(\/[^/]+)?$/.test(pathname));
   let defaultOpen = $derived(LIST_INDEX_PATHS.has(pathname) || spaceIndex);
   let pinnedOpen = $derived(BLANK_INDEX_PATHS.has(pathname) || spaceIndex);
@@ -60,7 +66,7 @@
     !appLayout.current &&
       !pinnedOpen &&
       !showMobileQuickTools &&
-      !spaceLobby &&
+      !spaceLobbyOrRules &&
       !settingsPage &&
       page.params.roomId === undefined
   );
@@ -158,13 +164,20 @@
 
     const width = target.clientWidth;
     if (width === 0 || pinnedClosed) return;
+    if (!open && hasIosUserAgent()) {
+      const { left, right } = target.getBoundingClientRect();
+      const x = event.touches[0].clientX;
+      if ((sign > 0 ? x - left : right - x) > EDGE) return;
+    }
 
     if (swipe.start(event, open ? 0 : -width * sign)) swipeWidth = width;
   }
 
   function handleTouchMove(event: TouchEvent) {
     const next = swipe.move(event, (x) => sign * clamp(sign * x, -swipeWidth, 0));
-    if (next !== undefined) position = next;
+    if (next === undefined) return;
+    position = next;
+    if (event.cancelable) event.preventDefault();
   }
 
   function finishGesture(cancelled: boolean) {
@@ -200,7 +213,10 @@
     ) {
       return;
     }
-    if (link.pathname === pathname) {
+    if (
+      link.pathname === pathname &&
+      new URL(link.href).searchParams.get('thread') === page.url.searchParams.get('thread')
+    ) {
       event.preventDefault();
       setOpen(false);
       return;
@@ -222,7 +238,7 @@
   role="group"
   aria-label={i18n.t('nav.primary')}
   ontouchstart={handleTouchStart}
-  ontouchmove={handleTouchMove}
+  {@attach (node) => on(node, 'touchmove', handleTouchMove, { passive: false })}
   ontouchend={() => {
     finishGesture(false);
   }}
@@ -401,6 +417,12 @@
   @media (--app-layout) {
     .mobile-quick-tools {
       display: none;
+    }
+
+    .content-panel {
+      --edge-inset-inline-end: var(--top-bar-inline-end);
+
+      padding-top: var(--top-bar-inset-top, var(--safe-top));
     }
 
     .drawer-viewport {

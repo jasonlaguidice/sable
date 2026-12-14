@@ -37,6 +37,7 @@
     callParticipants: readonly string[];
     members: readonly MemberView[];
     membersOpen?: boolean;
+    joinRequests?: boolean;
     searchOpen?: boolean;
     onCall?: (() => void) | null;
     onToggleChat?: (() => void) | null;
@@ -47,7 +48,9 @@
     onMembers: () => void;
     onSearch: () => void;
     onTopic?: (() => void) | null;
+    onHeaderClick?: () => void;
     phone?: boolean;
+    showMobileActions?: boolean;
     pins?: Snippet;
     actions?: Snippet;
     menu?: Snippet;
@@ -65,6 +68,7 @@
     callParticipants,
     members,
     membersOpen = false,
+    joinRequests = false,
     searchOpen = false,
     onCall = null,
     onToggleChat = null,
@@ -75,7 +79,9 @@
     onMembers,
     onSearch,
     onTopic = null,
+    onHeaderClick,
     phone = false,
+    showMobileActions = false,
     pins,
     actions,
     menu,
@@ -97,10 +103,15 @@
         ? i18n.t('room.encryptionOn')
         : i18n.t('room.encryptionNotOn')
   );
+
   let topicShown = $derived(topic !== null && topic.trim() !== '' && onTopic !== null);
 </script>
 
-<PanelHeader class="room-header" suffixToolbarLabel={i18n.t('room.actionsLabel')}>
+<PanelHeader
+  class="room-header"
+  suffixToolbarLabel={i18n.t('room.actionsLabel')}
+  onMainClick={phone ? onHeaderClick : undefined}
+>
   {#snippet prefix()}
     <RoomBackButton {onBack} unread={backUnread} />
 
@@ -109,16 +120,33 @@
     </span>
   {/snippet}
 
-  {#snippet main()}
+  {#snippet main({ caret })}
     <div class={['room-identity', { 'with-topic': topicShown }]}>
       <div class="room-title">
         <h1 tabindex="-1" data-room-heading><bdi>{roomName}</bdi></h1>
+        {#if preferences.showEncryptionStatusIcon && encryptionLabel !== null}
+          <Tooltip label={encryptionLabel}>
+            {#snippet trigger({ props })}
+              <span {...props} class="encryption-state" role="img" aria-label={encryptionLabel}>
+                {#if encrypted}<LockSimpleIcon class="encrypted" />{:else}<LockSimpleOpenIcon
+                  />{/if}
+              </span>
+            {/snippet}
+          </Tooltip>
+        {/if}
         {#if presence && presence !== 'offline'}
           <PresenceDot {presence} label={i18n.t(`presence.${presence}`)} size="medium" />
         {/if}
+        {#if caret}
+          {@render caret()}
+        {/if}
       </div>
       {#if topicShown}
-        <button class="room-topic" type="button" onclick={onTopic}><bdi>{topic}</bdi></button>
+        {#if phone}
+          <div class="room-topic">{topic}</div>
+        {:else}
+          <button class="room-topic" type="button" onclick={onTopic}><bdi>{topic}</bdi></button>
+        {/if}
       {/if}
     </div>
     {#if isVoice || inVoice.length > 0}
@@ -151,41 +179,6 @@
   {/snippet}
 
   {#snippet suffix()}
-    {#if encryptionLabel !== null}
-      <Tooltip label={encryptionLabel}>
-        {#snippet trigger({ props })}
-          <span
-            {...props}
-            class={['encryption-state', { encrypted }]}
-            role="img"
-            aria-label={encryptionLabel}
-          >
-            {#if encrypted}<LockSimpleIcon weight="bold" />{:else}<LockSimpleOpenIcon
-                weight="bold"
-              />{/if}
-          </span>
-        {/snippet}
-      </Tooltip>
-    {/if}
-    <PanelHeaderButton
-      class="search-button"
-      label={i18n.t('common.searchMessages')}
-      aria-pressed={searchOpen}
-      onclick={onSearch}
-    >
-      <MagnifyingGlassIcon weight={searchOpen ? 'fill' : 'regular'} />
-    </PanelHeaderButton>
-    {@render pins?.()}
-    {#if preferences.developerTools && preferences.hiddenEventsHeaderToggle}
-      <PanelHeaderButton
-        class="hidden-events-toggle"
-        label={i18n.t('settings.showHiddenEvents')}
-        aria-pressed={preferences.showHiddenEvents}
-        onclick={() => setPreference('showHiddenEvents', !preferences.showHiddenEvents)}
-      >
-        <BugIcon weight={preferences.showHiddenEvents ? 'fill' : 'regular'} />
-      </PanelHeaderButton>
-    {/if}
     {#if onToggleChat}
       <PanelHeaderButton
         class="chat-toggle"
@@ -215,18 +208,40 @@
         <PhoneIcon />
       </PanelHeaderButton>
     {/if}
-    {#if !phone}
+    {#if preferences.developerTools && preferences.hiddenEventsHeaderToggle}
+      <PanelHeaderButton
+        class="hidden-events-toggle"
+        label={i18n.t('settings.showHiddenEvents')}
+        aria-pressed={preferences.showHiddenEvents}
+        onclick={() => setPreference('showHiddenEvents', !preferences.showHiddenEvents)}
+      >
+        <BugIcon weight={preferences.showHiddenEvents ? 'fill' : 'regular'} />
+      </PanelHeaderButton>
+    {/if}
+    <PanelHeaderButton
+      class="search-button"
+      label={i18n.t('common.searchMessages')}
+      aria-pressed={searchOpen}
+      onclick={onSearch}
+    >
+      <MagnifyingGlassIcon weight={searchOpen ? 'fill' : 'regular'} />
+    </PanelHeaderButton>
+    {#if !phone && !showMobileActions}
+      {@render pins?.()}
       {@render actions?.()}
       <PanelHeaderButton
         class="members-button"
-        label={i18n.t('timeline.members')}
+        label={joinRequests ? i18n.t('room.membersWithRequests') : i18n.t('timeline.members')}
         aria-pressed={membersOpen}
         onclick={onMembers}
       >
         <UserCircleIcon weight={membersOpen ? 'fill' : 'regular'} />
+        {#if joinRequests}<span class="request-dot"></span>{/if}
       </PanelHeaderButton>
+      {@render menu?.()}
+    {:else if showMobileActions}
+      {@render actions?.()}
     {/if}
-    {@render menu?.()}
   {/snippet}
 </PanelHeader>
 
@@ -242,6 +257,12 @@
     display: flex;
     gap: var(--space-150);
     min-width: 0;
+  }
+
+  .room-title > :global(svg),
+  .encryption-state :global(svg) {
+    height: var(--size-x50);
+    width: var(--size-x50);
   }
 
   h1 {
@@ -278,12 +299,12 @@
     white-space: nowrap;
   }
 
-  .room-topic:hover {
+  button.room-topic:hover {
     color: var(--surface-on-container);
     text-decoration: underline;
   }
 
-  .room-topic:focus-visible {
+  button.room-topic:focus-visible {
     outline: var(--focus-ring-width) solid var(--focus-ring);
     outline-offset: var(--focus-ring-offset);
   }
@@ -318,18 +339,12 @@
   }
 
   .encryption-state {
-    color: color-mix(in srgb, var(--crit-main) 55%, transparent);
+    color: var(--primary-main);
     display: flex;
-    padding: var(--space-100);
-  }
 
-  .encryption-state.encrypted {
-    color: color-mix(in srgb, var(--success-main) 55%, transparent);
-  }
-
-  .encryption-state :global(svg) {
-    height: var(--icon-size-small);
-    width: var(--icon-size-small);
+    :global(.encrypted) {
+      color: var(--success-main);
+    }
   }
 
   .voice-faces :global(.avatar-root.voice-face) {
@@ -349,6 +364,17 @@
 
   :global(.back-button) {
     display: inline-flex;
+  }
+
+  .request-dot {
+    background: var(--success-main);
+    border: var(--border-width) solid var(--bg-container);
+    border-radius: var(--radii-pill);
+    height: 0.5rem;
+    inset-block-start: var(--space-100);
+    inset-inline-end: var(--space-100);
+    position: absolute;
+    width: 0.5rem;
   }
 
   :global(.back-button svg),

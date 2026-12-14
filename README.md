@@ -89,16 +89,15 @@ flatpak install sable-next-nightly moe.sable.next.electron.Nightly
 
 #### Arch Linux
 
-<a href="https://aur.archlinux.org/packages/sable-bin"><img alt="AUR" src="https://img.shields.io/badge/AUR-1793D1?style=for-the-badge&logo=archlinux&logoColor=white"></a>
+<a href="https://archlinux.org/packages/extra/x86_64/sable/"><img alt="Arch Linux extra" src="https://img.shields.io/badge/Arch_Linux-extra-1793D1?style=for-the-badge&logo=archlinux&logoColor=white"></a>
 
-Install and update using your preferred AUR helper:
+Install from the official repositories:
 
 ```bash
-yay -S sable-bin
-paru -S sable-bin
+sudo pacman -S sable
 ```
 
-Use `sable-nightly-bin` for nightly builds. See the
+For nightly builds, install `sable-nightly-bin` from the AUR with your preferred AUR helper. See the
 [AUR upgrade notes](packaging/aur/README.md) when upgrading older packages.
 
 #### Nix
@@ -115,7 +114,7 @@ Packages are published to the Forgejo repositories at `git.sable.moe`. Use `nigh
 
 ```bash
 sudo curl https://git.sable.moe/api/packages/SableClient/debian/repository.key -o /etc/apt/keyrings/forgejo-SableClient.asc
-echo "deb [signed-by=/etc/apt/keyrings/forgejo-SableClient.asc] https://git.sable.moe/api/packages/SableClient/debian stable main" | sudo tee /etc/apt/sources.list.d/sable.list
+echo "deb [arch=amd64,arm64 signed-by=/etc/apt/keyrings/forgejo-SableClient.asc] https://git.sable.moe/api/packages/SableClient/debian stable main" | sudo tee /etc/apt/sources.list.d/sable.list
 sudo apt update && sudo apt install sable
 ```
 
@@ -123,6 +122,16 @@ sudo apt update && sudo apt install sable
 ```bash
 sudo dnf config-manager addrepo --from-repofile=https://git.sable.moe/api/packages/SableClient/rpm/stable.repo
 sudo dnf install sable
+```
+
+### FreeBSD
+
+Stable releases ship `sable-<version>-freebsd-x64.tar.gz`, which runs on the system Electron. It does not update itself, and screen sharing cannot capture a single app's audio.
+
+```sh
+sudo pkg install electron45
+tar -xzf sable-<version>-freebsd-x64.tar.gz
+./sable-<version>/sable
 ```
 
 ### MacOS (Homebrew)
@@ -226,21 +235,24 @@ Run `mise tasks` for the full list.
 
 ## Building without mise
 
-Put Node, pnpm, Rust (with the `wasm32-unknown-unknown` target) and
-`wasm-bindgen-cli` (the version in `Cargo.lock`) on your `PATH`, then run
-`pnpm install` and `pnpm build`.
+Put Node, pnpm, Rust (with the `wasm32-unknown-unknown` target),
+`wasm-bindgen-cli` (the version in `Cargo.lock`), and binaryen
+on your `PATH`, then run `pnpm install` and `pnpm build`.
 
 ## Self-hosting
 
-See the [web client guide](docs/web.md) for Docker and client configuration, or
-the [server mode guide](docs/server.md) to run Sable and its Matrix stores on
-your server.
+See the [web client guide](https://docs.sable.moe/installation/self-hosting/) for
+Docker and client configuration, or the
+[server mode guide](https://docs.sable.moe/installation/server-mode/) to run Sable
+and its Matrix stores on your server.
 
 ## Apps
 
 Desktop builds (**Windows**, **macOS**, **Linux**) use [Electron](https://www.electronjs.org); see [`electron/README.md`](electron/README.md). **Android** and **iOS** use [Tauri](https://v2.tauri.app).
 
 ```bash
+mise run electron             # Build the web assets and start the desktop app
+mise run electron:package     # Package the desktop app for this platform
 mise run tauri:setup          # Shared Rust/system dependencies, including Linux packages
 mise run tauri:icons          # Regenerate native icons after changing the logo SVG
 mise run tauri:setup:macos    # macOS: Xcode
@@ -250,9 +262,11 @@ mise run tauri:setup:ios      # iOS: Xcode project + CocoaPods (macOS)
 
 Every push to `main` publishes bundles for all targets as a distinct
 [nightly prerelease](https://git.sable.moe/SableClient/sable-next/releases).
-Linux x86_64, macOS, Android and iOS build here; Windows and Linux aarch64
-build on the GitHub mirror and attach their bundles, with attestations, to the
-same release. Pushing a `v*` tag publishes a stable release the same way.
+Linux x86_64, macOS arm64, Android and iOS build here; Windows, Linux aarch64
+and, for stable releases only, macOS x86_64 build on the GitHub mirror and
+attach their bundles, with attestations, to the same release. Pushing a `v*`
+tag publishes a stable release the same way. Stable releases also get a
+FreeBSD bundle from the GitHub mirror.
 
 The web build ships with every release as `sable-<version>-web.tar.gz`.
 Extract it into your web root to serve the app yourself; see
@@ -261,6 +275,12 @@ Extract it into your web root to serve the app yourself; see
 ## Contributing
 
 See [`CONTRIBUTING.md`](CONTRIBUTING.md).
+
+## Translations
+
+<a href="https://translate.ow-ops.eu/projects/sable-next/"><img alt="Translation status" src="https://translate.ow-ops.eu/widget/sable-next/svg-badge.svg"></a>
+
+Help translate Sable on [Weblate](https://translate.ow-ops.eu/projects/sable-next/). Translations sync back to this repository, so don't edit the locale files directly.
 
 ## License
 

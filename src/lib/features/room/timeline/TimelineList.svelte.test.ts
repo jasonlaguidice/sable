@@ -7,10 +7,12 @@ import type { Window as HappyDOMWindow } from 'happy-dom';
 import { afterEach, beforeEach, expect, onTestFinished, test, vi } from 'vitest';
 import { flushed } from '#lib/ui/flushed.js';
 
-import type { TimelineItemView } from '#src/generated/protocol';
+import type { RoomListItemView, TimelineItemView } from '#src/generated/protocol';
 import type { CoreClient } from '#lib/core/client.svelte.js';
 import { timelineItem as item } from '#lib/features/room/timeline/test-items.js';
+import { Bookmarks } from '#lib/rooms/bookmarks.svelte.js';
 import { RoomTimeline } from '#lib/rooms/timeline.svelte.js';
+import { toasts } from '#lib/ui/toasts.svelte.js';
 
 import { TimelineWindow, rememberTimelineView } from '#lib/timeline/timeline-window.js';
 import { setPreference } from '#lib/settings/preferences.svelte.js';
@@ -24,9 +26,22 @@ vi.mock('#lib/platform/overlay-back.svelte.js', () => ({
   holdOverlayBack: () => {},
   afterOverlayPops: () => Promise.resolve(),
 }));
-vi.mock('#lib/rooms/room-list.svelte.js', () => ({ useRoomList: () => ({ rooms: [] }) }));
+const roomListRooms = vi.hoisted(() => ({ rooms: [] as RoomListItemView[] }));
+
+vi.mock('#lib/rooms/room-list.svelte.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#lib/rooms/room-list.svelte.js')>();
+  return {
+    ...actual,
+    useRoomList: () => ({ rooms: roomListRooms.rooms, roomSpaces: () => null }),
+  };
+});
 vi.mock('#lib/personas/personas.svelte.js', () => ({
-  usePersonaStore: () => ({ personas: [], load: () => Promise.resolve() }),
+  usePersonaStore: () => ({
+    personas: [],
+    load: () => Promise.resolve(),
+    associationFor: () => undefined,
+    selectionFor: () => null,
+  }),
 }));
 vi.mock('../messages/event-items.svelte.js', () => ({
   useEventItems: () => ({ get: () => undefined }),
@@ -79,6 +94,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  roomListRooms.rooms = [];
+  for (const toast of toasts.items) toasts.dismiss(toast.id);
   setPreference('openRoomsAtUnread', true);
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -162,7 +179,7 @@ test('messages sent before the join fold into one row that does not swallow the 
         timeline: roomTimeline,
         roomId: '!room:example.org',
         onRequestHistory: () => Promise.resolve(true),
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -201,7 +218,7 @@ test('expanding a member group exposes the original event source', async () => {
         timeline: roomTimeline,
         roomId: '!room:example.org',
         onRequestHistory: () => Promise.resolve(true),
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -243,7 +260,7 @@ test('fills a short live timeline until the server reports the timeline start', 
       list: {
         timeline: roomTimeline,
         onRequestHistory: history,
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -265,7 +282,7 @@ test('announces new arrivals separately from virtualized history', async () => {
       list: {
         timeline: roomTimeline,
         onRequestHistory: () => Promise.resolve(true),
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -293,7 +310,7 @@ test('a permalink whose context does not fill the viewport paginates on its own'
   roomTimeline.mode = { kind: 'focused', eventId: '$target' };
   const future = vi.fn(() => {
     roomTimeline.forwardPagination = 'end';
-    return Promise.resolve();
+    return Promise.resolve(true);
   });
   const history = vi.fn(() => Promise.resolve(true));
   render(TimelineListHarness, {
@@ -327,7 +344,7 @@ test('a permalink that reached the newest messages keeps loading older ones', as
         timeline: roomTimeline,
         focusEventId: '$target',
         onRequestHistory: history,
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -353,7 +370,7 @@ test('own historical messages added to a permalink do not jump to the end', asyn
         timeline: roomTimeline,
         focusEventId: '$target',
         onRequestHistory: () => Promise.resolve(true),
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -368,11 +385,11 @@ test('own historical messages added to a permalink do not jump to the end', asyn
   expect(jumps).not.toHaveBeenCalledWith(null, 'start');
 });
 
-test('focused automatic pagination waits for new items after an empty page', async () => {
+test('focused automatic pagination stops after a run of empty pages', async () => {
   const roomTimeline = timeline();
   roomTimeline.items = [item('target')];
   roomTimeline.mode = { kind: 'focused', eventId: '$target' };
-  const future = vi.fn(async () => {});
+  const future = vi.fn(() => Promise.resolve(false));
   render(TimelineListHarness, {
     props: {
       list: {
@@ -386,7 +403,7 @@ test('focused automatic pagination waits for new items after an empty page', asy
   });
   viewport();
   for (let page = 0; page < 20; page += 1) await runAnimationFrames();
-  expect(future).toHaveBeenCalledTimes(1);
+  expect(future).toHaveBeenCalledTimes(10);
 });
 
 test('does not keep retrying a focused page when the timeline reports a load error', async () => {
@@ -395,7 +412,7 @@ test('does not keep retrying a focused page when the timeline reports a load err
   roomTimeline.mode = { kind: 'focused', eventId: '$target' };
   const future = vi.fn(() => {
     roomTimeline.error = 'load_failed';
-    return Promise.resolve();
+    return Promise.resolve(false);
   });
   render(TimelineListHarness, {
     props: {
@@ -419,10 +436,10 @@ test.each(['wheel', 'touchstart', 'pointerdown', 'keydown'])(
     const roomTimeline = timeline();
     roomTimeline.items = [item('older'), item('target'), item('newer')];
     roomTimeline.mode = { kind: 'focused', eventId: '$target' };
-    let finish!: () => void;
+    let finish!: (reachedEnd: boolean) => void;
     const future = vi.fn(
       () =>
-        new Promise<void>((resolve) => {
+        new Promise<boolean>((resolve) => {
           finish = resolve;
         })
     );
@@ -451,7 +468,7 @@ test.each(['wheel', 'touchstart', 'pointerdown', 'keydown'])(
     Object.defineProperty(element, 'scrollHeight', { configurable: true, value: 1000 });
     element.scrollTop = 500;
     element.dispatchEvent(new Event('scroll'));
-    finish();
+    finish(true);
     await runAnimationFrames();
     expect(element.scrollTop).toBe(500);
   }
@@ -466,7 +483,7 @@ test('an empty opening page stops after a few attempts until new items arrive', 
       list: {
         timeline: roomTimeline,
         onRequestHistory: history,
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -496,7 +513,7 @@ test('keeps filling past pages that only bring hidden events', async () => {
       list: {
         timeline: roomTimeline,
         onRequestHistory: history,
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -524,7 +541,7 @@ test('the opening fill asks for larger pages after the first one', async () => {
       list: {
         timeline: roomTimeline,
         onRequestHistory: history,
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -547,7 +564,7 @@ test('a reset that leaves one message refills the viewport on its own', async ()
       list: {
         timeline: roomTimeline,
         onRequestHistory: history,
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -585,7 +602,7 @@ test('an empty snapshot keeps the skeleton until the first page decides', async 
       list: {
         timeline: roomTimeline,
         onRequestHistory: history,
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -615,7 +632,7 @@ test('an empty room reports it once the start is reached', async () => {
       list: {
         timeline: roomTimeline,
         onRequestHistory: history,
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -639,7 +656,7 @@ test("the timeline start renders the caller's notice in its row", async () => {
       list: {
         timeline: roomTimeline,
         onRequestHistory: () => Promise.resolve(true),
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
         timelineStart: createRawSnippet(() => ({
           render: () => '<p class="predecessor-stub">older room</p>',
@@ -669,7 +686,7 @@ test('the timeline start keeps its separator without a notice', async () => {
       list: {
         timeline: roomTimeline,
         onRequestHistory: () => Promise.resolve(true),
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -694,7 +711,7 @@ test('a permalink that fails to load says so and offers the way back', async () 
         timeline: roomTimeline,
         focusEventId: '$missing',
         onRequestHistory: () => Promise.resolve(true),
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
         onJumpToLive: jumpToLive,
       },
@@ -722,7 +739,7 @@ test('a live timeline that fails to load does not read as an empty room', async 
       list: {
         timeline: roomTimeline,
         onRequestHistory: () => Promise.resolve(true),
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -757,7 +774,7 @@ test.each(['loaded', 'cached'])('shows %s messages before loading more', async (
       list: {
         timeline: roomTimeline,
         onRequestHistory: history,
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: read,
       },
     },
@@ -798,7 +815,7 @@ test('a timeline with an unread marker reveals on it without waiting for history
         timeline: roomTimeline,
         hasUnread: true,
         onRequestHistory: history,
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -825,7 +842,7 @@ test.each([true, false])(
         list: {
           timeline: roomTimeline,
           onRequestHistory: () => Promise.resolve(true),
-          onRequestFuture: async () => {},
+          onRequestFuture: () => Promise.resolve(true),
           onRead: read,
         },
       },
@@ -847,7 +864,7 @@ test('a notification lands on its event in the live timeline, not on the unread 
   const jumps = vi.spyOn(TimelineWindow.prototype, 'jumpTo');
   const roomTimeline = timeline();
   roomTimeline.items = [readMarker('marker'), item('first'), item('notified'), item('latest')];
-  const future = vi.fn(() => Promise.resolve());
+  const future = vi.fn(() => Promise.resolve(true));
   const landed = vi.fn();
   render(TimelineListHarness, {
     props: {
@@ -887,7 +904,7 @@ test('a notification lands on its event once it arrives after the room opened', 
         landingEventId: '$late',
         onLanded: landed,
         onRequestHistory: () => Promise.resolve(true),
-        onRequestFuture: () => Promise.resolve(),
+        onRequestFuture: () => Promise.resolve(true),
         onRead: () => Promise.resolve(),
       },
     },
@@ -924,7 +941,7 @@ test('a notification whose event arrives after the reader scrolled leaves them a
         landingEventId: '$late',
         onLanded: landed,
         onRequestHistory: () => Promise.resolve(true),
-        onRequestFuture: () => Promise.resolve(),
+        onRequestFuture: () => Promise.resolve(true),
         onRead: () => Promise.resolve(),
       },
     },
@@ -959,7 +976,7 @@ test('a notification whose event is not loaded falls back to the unread marker',
         hasUnread: true,
         landingEventId: '$elsewhere',
         onRequestHistory: () => Promise.resolve(true),
-        onRequestFuture: () => Promise.resolve(),
+        onRequestFuture: () => Promise.resolve(true),
         onRead: () => Promise.resolve(),
       },
     },
@@ -986,7 +1003,7 @@ test('does not retry an unavailable notification', async () => {
         landingEventId: '$missing',
         onRequestUnread: requestUnread,
         onRequestHistory: () => Promise.resolve(true),
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -1026,7 +1043,7 @@ test('a notification whose event is not loaded opens its context and lands on it
         onLanded: landed,
         onRequestUnread: requestUnread,
         onRequestHistory: () => Promise.resolve(true),
-        onRequestFuture: () => Promise.resolve(),
+        onRequestFuture: () => Promise.resolve(true),
         onRead: read,
       },
     },
@@ -1064,7 +1081,7 @@ test('a notification context stays put at its forward end until the reader jumps
           return Promise.resolve();
         },
         onRequestHistory: () => Promise.resolve(true),
-        onRequestFuture: () => Promise.resolve(),
+        onRequestFuture: () => Promise.resolve(true),
         onRead: () => Promise.resolve(),
         onResumeLive: resume,
         onJumpToLive: () => {},
@@ -1100,7 +1117,7 @@ test('a notification context loaded up to the newest message marks the room read
           return Promise.resolve();
         },
         onRequestHistory: () => Promise.resolve(true),
-        onRequestFuture: () => Promise.resolve(),
+        onRequestFuture: () => Promise.resolve(true),
         onRead: read,
       },
     },
@@ -1130,7 +1147,7 @@ test('a notification for an unloaded thread reply lands on its root', async () =
         landingEventId: '$reply',
         onRequestUnread: requestUnread,
         onRequestHistory: () => Promise.resolve(true),
-        onRequestFuture: () => Promise.resolve(),
+        onRequestFuture: () => Promise.resolve(true),
         onRead: () => Promise.resolve(),
       },
     },
@@ -1154,7 +1171,7 @@ test('does not eagerly paginate a scrollable initial timeline', async () => {
       list: {
         timeline: roomTimeline,
         onRequestHistory: history,
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -1180,7 +1197,7 @@ test('does not read a viewport removed during initial positioning', async () => 
       list: {
         timeline: roomTimeline,
         onRequestHistory: () => Promise.resolve(false),
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -1202,7 +1219,7 @@ test('leaves follow mode for a scroll it did not write, whatever produced it', a
       list: {
         timeline: roomTimeline,
         onRequestHistory: history,
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -1234,7 +1251,7 @@ test('requests one history page until the viewport leaves the top threshold', as
       list: {
         timeline: roomTimeline,
         onRequestHistory: history,
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -1269,7 +1286,7 @@ test('requests history from upward input when already at the top', async () => {
       list: {
         timeline: roomTimeline,
         onRequestHistory: history,
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -1301,7 +1318,7 @@ test('requests history before an upward wheel gesture settles', async () => {
       list: {
         timeline: roomTimeline,
         onRequestHistory: history,
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -1337,7 +1354,7 @@ test('a fresh upward input requests the next settled history page', async () => 
       list: {
         timeline: roomTimeline,
         onRequestHistory: history,
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -1380,7 +1397,7 @@ test('rate limits sparse history fill and continues until the server reports the
         list: {
           timeline: roomTimeline,
           onRequestHistory: history,
-          onRequestFuture: async () => {},
+          onRequestFuture: () => Promise.resolve(true),
           onRead: async () => {},
         },
       },
@@ -1427,7 +1444,7 @@ test('cancels sparse history fill on downward input', async () => {
         list: {
           timeline: roomTimeline,
           onRequestHistory: history,
-          onRequestFuture: async () => {},
+          onRequestFuture: () => Promise.resolve(true),
           onRead: async () => {},
         },
       },
@@ -1469,7 +1486,7 @@ test('retries marking the latest event read after a failed request', async () =>
       list: {
         timeline: roomTimeline,
         onRequestHistory: () => Promise.resolve(false),
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: read,
       },
     },
@@ -1522,7 +1539,7 @@ async function mountLive(
     timeline: roomTimeline,
     roomId,
     onRequestHistory: () => Promise.resolve(false),
-    onRequestFuture: async () => {},
+    onRequestFuture: () => Promise.resolve(true),
     onRead: async () => {},
     followingLive: false,
   };
@@ -1600,6 +1617,26 @@ test('scrolling reuses media width until the column resizes', async () => {
   width.mockReturnValue(200);
   observer.resize();
   expect(width).toHaveBeenCalledOnce();
+});
+
+test('a render that swaps the media column leaves its width to the observer', async () => {
+  const roomTimeline = timeline();
+  roomTimeline.items = liveItems(100);
+  const { element } = await mountLive(roomTimeline);
+  const first = element.querySelector('.message-main');
+  const width = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get');
+
+  for (let index = 0; index < 6 && element.querySelector('.message-main') === first; index++) {
+    element.scrollTop = 0;
+    element.dispatchEvent(new Event('scroll'));
+    await flushed();
+    await runAnimationFrames();
+  }
+
+  expect(element.querySelector('.message-main')).not.toBe(first);
+  expect(width.mock.contexts.filter((node) => (node as Element).matches('.message-main'))).toEqual(
+    []
+  );
 });
 
 test('a backward pagination keeps its loading pill between pages, then fades it away', async () => {
@@ -1865,6 +1902,34 @@ test('focusing the composer leaves a reader past the band where they are', async
   expect(followingLive()).toBe(false);
 });
 
+test('page up and page down in the composer page the timeline instead of the app', async () => {
+  const roomTimeline = timeline();
+  roomTimeline.items = liveItems(20);
+  const { element, end } = await mountLive(roomTimeline);
+  const composer = document.querySelector<HTMLTextAreaElement>('.harness-composer textarea');
+  if (!composer) throw new Error('composer missing');
+  composer.focus();
+  const press = (key: string, init: KeyboardEventInit = {}): KeyboardEvent => {
+    const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init });
+    composer.dispatchEvent(event);
+    element.dispatchEvent(new Event('scroll'));
+    return event;
+  };
+
+  expect(press('PageUp').defaultPrevented).toBe(true);
+  await flushed();
+  await runAnimationFrames();
+  const paged = element.scrollTop;
+  expect(paged).toBeLessThan(end);
+  expect(followingLive()).toBe(false);
+
+  expect(press('PageUp', { shiftKey: true }).defaultPrevented).toBe(false);
+  expect(element.scrollTop).toBe(paged);
+
+  expect(press('PageDown').defaultPrevented).toBe(true);
+  expect(element.scrollTop).toBe(end);
+});
+
 test('leaves a reader deep in history where they are when they send', async () => {
   const roomTimeline = timeline();
   roomTimeline.items = liveItems(20);
@@ -2057,7 +2122,7 @@ test('a hidden-only opening page stops after a few attempts until new items arri
       list: {
         timeline: roomTimeline,
         onRequestHistory: history,
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -2081,7 +2146,7 @@ test('a window of hidden events keeps the skeleton rather than the filtered noti
       list: {
         timeline: roomTimeline,
         onRequestHistory: history,
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -2111,7 +2176,7 @@ test('requests history once a page in flight at opening is done', async () => {
       list: {
         timeline: roomTimeline,
         onRequestHistory: history,
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -2139,7 +2204,7 @@ test('asks for history again when the timeline is cleared mid-session', async ()
       list: {
         timeline: roomTimeline,
         onRequestHistory: history,
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -2167,7 +2232,7 @@ test('a cleared timeline is not held back by the start it reached before', async
       list: {
         timeline: roomTimeline,
         onRequestHistory: history,
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -2195,7 +2260,7 @@ test('an empty timeline stops when its refill reports the timeline start', async
       list: {
         timeline: roomTimeline,
         onRequestHistory: history,
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -2232,7 +2297,7 @@ test('a failed history request does not pass for the timeline start', async () =
       list: {
         timeline: roomTimeline,
         onRequestHistory: history,
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -2258,7 +2323,7 @@ test('a reset during a held touch does not paint placeholders over the rendered 
       list: {
         timeline: roomTimeline,
         onRequestHistory: () => Promise.resolve(false),
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -2294,7 +2359,7 @@ test('a permalink offers a way back to the live timeline', async () => {
         timeline: roomTimeline,
         focusEventId: '$5',
         onRequestHistory: () => Promise.resolve(true),
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
         onJumpToLive: jumpToLive,
       },
@@ -2321,7 +2386,7 @@ test('paginating forward out of a permalink reports that it is loading', async (
         timeline: roomTimeline,
         focusEventId: '$5',
         onRequestHistory: () => Promise.resolve(true),
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -2351,7 +2416,7 @@ test.each(['success', 'failure'] as const)(
         list: {
           timeline: roomTimeline,
           onRequestHistory: () => Promise.resolve(true),
-          onRequestFuture: async () => {},
+          onRequestFuture: () => Promise.resolve(true),
           onRead: read,
         },
       },
@@ -2396,7 +2461,7 @@ test('a reader at the latest message also reads the hidden events after it', asy
       list: {
         timeline: roomTimeline,
         onRequestHistory: () => Promise.resolve(true),
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: read,
       },
     },
@@ -2426,7 +2491,7 @@ test('the read marker waits for the latest message or for the reader to leave', 
         hasUnread: true,
         onLoadReadMarker: () => Promise.resolve('$read'),
         onRequestHistory: () => Promise.resolve(true),
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: read,
         onFullyRead: fullyRead,
       },
@@ -2465,7 +2530,7 @@ test.each(['focused', 'unfocused', 'hidden'] as const)(
       hasUnread: true,
       onLoadReadMarker: () => Promise.resolve('$read'),
       onRequestHistory: () => Promise.resolve(true),
-      onRequestFuture: async () => {},
+      onRequestFuture: () => Promise.resolve(true),
       onRead: read,
     };
     const { rerender } = render(TimelineListHarness, { props: { list } });
@@ -2541,7 +2606,7 @@ test('opening a large unread backlog reveals the room before an older page finis
         hasUnread: true,
         onLoadReadMarker: () => Promise.resolve('$old-marker'),
         onRequestHistory: history,
-        onRequestFuture: () => Promise.resolve(),
+        onRequestFuture: () => Promise.resolve(true),
         onRead: () => Promise.resolve(),
       },
     },
@@ -2567,7 +2632,7 @@ test('a slow marker lookup leaves messages visible and receipts blocked', async 
         hasUnread: true,
         onLoadReadMarker: () => marker.promise,
         onRequestHistory: () => Promise.resolve(false),
-        onRequestFuture: () => Promise.resolve(),
+        onRequestFuture: () => Promise.resolve(true),
         onRead: read,
       },
     },
@@ -2595,7 +2660,7 @@ test('jumping to an unloaded marker requests event context instead of scanning h
         hasUnread: true,
         onLoadReadMarker: () => Promise.resolve('$old-marker'),
         onRequestHistory: history,
-        onRequestFuture: () => Promise.resolve(),
+        onRequestFuture: () => Promise.resolve(true),
         onRead: () => Promise.resolve(),
         onRequestUnread: jump.mockImplementation(() => {
           roomTimeline.mode = { kind: 'unread', eventId: '$old-marker' };
@@ -2631,7 +2696,7 @@ test('unread stays in its context at forward end while the reader is above the b
         timeline: roomTimeline,
         hasUnread: true,
         onRequestHistory: () => Promise.resolve(false),
-        onRequestFuture: () => Promise.resolve(),
+        onRequestFuture: () => Promise.resolve(true),
         onRead: () => Promise.resolve(),
         onResumeLive: resume,
       },
@@ -2677,7 +2742,7 @@ test('a failed return to live offers a translated retry', async () => {
         timeline: roomTimeline,
         hasUnread: true,
         onRequestHistory: () => Promise.resolve(false),
-        onRequestFuture: () => Promise.resolve(),
+        onRequestFuture: () => Promise.resolve(true),
         onRead: () => Promise.resolve(),
         onResumeLive: resume,
       },
@@ -2710,7 +2775,7 @@ test('a notification below unread keeps the bar and blocks receipts until jumpin
         hasUnread: true,
         landingEventId: '$new-10',
         onRequestHistory: () => Promise.resolve(true),
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: read,
       },
     },
@@ -2752,7 +2817,7 @@ test('a notification below unread sends the receipt once the reader reaches the 
         hasUnread: true,
         landingEventId: '$new-10',
         onRequestHistory: () => Promise.resolve(true),
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: read,
       },
     },
@@ -2795,7 +2860,7 @@ test('an unread context without an SDK marker lands before returning to live', a
         hasUnread: true,
         onLoadReadMarker: () => new Promise<string | null>(() => {}),
         onRequestHistory: () => Promise.resolve(false),
-        onRequestFuture: () => Promise.resolve(),
+        onRequestFuture: () => Promise.resolve(true),
         onRead: () => Promise.resolve(),
         onResumeLive: resume,
       },
@@ -2818,7 +2883,7 @@ test('the unread marker stays where the room opened while receipts move the read
         timeline: roomTimeline,
         hasUnread: true,
         onRequestHistory: () => Promise.resolve(true),
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -2864,7 +2929,7 @@ test('marking the unread bar as read keeps it on failure and clears it on succes
         hasUnread: true,
         landingEventId: '$new-10',
         onRequestHistory: () => Promise.resolve(true),
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
         onMarkRead: mark,
       },
@@ -2896,7 +2961,7 @@ test('Escape jumps to the latest message and marks the room read', async () => {
         hasUnread: true,
         landingEventId: '$new-10',
         onRequestHistory: () => Promise.resolve(true),
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
         onMarkRead: mark,
       },
@@ -2924,7 +2989,7 @@ test('Escape removes the unread marker once the room is already read', async () 
     timeline: roomTimeline,
     hasUnread: true,
     onRequestHistory: () => Promise.resolve(true),
-    onRequestFuture: async () => {},
+    onRequestFuture: () => Promise.resolve(true),
     onRead: async () => {},
     onMarkRead: mark,
   };
@@ -2954,7 +3019,7 @@ test('an unread jump that cannot load its boundary reports it without paging his
         hasUnread: true,
         onLoadReadMarker: () => Promise.resolve('$read'),
         onRequestHistory: history,
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: read,
       },
     },
@@ -2977,7 +3042,7 @@ test('a notification at the snapshot edge loads newer pages without needing anot
   const future = vi.fn(() => {
     roomTimeline.items = [...roomTimeline.items, item(`newer-${future.mock.calls.length}`)];
     if (future.mock.calls.length === 2) roomTimeline.forwardPagination = 'end';
-    return Promise.resolve();
+    return Promise.resolve(future.mock.calls.length === 2);
   });
   render(TimelineListHarness, {
     props: {
@@ -3003,7 +3068,7 @@ test('switching into a notification snapshot preserves the timeline attachment d
   roomTimeline.hasSnapshot = false;
   const future = vi.fn(() => {
     roomTimeline.forwardPagination = 'end';
-    return Promise.resolve();
+    return Promise.resolve(true);
   });
   render(TimelineListHarness, {
     props: {
@@ -3043,7 +3108,7 @@ test.each(['wheel', 'touch', 'keyboard'] as const)(
       roomTimeline.error = null;
       roomTimeline.items = [...roomTimeline.items, item('newer')];
       roomTimeline.forwardPagination = 'end';
-      return Promise.resolve();
+      return Promise.resolve(true);
     });
     render(TimelineListHarness, {
       props: {
@@ -3074,7 +3139,7 @@ test.each(['wheel', 'touch', 'keyboard'] as const)(
   }
 );
 
-test('empty newer pages can resume on a wheel gesture without needing scroll movement', async () => {
+test('a parked newer page can resume on a wheel gesture without needing scroll movement', async () => {
   const roomTimeline = timeline();
   roomTimeline.mode = { kind: 'focused', eventId: '$notification' };
   roomTimeline.items = [item('older'), item('notification')];
@@ -3083,7 +3148,7 @@ test('empty newer pages can resume on a wheel gesture without needing scroll mov
       roomTimeline.items = [...roomTimeline.items, item('newer')];
       roomTimeline.forwardPagination = 'end';
     }
-    return Promise.resolve();
+    return Promise.resolve(true);
   });
   render(TimelineListHarness, {
     props: {
@@ -3123,7 +3188,7 @@ test.each(['scrolling', 'settled'])(
           timeline: roomTimeline,
           landingEventId: '$0',
           onRequestHistory: () => Promise.resolve(true),
-          onRequestFuture: async () => {},
+          onRequestFuture: () => Promise.resolve(true),
           onRead: read,
         },
       },
@@ -3163,7 +3228,7 @@ async function readsUnder(state: App.PageState): Promise<ReturnType<typeof vi.fn
       list: {
         timeline: roomTimeline,
         onRequestHistory: () => Promise.resolve(false),
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: read,
       },
     },
@@ -3219,7 +3284,7 @@ test('without itemRoomIds, every item resolves to the plain roomId prop unchange
         timeline: roomTimeline,
         roomId: '!real:example.org',
         onRequestHistory: () => Promise.resolve(true),
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -3255,7 +3320,7 @@ test('resolves each item roomId from itemRoomIds in a merged timeline', async ()
         timeline: roomTimeline,
         itemRoomIds,
         onRequestHistory: () => Promise.resolve(true),
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -3294,7 +3359,7 @@ test('a timeline that falls back from an unread context to live opens at the lat
         hasUnread: true,
         onLoadReadMarker: () => Promise.resolve(null),
         onRequestHistory: () => Promise.resolve(false),
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: () => Promise.resolve(),
       },
     },
@@ -3321,7 +3386,7 @@ test('the feed is one tab stop and arrows, Home and End move between messages', 
       list: {
         timeline: roomTimeline,
         onRequestHistory: () => Promise.resolve(true),
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -3356,7 +3421,7 @@ test('Enter moves into a message and Escape returns to it', async () => {
       list: {
         timeline: roomTimeline,
         onRequestHistory: () => Promise.resolve(true),
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
         callbacks: { onReply: () => {} },
       },
@@ -3387,7 +3452,7 @@ test('message actions follow a live change to the host callbacks', async () => {
       list: {
         timeline: roomTimeline,
         onRequestHistory: () => Promise.resolve(true),
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
         callbacks: {
           get onReply() {
@@ -3421,7 +3486,7 @@ test('Shift+F10 and the ContextMenu key raise the message context menu', async (
       list: {
         timeline: roomTimeline,
         onRequestHistory: () => Promise.resolve(true),
-        onRequestFuture: async () => {},
+        onRequestFuture: () => Promise.resolve(true),
         onRead: async () => {},
       },
     },
@@ -3561,4 +3626,222 @@ test('a mention outside the loaded timeline shows as loading, then takes focus o
     'data-event-id',
     '$far'
   );
+});
+
+async function mountSelectable(
+  items: TimelineItemView[],
+  overrides: Record<string, unknown> = {}
+): Promise<HTMLElement[]> {
+  const roomTimeline = timeline();
+  roomTimeline.items = items;
+  roomTimeline.backwardPagination = 'end';
+  render(TimelineListHarness, {
+    props: {
+      list: {
+        timeline: roomTimeline,
+        roomId: '!room:example.org',
+        onRequestHistory: () => Promise.resolve(true),
+        onRequestFuture: () => Promise.resolve(true),
+        onRead: async () => {},
+        ...overrides,
+      },
+    },
+  });
+  const element = viewport();
+  await runAnimationFrames();
+  return [...element.querySelectorAll<HTMLElement>('article.message')];
+}
+
+test('multi-selection supports menu entry, Shift range, link suppression, keyboard controls, and focus restoration', async () => {
+  const user = userEvent.setup({ delay: null });
+  const onMarkRead = vi.fn(async () => {});
+  const articles = await mountSelectable(
+    [
+      item('a', 'Alpha', { timestamp: 1 }),
+      item('b', 'Beta', { timestamp: 2 }),
+      item('c', 'Gamma', { timestamp: 3 }),
+    ],
+    { hasUnread: true, onMarkRead, callbacks: { onDelete: () => {} } }
+  );
+
+  await user.pointer({ keys: '[MouseRight]', target: articles[0] });
+  await runAnimationFrames();
+  await user.click(screen.getByRole('menuitem', { name: 'Select' }));
+  await flushed();
+  expect(screen.getByRole('region', { name: 'Selected messages' })).toHaveTextContent('1 selected');
+
+  // Shift+click selects the range and links inside rows do not navigate while selecting.
+  await user.keyboard('{Shift>}');
+  await user.click(articles[2]);
+  await user.keyboard('{/Shift}');
+  await flushed();
+  expect(articles[1]).toHaveAttribute('data-multi-selected', 'true');
+
+  const link = document.createElement('a');
+  link.href = 'https://example.org';
+  const linkPrevented = vi.fn();
+  document.addEventListener(
+    'click',
+    (event) => {
+      if (event.defaultPrevented) linkPrevented();
+    },
+    { once: true }
+  );
+  articles[2].querySelector('.message-main')?.append(link);
+  await user.click(link);
+  await flushed();
+  expect(linkPrevented).toHaveBeenCalledOnce();
+  expect(screen.getByRole('region', { name: 'Selected messages' })).toHaveTextContent('2 selected');
+
+  // Escape exits selection without marking read, and unchecking the last checkbox returns focus to the article.
+  await user.keyboard('{Escape}');
+  await flushed();
+  expect(screen.queryByRole('region', { name: 'Selected messages' })).toBeNull();
+  expect(onMarkRead).not.toHaveBeenCalled();
+
+  articles[0].focus();
+  await user.keyboard(' ');
+  await user.keyboard('{Control>}a{/Control}');
+  await flushed();
+  expect(screen.getByRole('region', { name: 'Selected messages' })).toHaveTextContent('3 selected');
+
+  articles[1].focus();
+  await user.keyboard(' ');
+  articles[2].focus();
+  await user.keyboard('{Shift>} {/Shift}');
+  await user.keyboard('{Escape}');
+  articles[0].focus();
+  await user.keyboard(' ');
+  await flushed();
+
+  const checkbox = within(articles[0]).getByRole('checkbox');
+  checkbox.focus();
+  await user.keyboard(' ');
+  await flushed();
+  expect(screen.queryByRole('region', { name: 'Selected messages' })).toBeNull();
+  expect(document.activeElement).toBe(articles[0]);
+});
+
+test('batch copy, bookmark/unbookmark, and forward operate chronologically', async () => {
+  const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue();
+  const forward = vi.fn(() => Promise.resolve(null));
+  Object.assign(core.rpc.messages, { forward });
+  roomListRooms.rooms = [
+    {
+      room_id: '!target:example.org',
+      display_name: 'Target Room',
+      display_avatar_url: null,
+      canonical_alias: null,
+      state: 'joined',
+      room_kind: null,
+      direct_targets: [],
+    } as unknown as RoomListItemView,
+  ];
+  const bookmarked = new Set<string>();
+  const hasSpy = vi
+    .spyOn(Bookmarks.prototype, 'has')
+    .mockImplementation((_room, eventId) => Boolean(eventId && bookmarked.has(eventId)));
+  const setSpy = vi
+    .spyOn(Bookmarks.prototype, 'set')
+    .mockImplementation((_room, eventId, state) => {
+      if (state) bookmarked.add(eventId);
+      else bookmarked.delete(eventId);
+      return Promise.resolve();
+    });
+  const refreshSpy = vi.spyOn(Bookmarks.prototype, 'refresh').mockResolvedValue();
+  onTestFinished(() => {
+    writeText.mockRestore();
+    hasSpy.mockRestore();
+    setSpy.mockRestore();
+    refreshSpy.mockRestore();
+  });
+
+  const articles = await mountSelectable([
+    { ...item('a', 'First', { timestamp: 1 }), sender_name: 'Alice' },
+    { ...item('b', 'Second', { timestamp: 2, sender: '@bob:example.org' }), sender_name: 'Bob' },
+  ]);
+
+  const selectAll = async () => {
+    articles[1].focus();
+    await userEvent.keyboard(' ');
+    articles[0].focus();
+    await userEvent.keyboard(' ');
+    await flushed();
+  };
+
+  await selectAll();
+  await userEvent.click(screen.getByRole('button', { name: 'Copy 2 messages' }));
+  await flushed();
+  expect(writeText).toHaveBeenCalledWith('Alice: First\nBob: Second');
+  expect(toasts.items.at(-1)?.message).toBe('Copied 2 messages');
+
+  await selectAll();
+  await userEvent.click(screen.getByRole('button', { name: 'Bookmark 2 messages' }));
+  await flushed();
+  expect(refreshSpy).toHaveBeenCalledOnce();
+
+  await selectAll();
+  await userEvent.click(screen.getByRole('button', { name: 'Remove bookmark from 2 messages' }));
+  await flushed();
+  expect(setSpy).toHaveBeenNthCalledWith(4, '!room:example.org', '$b', false, { refresh: false });
+
+  await selectAll();
+  await userEvent.click(screen.getByRole('button', { name: 'Forward 2 messages' }));
+  await screen.findByRole('dialog', { name: 'Forward 2 messages to' });
+  await userEvent.click(screen.getByRole('checkbox', { name: /Target Room/ }));
+  await userEvent.click(screen.getByRole('button', { name: 'Forward' }));
+  await flushed();
+  expect(forward).toHaveBeenCalledTimes(2);
+  expect(screen.queryByRole('region', { name: 'Selected messages' })).toBeNull();
+});
+
+test('batch delete keeps only failed messages on partial failure and stops cleanly when cancelled', async () => {
+  const secondPending = Promise.withResolvers<null>();
+  const redact = vi
+    .fn()
+    .mockResolvedValueOnce(null)
+    .mockRejectedValueOnce(new Error('rate limited'))
+    .mockImplementationOnce(() => secondPending.promise);
+  Object.assign(core.rpc.messages, { redact });
+
+  const articles = await mountSelectable(
+    [
+      { ...item('a', 'First', { timestamp: 1 }), is_own: true },
+      { ...item('b', 'Second', { timestamp: 2 }), is_own: true },
+      { ...item('c', 'Other', { timestamp: 3 }), is_own: false },
+    ],
+    { canRedactOwn: true, canRedactOthers: false, callbacks: { onDelete: () => {} } }
+  );
+
+  articles[0].focus();
+  await userEvent.keyboard(' ');
+  await userEvent.keyboard('{Control>}a{/Control}');
+  await flushed();
+
+  await userEvent.click(screen.getByRole('button', { name: 'Delete 2 messages' }));
+  const partialDialog = await screen.findByRole('dialog', { name: 'Delete 2 messages?' });
+  await userEvent.click(within(partialDialog).getByRole('button', { name: 'Delete 2 messages' }));
+  await flushed();
+  expect(screen.getByRole('region', { name: 'Selected messages' })).toHaveTextContent('1 selected');
+  expect(articles[1]).toHaveAttribute('data-multi-selected', 'true');
+  expect(toasts.items.at(-1)?.tone).toBe('error');
+
+  // Re-select both own messages and stop mid-batch after the first resolves.
+  articles[0].focus();
+  await userEvent.keyboard(' ');
+  await flushed();
+  await userEvent.click(screen.getByRole('button', { name: 'Delete 2 messages' }));
+  const cancelDialog = await screen.findByRole('dialog', { name: 'Delete 2 messages?' });
+  await userEvent.click(within(cancelDialog).getByRole('button', { name: 'Delete 2 messages' }));
+  await flushed();
+
+  await userEvent.click(screen.getByRole('button', { name: 'Stop operation' }));
+  secondPending.resolve(null);
+  await vi.waitFor(() => {
+    expect(screen.getByRole('region', { name: 'Selected messages' })).toHaveTextContent(
+      '1 selected'
+    );
+  });
+  expect(redact).toHaveBeenCalledTimes(3);
+  expect(articles[1]).toHaveAttribute('data-multi-selected', 'true');
 });

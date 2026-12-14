@@ -14,6 +14,8 @@
   import ChatCircleIcon from 'phosphor-svelte/lib/ChatCircleIcon';
   import PencilSimpleIcon from 'phosphor-svelte/lib/PencilSimpleIcon';
   import CopyIcon from 'phosphor-svelte/lib/CopyIcon';
+  import GlobeIcon from 'phosphor-svelte/lib/GlobeIcon';
+  import LinkIcon from 'phosphor-svelte/lib/LinkIcon';
   import LockOpenIcon from 'phosphor-svelte/lib/LockOpenIcon';
   import DotsThreeIcon from 'phosphor-svelte/lib/DotsThreeIcon';
   import GavelIcon from 'phosphor-svelte/lib/GavelIcon';
@@ -23,6 +25,7 @@
   import ProhibitIcon from 'phosphor-svelte/lib/ProhibitIcon';
   import ShareNetworkIcon from 'phosphor-svelte/lib/ShareNetworkIcon';
   import LockKeyIcon from 'phosphor-svelte/lib/LockKeyIcon';
+  import UserGearIcon from 'phosphor-svelte/lib/UserGearIcon';
 
   import { onDestroy } from 'svelte';
 
@@ -34,6 +37,9 @@
   import { openDirectMessage as openDm } from '#lib/core/api/rooms.js';
   import { useCoreClient } from '#lib/core/context.js';
   import { i18n } from '#lib/i18n.js';
+  import { mentionUri } from '#lib/model/model.js';
+  import { matrixLinkHost } from '#lib/rooms/matrix-link.js';
+  import type { PermalinkFormat } from '#lib/rooms/permalink.js';
   import { preferences } from '#lib/settings/preferences.svelte.js';
   import { formatNowInZone } from '#lib/ui/date-time.js';
   import { toasts } from '#lib/ui/toasts.svelte.js';
@@ -45,9 +51,11 @@
   import ActionMenu from '#lib/ui/primitives/ActionMenu.svelte';
   import ActionMenuItem from '#lib/ui/primitives/ActionMenuItem.svelte';
   import ActionMenuSeparator from '#lib/ui/primitives/ActionMenuSeparator.svelte';
+  import ActionMenuSub from '#lib/ui/primitives/ActionMenuSub.svelte';
   import Alert from '#lib/ui/primitives/Alert.svelte';
   import ConfirmDialog from '#lib/ui/primitives/ConfirmDialog.svelte';
   import Pill from '#lib/ui/primitives/Pill.svelte';
+  import Spinner from '#lib/ui/primitives/Spinner.svelte';
   import ProfileCard from '#lib/ui/primitives/ProfileCard.svelte';
 
   import MessageReportDialog from '../messages/MessageReportDialog.svelte';
@@ -58,13 +66,21 @@
   import FormattedBody from '../messages/FormattedBody.svelte';
   import type { MatrixLink } from '#lib/rooms/matrix-link.js';
   import { powerTag } from './power-tags.js';
-  import { FOUNDER_POWER_LEVEL, type PowerLevelTagMap } from '../settings/power-level-tags.js';
+  import {
+    FOUNDER_POWER_LEVEL,
+    needsPowerConfirmation,
+    type PowerLevelTagMap,
+  } from '../settings/power-level-tags.js';
   import { senderColor } from '../timeline/timeline-format';
 
   import '#lib/ui/primitives/menu.css';
   import CodeIcon from 'phosphor-svelte/lib/CodeIcon';
   import { MemberProfileRelations } from './member-profile-relations.svelte';
-  import { MemberProfileActions, deletedMessagesNotice } from './member-profile-actions';
+  import {
+    MemberProfileActions,
+    deletedMessagesNotice,
+    moderationErrorMessage,
+  } from './member-profile-actions';
   import ModerationDialog from './ModerationDialog.svelte';
   import UserSecurityDialog from './UserSecurityDialog.svelte';
   import PersonaCard from './PersonaCard.svelte';
@@ -245,8 +261,9 @@
         ? ownPowerLevel < FOUNDER_POWER_LEVEL
         : ownPowerLevel > (roomMember?.power_level ?? 0))
   );
-  let selfDemotion = $state<number | null>(null);
-  let profileLink = $derived(`https://link.sable.moe/#/${userId}`);
+  let canModerate = $derived(canInvite || canUnban || canKick || canBan);
+  let powerConfirm = $state<number | null>(null);
+  let profileLink = $derived(`https://${matrixLinkHost()}/#/${userId}`);
   const canShareLink = typeof navigator !== 'undefined' && 'share' in navigator;
   const relations = new MemberProfileRelations(core);
   const profileActions = new MemberProfileActions(core);
@@ -260,12 +277,9 @@
 
   onDestroy(() => relations.dispose());
 
-  async function copyUserId(): Promise<void> {
-    await profileActions.copy(userId);
-  }
-
-  async function copyProfileLink(): Promise<void> {
-    await profileActions.copy(profileLink);
+  function copyProfileLink(format: PermalinkFormat): void {
+    const link = format === 'matrix' ? mentionUri(userId, []) : profileLink;
+    if (link) void profileActions.copy(link);
   }
 
   async function copyServer(): Promise<void> {
@@ -282,18 +296,33 @@
 
   async function toggleIgnored(): Promise<void> {
     const next = !ignored;
+    const name = displayName;
     try {
       relations.ignored = await profileActions.setIgnored(userId, next);
+      toasts.info(
+        next
+          ? i18n.t('timeline.profileBlocked', { name })
+          : i18n.t('timeline.profileUnblocked', { name })
+      );
     } catch (error) {
       console.warn('[sable profile] could not change ignore state', error);
+      toasts.error(i18n.t('errors.actionFailed'));
     }
   }
 
-  function moderate(action: (roomId: string, userId: string) => Promise<unknown>): () => void {
+  function moderate(
+    action: (roomId: string, userId: string) => Promise<unknown>,
+    done: (name: string) => string
+  ): () => void {
     return () => {
-      void action(roomId, userId).catch((error: unknown) => {
-        console.warn('[sable profile] moderation action failed', error);
-      });
+      const name = displayName;
+      void action(roomId, userId).then(
+        () => toasts.info(done(name)),
+        (error: unknown) => {
+          console.warn('[sable profile] moderation action failed', error);
+          toasts.error(moderationErrorMessage(error));
+        }
+      );
     };
   }
 
@@ -318,15 +347,20 @@
   }
 
   function setPowerLevel(level: number): void {
-    if (isSelf && selfDemotion === null) {
-      selfDemotion = level;
+    if (needsPowerConfirmation(isSelf, level, ownPowerLevel) && powerConfirm === null) {
+      powerConfirm = level;
       return;
     }
-    selfDemotion = null;
+    powerConfirm = null;
     const target = roomId;
     const user = userId;
+    const name = displayName;
+    const role = powerTag(level, i18n.t, powerTags ?? {}).name;
     void profileActions.setPowerLevel(target, user, level).then(
-      () => onPowerLevelChange?.(target, user, level),
+      () => {
+        onPowerLevelChange?.(target, user, level);
+        toasts.info(i18n.t('timeline.profileRoleChanged', { name, role }));
+      },
       (error: unknown) => {
         console.warn('[sable profile] power level change failed', error);
         toasts.error(i18n.t('errors.actionFailed'));
@@ -353,6 +387,7 @@
     } catch (error) {
       console.warn('[sable profile] could not open a chat', error);
       sendFailed = step;
+      if (variant === 'popover') toasts.error(i18n.t('timeline.openChatFailed'));
     } finally {
       sending = false;
     }
@@ -383,37 +418,74 @@
   />
 {/snippet}
 
+{#snippet developerItems()}
+  <ActionMenuItem onSelect={() => profileSource.viewProfile(userId)}>
+    <CodeIcon />
+    {i18n.t('common.viewSource')}
+  </ActionMenuItem>
+  {#if roomId !== ''}
+    <ActionMenuItem onSelect={() => profileSource.viewMemberEvent(roomId, userId)}>
+      <CodeIcon />
+      {i18n.t('timeline.profileMemberEvent')}
+    </ActionMenuItem>
+  {/if}
+{/snippet}
+
 {#snippet actionRow()}
   {#if pmp && onOpenAccount}
     <Pill onclick={onOpenAccount}>{i18n.t('timeline.openAccount')}</Pill>
-  {:else}
-    <ActionMenu label={i18n.t('common.share')} align="start" onOpenChange={onNestedMenuOpenChange}>
-      {#snippet trigger({ props })}
-        <Pill {...props}>
-          <ShareNetworkIcon size={14} />
-          {i18n.t('common.share')}
-        </Pill>
-      {/snippet}
-      <IconContext values={{ 'aria-hidden': 'true' }}>
-        <ActionMenuItem onSelect={copyUserId}>
-          {i18n.t('timeline.profileCopyId')}
-        </ActionMenuItem>
-        <ActionMenuItem onSelect={copyProfileLink}>
-          {i18n.t('timeline.profileCopyLink')}
-        </ActionMenuItem>
-      </IconContext>
-    </ActionMenu>
   {/if}
+  <ActionMenu label={i18n.t('common.share')} align="start" onOpenChange={onNestedMenuOpenChange}>
+    {#snippet trigger({ props })}
+      <Pill {...props}>
+        <ShareNetworkIcon size={14} />
+        {i18n.t('common.share')}
+      </Pill>
+    {/snippet}
+    <IconContext values={{ 'aria-hidden': 'true' }}>
+      {#if canShareLink}
+        <ActionMenuItem onSelect={shareProfileLink}>
+          <ShareNetworkIcon />
+          {i18n.t('timeline.profileShareLink')}
+        </ActionMenuItem>
+      {/if}
+      <ActionMenuItem onSelect={() => copyProfileLink('matrix')}>
+        <LinkIcon />
+        {i18n.t('timeline.copyMatrixLink')}
+      </ActionMenuItem>
+      <ActionMenuItem onSelect={() => copyProfileLink('external')}>
+        <GlobeIcon />
+        {i18n.t('timeline.copyExternalLink')}
+      </ActionMenuItem>
+    </IconContext>
+  </ActionMenu>
   {#if !isSelf}
-    <MentionProfileMutualRooms rooms={relations.rooms} onOpenChange={onNestedMenuOpenChange} />
+    <MentionProfileMutualRooms
+      rooms={relations.rooms}
+      status={relations.status}
+      onRetry={() => relations.retry()}
+      onOpenChange={onNestedMenuOpenChange}
+    />
   {/if}
   <ActionMenu label={i18n.t('timeline.moreActions')} onOpenChange={onNestedMenuOpenChange}>
     {#snippet trigger({ props })}
       <Pill {...props} iconOnly aria-label={i18n.t('timeline.moreActions')}>
-        <DotsThreeIcon size={14} />
+        <DotsThreeIcon size={16} weight="bold" />
       </Pill>
     {/snippet}
     <IconContext values={{ 'aria-hidden': 'true' }}>
+      {#if !isSelf}
+        <ActionMenuItem onSelect={() => (overrideOpen = true)}>
+          <PencilSimpleIcon />
+          {i18n.t('timeline.profileOverride')}
+        </ActionMenuItem>
+        <ActionMenuItem onSelect={() => (securityOpen = true)}>
+          <LockKeyIcon />
+          {i18n.t('timeline.profileEncryption')}
+        </ActionMenuItem>
+        <MentionProfilePresenceMenu {userId} />
+        <ActionMenuSeparator />
+      {/if}
       <ActionMenuItem onSelect={copyServer}>
         <CopyIcon />
         {i18n.t('timeline.profileCopyServer')}
@@ -422,46 +494,8 @@
         <ArrowSquareOutIcon />
         {i18n.t('timeline.profileOpenServer')}
       </ActionMenuItem>
-      {#if canShareLink}
-        <ActionMenuItem onSelect={shareProfileLink}>
-          <ShareNetworkIcon />
-          {i18n.t('timeline.profileShareLink')}
-        </ActionMenuItem>
-      {/if}
-      <ActionMenuItem onSelect={() => profileSource.viewProfile(userId)}>
-        <CodeIcon />
-        {i18n.t('common.viewSource')}
-      </ActionMenuItem>
-      {#if roomId !== ''}
-        <ActionMenuItem onSelect={() => profileSource.viewMemberEvent(roomId, userId)}>
-          <CodeIcon />
-          {i18n.t('timeline.profileMemberEvent')}
-        </ActionMenuItem>
-      {/if}
-      {#if !isSelf}
+      {#if canSetPower || canModerate || meowlnir}
         <ActionMenuSeparator />
-        <ActionMenuItem onSelect={() => (securityOpen = true)}>
-          <LockKeyIcon />
-          {i18n.t('timeline.profileEncryption')}
-        </ActionMenuItem>
-      {/if}
-      {#if canInvite}
-        <ActionMenuItem
-          onSelect={moderate((room_id, user_id) => core.rpc.rooms.invite({ room_id, user_id }))}
-        >
-          <UserPlusIcon />
-          {i18n.t('timeline.profileInvite')}
-        </ActionMenuItem>
-      {/if}
-      {#if canUnban}
-        <ActionMenuItem
-          onSelect={moderate((room_id, user_id) =>
-            core.rpc.members.unban({ room_id, user_id, reason: null })
-          )}
-        >
-          <LockOpenIcon />
-          {i18n.t('timeline.profileUnban')}
-        </ActionMenuItem>
       {/if}
       {#if canSetPower}
         <MentionProfilePowerMenu
@@ -471,60 +505,106 @@
           onSelect={setPowerLevel}
         />
       {/if}
-      {#if canKick}
-        <ActionMenuItem
-          destructive
-          onSelect={() => {
-            openModeration('kick');
-          }}
-        >
-          <SignOutIcon />
-          {i18n.t('timeline.profileKick')}
-        </ActionMenuItem>
-      {/if}
-      {#if canBan}
-        <ActionMenuItem
-          destructive
-          onSelect={() => {
-            openModeration('ban');
-          }}
-        >
-          <GavelIcon />
-          {i18n.t('timeline.profileBan')}
-        </ActionMenuItem>
-      {/if}
-      {#if meowlnir}
-        <ActionMenuItem destructive onSelect={() => (meowlnirBanOpen = true)}>
-          <GavelIcon />
-          {i18n.t('timeline.meowlnirBan')}
-        </ActionMenuItem>
+      {#if canModerate || meowlnir}
+        <ActionMenuSub label={i18n.t('timeline.profileModerate')}>
+          {#snippet trigger()}
+            <UserGearIcon />
+            {i18n.t('timeline.profileModerate')}
+          {/snippet}
+          <IconContext values={{ 'aria-hidden': 'true' }}>
+            {#if canInvite}
+              <ActionMenuItem
+                onSelect={moderate(
+                  (room_id, user_id) => core.rpc.rooms.invite({ room_id, user_id }),
+                  (name) => i18n.t('timeline.profileInvited', { name })
+                )}
+              >
+                <UserPlusIcon />
+                {i18n.t('timeline.profileInvite')}
+              </ActionMenuItem>
+            {/if}
+            {#if canUnban}
+              <ActionMenuItem
+                onSelect={moderate(
+                  (room_id, user_id) => core.rpc.members.unban({ room_id, user_id, reason: null }),
+                  (name) => i18n.t('timeline.profileUnbanned', { name })
+                )}
+              >
+                <LockOpenIcon />
+                {i18n.t('timeline.profileUnban')}
+              </ActionMenuItem>
+            {/if}
+            {#if canKick}
+              <ActionMenuItem
+                destructive
+                onSelect={() => {
+                  openModeration('kick');
+                }}
+              >
+                <SignOutIcon />
+                {i18n.t('timeline.profileKick')}
+              </ActionMenuItem>
+            {/if}
+            {#if canBan}
+              <ActionMenuItem
+                destructive
+                onSelect={() => {
+                  openModeration('ban');
+                }}
+              >
+                <GavelIcon />
+                {i18n.t('timeline.profileBan')}
+              </ActionMenuItem>
+            {/if}
+            {#if meowlnir}
+              <ActionMenuItem destructive onSelect={() => (meowlnirBanOpen = true)}>
+                <GavelIcon />
+                {i18n.t('timeline.meowlnirBan')}
+              </ActionMenuItem>
+            {/if}
+          </IconContext>
+        </ActionMenuSub>
       {/if}
       {#if !isSelf}
-        {#if canKick || canBan || meowlnir}
-          <ActionMenuSeparator />
-        {/if}
-        <ActionMenuItem onSelect={() => (overrideOpen = true)}>
-          <PencilSimpleIcon />
-          {i18n.t('timeline.profileOverride')}
-        </ActionMenuItem>
-        <MentionProfilePresenceMenu {userId} />
         <ActionMenuSeparator />
-        <ActionMenuItem destructive onSelect={toggleIgnored}>
-          <ProhibitIcon />
-          {ignored ? i18n.t('timeline.profileUnblock') : i18n.t('timeline.profileBlock')}
-        </ActionMenuItem>
+        {#if relations.status === 'ready'}
+          <ActionMenuItem destructive onSelect={toggleIgnored}>
+            <ProhibitIcon />
+            {ignored ? i18n.t('timeline.profileUnblock') : i18n.t('timeline.profileBlock')}
+          </ActionMenuItem>
+        {/if}
         <ActionMenuItem destructive onSelect={() => (reportOpen = true)}>
           <FlagIcon />
           {i18n.t('timeline.profileReport')}
         </ActionMenuItem>
+      {/if}
+      {#if preferences.developerTools}
+        <ActionMenuSeparator />
+        {#if isSelf}
+          {@render developerItems()}
+        {:else}
+          <ActionMenuSub label={i18n.t('common.developerTools')}>
+            {#snippet trigger()}
+              <CodeIcon />
+              {i18n.t('common.developerTools')}
+            {/snippet}
+            <IconContext values={{ 'aria-hidden': 'true' }}>
+              {@render developerItems()}
+            </IconContext>
+          </ActionMenuSub>
+        {/if}
       {/if}
     </IconContext>
   </ActionMenu>
 {/snippet}
 
 {#snippet messageAction()}
-  <Pill variant="primary" onclick={messageUser}>
-    <ChatCircleIcon size={14} weight="fill" />
+  <Pill variant="primary" disabled={sending} aria-busy={sending} onclick={messageUser}>
+    {#if sending}
+      <Spinner small />
+    {:else}
+      <ChatCircleIcon size={14} weight="fill" />
+    {/if}
     {i18n.t('timeline.profileMessage')}
   </Pill>
 {/snippet}
@@ -658,18 +738,24 @@
 />
 
 <ConfirmDialog
-  open={selfDemotion !== null}
-  title={i18n.t('timeline.profileDemoteSelfTitle')}
-  description={i18n.t('timeline.profileDemoteSelfBody')}
-  confirmLabel={i18n.t('timeline.profileDemoteSelfConfirm')}
+  open={powerConfirm !== null}
+  title={isSelf
+    ? i18n.t('timeline.profileDemoteSelfTitle')
+    : i18n.t('timeline.profilePromoteEqualTitle', { name: displayName })}
+  description={isSelf
+    ? i18n.t('timeline.profileDemoteSelfBody')
+    : i18n.t('timeline.profilePromoteEqualBody', { name: displayName, user: userId })}
+  confirmLabel={isSelf
+    ? i18n.t('timeline.profileDemoteSelfConfirm')
+    : i18n.t('timeline.profilePromoteEqualConfirm')}
   onOpenChange={(next: boolean) => {
-    if (!next) selfDemotion = null;
+    if (!next) powerConfirm = null;
   }}
   onCancel={() => {
-    selfDemotion = null;
+    powerConfirm = null;
   }}
   onConfirm={() => {
-    if (selfDemotion !== null) setPowerLevel(selfDemotion);
+    if (powerConfirm !== null) setPowerLevel(powerConfirm);
   }}
 />
 
@@ -700,6 +786,20 @@
   }
 
   :global(.profile-card-actions > .pill-icon-only) {
+    --pill-icon: var(--pill-ink);
+
     margin-inline-start: auto;
+  }
+
+  :global(.profile-card-actions > .pill-icon-only.pill-outline:not([aria-expanded='true'])) {
+    background: color-mix(in oklab, var(--pill-state, var(--bg-on-container)) 12%, transparent);
+  }
+
+  @media (any-hover: hover) and (any-pointer: fine) {
+    :global(
+      .profile-card-actions > .pill-icon-only.pill-outline:hover:not([aria-expanded='true'])
+    ) {
+      background: color-mix(in oklab, var(--pill-state, var(--bg-on-container)) 18%, transparent);
+    }
   }
 </style>

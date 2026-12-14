@@ -17,12 +17,12 @@
   import { isEncryptedMedia } from '#lib/ui/media-url.js';
   import { mediaProgress } from '#lib/ui/media-progress.svelte.js';
   import ImageSpoilerControl from '#lib/ui/ImageSpoilerControl.svelte';
-  import { clampPan, type Vector2 } from '#lib/ui/pan-clamp.js';
+  import { clampPan, panTowards, pinchSpan, type Vector2 } from '#lib/ui/pan-clamp.js';
   import { cursorAnchor, type CursorAnchor } from '#lib/ui/cursor-anchor.js';
   import { mouseContextMenu } from '#lib/ui/long-press.svelte.js';
   import { pixelatedImage } from '#lib/ui/pixelated.js';
   import { wheelZoomFactor } from '#lib/ui/wheel-zoom.js';
-  import { isEditableTarget } from '#lib/ui/shortcuts/binding.js';
+  import { isComposingKey, isEditableTarget } from '#lib/ui/shortcuts/binding.js';
   import {
     AXIS_LOCK_THRESHOLD,
     SWIPE_THRESHOLD,
@@ -79,12 +79,7 @@
     () => item !== undefined,
     () => onClose()
   );
-  let index = $derived(
-    Math.max(
-      0,
-      items.findIndex((item) => item.eventId === selectedEventId)
-    )
-  );
+  const index = $derived(items.findIndex((item) => item.eventId === selectedEventId));
   let item = $derived<MediaItem | undefined>(items[index]);
   let spoiler = $derived(item?.kind === 'image' || item?.kind === 'video' ? item.spoiler : null);
   let spoilerKey = $derived(spoilerVisibilityKey(item?.eventId, item?.source, spoiler));
@@ -222,11 +217,11 @@
   });
 
   function previous(): void {
-    if (index > 0) index -= 1;
+    if (index > 0) mediaViewerState.eventId = items[index - 1].eventId;
   }
 
   function next(): void {
-    if (index < items.length - 1) index += 1;
+    if (index < items.length - 1) mediaViewerState.eventId = items[index + 1].eventId;
   }
 
   const MIN_ZOOM = 0.1;
@@ -236,6 +231,7 @@
   const LENS_MIN_SIZE = 96;
   const LENS_MAX_SIZE = 640;
   let maxZoom = $derived(isPdf ? 5 : 500);
+  let pdfAnchor = $state.raw<Vector2 | null>(null);
   let pannable = $derived(view.zoom > view.fitRatio * 1.001 || view.rotation % 360 !== 0);
 
   function applyZoom(next: number): void {
@@ -243,7 +239,8 @@
     void reclampPan();
   }
 
-  function setZoom(next: number): void {
+  function setZoom(next: number, anchor: Vector2 | null = null): void {
+    pdfAnchor = anchor;
     view.fitsWindow = false;
     applyZoom(next);
   }
@@ -289,7 +286,7 @@
   }
 
   function handleKeydown(event: KeyboardEvent): void {
-    if (event.defaultPrevented || imageMenuOpen) return;
+    if (event.defaultPrevented || imageMenuOpen || isEditableTarget(event.target)) return;
     if (event.key === 'Escape') onClose();
     if (
       isImage &&
@@ -298,7 +295,6 @@
       !event.altKey &&
       !event.shiftKey &&
       event.key.toLowerCase() === 'c' &&
-      !isEditableTarget(event.target) &&
       (window.getSelection()?.isCollapsed ?? true)
     ) {
       event.preventDefault();
@@ -323,20 +319,17 @@
     if (event.key === '-') setZoom(view.zoom / (1 + ZOOM_STEP));
   }
 
-  function offsetFromImageCentre(event: { clientX: number; clientY: number }): Vector2 {
-    if (!stageEl) return { x: 0, y: 0 };
-    const stage = stageEl.getBoundingClientRect();
-    return {
-      x: stage.width / 2 - (event.clientX - stage.x - view.pan.x),
-      y: stage.height / 2 - (event.clientY - stage.y - view.pan.y),
-    };
-  }
-
   function zoomTowards(event: { clientX: number; clientY: number }, next: number): void {
     const target = clamp(next, MIN_ZOOM, maxZoom);
-    const offset = offsetFromImageCentre(event);
-    const growth = target / view.zoom - 1;
-    view.pan = { x: view.pan.x + offset.x * growth, y: view.pan.y + offset.y * growth };
+    if (stageEl) {
+      view.pan = panTowards(
+        view.pan,
+        stageEl.getBoundingClientRect(),
+        { x: event.clientX, y: event.clientY },
+        view.zoom,
+        target
+      );
+    }
     setZoom(target);
   }
 
@@ -344,7 +337,10 @@
     if (isPdf) {
       if (!event.ctrlKey && !event.metaKey) return;
       event.preventDefault();
-      setZoom(view.zoom * wheelZoomFactor(event, event.deltaY, window.innerHeight));
+      setZoom(view.zoom * wheelZoomFactor(event, event.deltaY, window.innerHeight), {
+        x: event.clientX,
+        y: event.clientY,
+      });
       return;
     }
     if (!isImage || spoilerHidden) return;
@@ -388,26 +384,16 @@
   }
 
   function distance(): number {
-    if (touches.size !== 2) return 0;
-    const [first, second] = [...touches.values()] as [
-      { x: number; y: number },
-      { x: number; y: number },
-    ];
-    return Math.hypot(second.x - first.x, second.y - first.y);
+    return pinchSpan(touches.values())?.distance ?? 0;
   }
 
   function center(): Vector2 | null {
-    if (touches.size !== 2) return null;
-    const [first, second] = [...touches.values()] as [
-      { x: number; y: number },
-      { x: number; y: number },
-    ];
-    return { x: (first.x + second.x) / 2, y: (first.y + second.y) / 2 };
+    return pinchSpan(touches.values())?.center ?? null;
   }
 
   function toggleFileZoom(event: MouseEvent): void {
     if (!isPdf || event.button !== 0 || event.target instanceof HTMLButtonElement) return;
-    setZoom(view.zoom === 1 ? 2 : 1);
+    setZoom(view.zoom === 1 ? 2 : 1, { x: event.clientX, y: event.clientY });
   }
 
   function startPan(event: PointerEvent): void {
@@ -627,6 +613,11 @@
         {...overlayLayer()}
         style={`height: calc(100dvh - var(--titlebar-height)); inset: var(--titlebar-height) 0 0; opacity: ${String(1 - Math.min(0.75, Math.abs(swipeY) / 400))}; position: fixed; width: 100vw;`}
         aria-label={i18n.t('viewer.title')}
+        onEscapeKeydown={(event: KeyboardEvent) => {
+          if (!view.editingZoom) return;
+          event.preventDefault();
+          view.editingZoom = false;
+        }}
         onInteractOutside={(event: PointerEvent) => {
           if (event.target instanceof Element && event.target.closest('.titlebar')) {
             event.preventDefault();
@@ -672,7 +663,7 @@
                       bind:value={zoomInput}
                       onblur={commitZoomEdit}
                       onkeydown={(event) => {
-                        if (event.key === 'Enter') commitZoomEdit();
+                        if (event.key === 'Enter' && !isComposingKey(event)) commitZoomEdit();
                       }}
                     />%
                   </span>
@@ -836,6 +827,7 @@
                 name={fileName}
                 page={view.pdfPage}
                 zoom={view.zoom}
+                anchor={pdfAnchor}
                 onPages={(pages) => {
                   view.pdfPages = pages;
                 }}
@@ -879,7 +871,6 @@
                 anchor={imageMenuAnchor}
                 side="bottom"
                 align="start"
-                preventScroll={false}
               >
                 <ActionMenuItem onSelect={() => void mediaActions.copyImage()}>
                   <CopyIcon />
@@ -1150,7 +1141,7 @@
 
   .toolbar.chrome-hidden,
   .bottom-bar.chrome-hidden,
-  .stage.chrome-hidden :global(.nav) {
+  .stage.chrome-hidden :global(.viewer-nav) {
     opacity: 0;
     visibility: hidden;
   }

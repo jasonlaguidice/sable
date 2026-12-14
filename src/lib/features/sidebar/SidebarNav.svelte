@@ -26,6 +26,7 @@
     setFolderIcon,
     ungroupFolder,
     withoutSpace,
+    withSpace,
     type DropInstruction,
     type LayoutRef,
     type SidebarFolder,
@@ -166,7 +167,11 @@
         return item !== null && hasUnread(row.counts) ? [{ row, item }] : [];
       }),
       preferences.directSort,
-      (room) => ({ name: room.display_name, timestamp: room.latest_event?.timestamp ?? 0 })
+      (room) => ({
+        name: room.display_name,
+        timestamp: room.latest_event?.timestamp ?? 0,
+        unread: hasUnread(roomList.badgeUnreadFor(room)),
+      })
     )
   );
   let directRooms = $derived(unreadDirectRooms.slice(0, 3));
@@ -254,6 +259,12 @@
 
   function folderLabel(folder: SidebarFolder): string {
     return folderName(folder, (roomId) => roomList.byId(roomId)?.name ?? null) ?? '';
+  }
+
+  function togglePin(roomId: string): void {
+    spaceSidebar.write(
+      pinnedSpaceIds.has(roomId) ? withoutSpace(entries, roomId) : withSpace(entries, roomId)
+    );
   }
 
   const railProps = {
@@ -361,6 +372,8 @@
           callRoomId={call.active ? call.roomId : null}
           {callParticipants}
           callVoiceStates={call.voiceStates}
+          {pinnedSpaceIds}
+          onTogglePin={togglePin}
         />
       </div>
       {@render callBar()}
@@ -392,16 +405,8 @@
           callRoomId={call.active ? call.roomId : null}
           {callParticipants}
           callVoiceStates={call.voiceStates}
-        />
-        <ResizeHandle
-          value={roomNavWidth}
-          min={MIN_ROOM_NAV_WIDTH}
-          max={MAX_ROOM_NAV_WIDTH}
-          label={i18n.t('nav.resizeRooms')}
-          grow="right"
-          step={ROOM_NAV_WIDTH_STEP}
-          onResize={(next) => (roomNavWidth = clampRoomNavWidth(next))}
-          onCommit={persistRoomNavWidth}
+          {pinnedSpaceIds}
+          onTogglePin={togglePin}
         />
         {#if !collapsed}
           <AlertDrawer />
@@ -411,6 +416,16 @@
       {#if !collapsed}
         <UserQuickTools />
       {/if}
+      <ResizeHandle
+        value={roomNavWidth}
+        min={MIN_ROOM_NAV_WIDTH}
+        max={MAX_ROOM_NAV_WIDTH}
+        label={i18n.t('nav.resizeRooms')}
+        grow="right"
+        step={ROOM_NAV_WIDTH_STEP}
+        onResize={(next) => (roomNavWidth = clampRoomNavWidth(next))}
+        onCommit={persistRoomNavWidth}
+      />
     </nav>
   {/if}
   <FolderRenameDialog
@@ -435,6 +450,7 @@
   .desktop-navigation {
     display: none;
     flex-direction: column;
+    position: relative;
   }
 
   .desktop-navigation-main {
@@ -469,10 +485,12 @@
 
   @media (--app-layout) {
     .sidebar {
+      --edge-inset-bottom: var(--safe-area-inset-bottom);
+
       height: 100dvh;
       inset-inline-start: 0;
       padding-inline-start: var(--safe-left);
-      padding-top: var(--safe-top);
+      padding-top: var(--top-bar-inset-top, var(--safe-top));
       position: fixed;
       top: 0;
       width: calc(var(--navigation-rail-width) + var(--room-nav-width) + var(--safe-left));
@@ -483,7 +501,7 @@
       display: flex;
     }
 
-    .desktop-navigation-main :global(.resize-handle) {
+    .desktop-navigation :global(.resize-handle) {
       inset-inline-end: -0.25rem;
     }
   }
