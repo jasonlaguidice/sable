@@ -510,6 +510,7 @@
     "rulesDiscardTitle": "Discard your changes to the rules?",
     "pinsTitle": "Pinned messages",
     "pinsClose": "Close pinned messages",
+    "pinsResize": "Resize pinned messages",
     "pinsEmpty": "No pinned messages",
     "pinsEmptyHint": "Anyone with the power to pin can pin a message from its menu.",
     "pinsUnreadable": "This message could not be loaded.",

@@ -4,6 +4,7 @@
   import ChatCenteredTextIcon from 'phosphor-svelte/lib/ChatCenteredTextIcon';
 
   import { useCoreClient } from '#lib/core/context.js';
+  import { mergedAttachmentsPager } from '#lib/features/merge/merge-attachments-source.js';
   import { i18n } from '#lib/i18n.js';
   import { parseMatrixLink, type MatrixLink } from '#lib/rooms/matrix-link.js';
   import { matrixLinkPath } from '#lib/rooms/permalink.js';
@@ -32,7 +33,8 @@
 
   type LinkAttachment = RoomAttachmentOf<'link'>;
 
-  const pager = new RoomAttachmentsPager(useCoreClient(), 'link');
+  const core = useCoreClient();
+  const pager = mergedAttachmentsPager(core, 'link') ?? new RoomAttachmentsPager(core, 'link');
 
   function senderOf(item: LinkAttachment): string {
     return memberName(members, item.sender);

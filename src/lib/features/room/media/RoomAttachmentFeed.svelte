@@ -2,6 +2,7 @@
   import { onDestroy, type Snippet } from 'svelte';
   import type { RoomAttachmentKind } from '#src/generated/protocol';
 
+  import type { AttachmentsPagerLike } from '#lib/features/merge/merge-attachments-source.js';
   import { i18n } from '#lib/i18n.js';
   import { inlineKey } from '#lib/language.svelte.js';
   import Button from '#lib/ui/primitives/Button.svelte';
@@ -10,10 +11,9 @@
 
   import { groupByMonth } from './attachment-groups';
   import { attachmentKey, type RoomAttachmentOf, type TileProps } from './room-attachments';
-  import type { RoomAttachmentsPager } from './room-attachments-pager.svelte';
 
   interface Props {
-    pager: RoomAttachmentsPager<K>;
+    pager: AttachmentsPagerLike<K>;
     roomId: string;
     layout: 'grid' | 'rows';
     empty: string;

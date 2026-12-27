@@ -10,6 +10,7 @@
   import FileZipIcon from 'phosphor-svelte/lib/FileZipIcon';
 
   import { useCoreClient } from '#lib/core/context.js';
+  import { mergedAttachmentsPager } from '#lib/features/merge/merge-attachments-source.js';
   import { mediaViewerState } from '#lib/ui/media/media-viewer-state.svelte.ts';
   import type { MediaItem } from '#lib/ui/media/media-viewer-types.js';
 
@@ -37,7 +38,8 @@
 
   type FileAttachment = RoomAttachmentOf<'file'>;
 
-  const pager = new RoomAttachmentsPager(useCoreClient(), 'file');
+  const core = useCoreClient();
+  const pager = mergedAttachmentsPager(core, 'file') ?? new RoomAttachmentsPager(core, 'file');
 
   let viewerItems = $derived(pager.items.map((item) => mediaItem(item)));
 

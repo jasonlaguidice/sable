@@ -289,6 +289,8 @@ export function batchCapabilities(
     canDelete: boolean;
     canRedactOwn: boolean;
     canRedactOthers: boolean;
+    /** Redact rights of the room one message lives in, where each room differs. */
+    redactPermissionsFor?: (roomId: string) => { canRedactOwn: boolean; canRedactOthers: boolean };
     bookmarks: Pick<Bookmarks, 'has'>;
   }
 ): BatchCapabilities {
@@ -312,8 +314,15 @@ export function batchCapabilities(
       ? inRoom.filter((item) => item.is_own && isReproxyableContent(item.content))
       : [],
     reportable: inRoom.filter((item) => !item.is_own),
+    // Deletion rights belong to the room each message lives in, and a timeline
+    // without a per-room resolver answers with the two flat flags.
     deletable: context.canDelete
-      ? inRoom.filter((item) => canRedact(item, context.canRedactOwn, context.canRedactOthers))
+      ? inRoom.filter((item) => {
+          const room = itemRoomId(item, context);
+          const redact =
+            (room === undefined ? undefined : context.redactPermissionsFor?.(room)) ?? context;
+          return canRedact(item, redact.canRedactOwn, redact.canRedactOthers);
+        })
       : [],
   };
 }

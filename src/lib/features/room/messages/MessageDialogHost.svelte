@@ -17,6 +17,7 @@
   import { toasts } from '#lib/ui/toasts.svelte.js';
   import StealEmotesDialog from '#lib/features/emotes/StealEmotesDialog.svelte';
   import { emoteCandidates } from '#lib/features/emotes/steal-emotes.js';
+  import { dialogTarget } from '#lib/features/merge/merge-dialog-target.js';
 
   import MeowlnirBanDialog from '../members/MeowlnirBanDialog.svelte';
   import DeleteMessageDialog from './DeleteMessageDialog.svelte';
@@ -40,6 +41,13 @@
     events: { get(eventId: string): TimelineItemView | null };
     roomId?: string;
     members?: readonly MemberView[];
+    // Resolve the room and member list each message's dialog acts in.
+    roomOf?: (item: TimelineItemView) => string | undefined;
+    membersFor?: (roomId: string) => readonly MemberView[];
+    // Redact rights for the room one message lives in. A merged feed resolves
+    // each item to a child room, and each child grants its own rights; a
+    // timeline without this hook answers with the two flat flags.
+    redactPermissionsFor?: (roomId: string) => { canRedactOwn: boolean; canRedactOthers: boolean };
     currentUserId?: string | null;
     readers?: (item: TimelineItemView) => readonly string[];
     receiptTimestamps?: (item: TimelineItemView) => Readonly<Record<string, number>>;
@@ -66,6 +74,9 @@
     events,
     roomId = '',
     members = [],
+    roomOf,
+    membersFor,
+    redactPermissionsFor,
     currentUserId = null,
     readers = (item) => item.read_by,
     receiptTimestamps = (item) => item.read_timestamps,
@@ -83,6 +94,20 @@
   const personaStore = usePersonaStore();
   const roomList = useRoomList();
 
+  function targetFor(item: TimelineItemView) {
+    return dialogTarget(item, { roomId, members, roomOf, membersFor });
+  }
+
+  // Redact rights for one dialog, taken from the room its message lives in:
+  // the child room a merged timeline places it in, the timeline-wide flags for
+  // every timeline that has no per-room resolver wired in.
+  function redactFor(target: { roomId: string; blocked: boolean }) {
+    if (redactPermissionsFor === undefined || target.blocked) {
+      return { canRedactOwn: canRedactOwn, canRedactOthers: canRedactOthers };
+    }
+    return redactPermissionsFor(target.roomId);
+  }
+
   function live(entry: OpenMessageDialog): TimelineItemView {
     return (entry.item.event_id && events.get(entry.item.event_id)) || entry.item;
   }
@@ -99,16 +124,18 @@
   }
 
   function report(item: TimelineItemView, reason: string | null): void {
-    if (!item.event_id) return;
+    const target = targetFor(item);
+    if (!item.event_id || target.blocked) return;
     void core.rpc.messages
-      .report({ room_id: roomId, event_id: item.event_id, reason })
+      .report({ room_id: target.roomId, event_id: item.event_id, reason })
       .catch(failed('report'));
   }
 
   function forward(item: TimelineItemView, toRoomIds: string[], includeMetadata: boolean): void {
-    if (!item.event_id) return;
+    const target = targetFor(item);
+    if (!item.event_id || target.blocked) return;
     void forwardToRooms(core.rpc, personaStore, roomList, {
-      roomId,
+      roomId: target.roomId,
       eventId: item.event_id,
       toRoomIds,
       includeMetadata,
@@ -116,9 +143,10 @@
   }
 
   function reproxy(item: TimelineItemView, persona: PersonaView | null): void {
-    if (!item.event_id) return;
+    const target = targetFor(item);
+    if (!item.event_id || target.blocked) return;
     void reproxyEvent(core.rpc, {
-      roomId,
+      roomId: target.roomId,
       item,
       persona: $state.snapshot(persona),
       personaFallback: preferences.personaFallback,
@@ -141,6 +169,8 @@
 
 {#each dialogs.stack as entry (entry.key)}
   {@const item = live(entry)}
+  {@const target = targetFor(item)}
+  {@const redact = redactFor(target)}
   {@const setOpen = (open: boolean) => {
     if (!open) dialogs.close(entry.key);
   }}
@@ -160,7 +190,7 @@
       {onMatrixLink}
       onReply={onReply ? (version) => replyToVersion(item, version) : undefined}
       onThread={onOpenThread ? (version) => onOpenThread(version.event_id) : undefined}
-      onDelete={onDelete && canRedact(item, canRedactOwn, canRedactOthers)
+      onDelete={onDelete && canRedact(item, redact.canRedactOwn, redact.canRedactOthers)
         ? (version) => dialogs.open(item, { kind: 'delete', target: version.event_id })
         : undefined}
     />
@@ -170,7 +200,7 @@
       onReport={(reason) => report(item, reason)}
     />
   {:else if entry.kind === 'meowlnir-ban'}
-    {@const management = meowlnirFor(roomId, currentUserId)}
+    {@const management = meowlnirFor(target.roomId, currentUserId)}
     {#if management && item.sender}
       <!-- eslint-disable no-restricted-properties -- bans the account -->
       <MeowlnirBanDialog
@@ -196,10 +226,10 @@
       current={item.per_message_profile}
       onChoose={(persona) => reproxy(item, persona)}
     />
-  {:else if entry.kind === 'react'}
+  {:else if entry.kind === 'react' && !target.blocked}
     <ReactionSheet
       bind:open={() => true, setOpen}
-      {roomId}
+      roomId={target.roomId}
       anchor={entry.anchor}
       onPick={(key, sourcePack) => {
         onToggleReaction?.(item.event_id ?? '', key, sourcePack);
@@ -217,17 +247,17 @@
       preview={preview(item)}
       onConfirm={(reason) => onDelete?.(entry.target, reason)}
     />
-  {:else if entry.kind === 'reactions'}
+  {:else if entry.kind === 'reactions' && !target.blocked}
     <ReactionsDialog
       bind:open={() => true, setOpen}
       active={entry.active}
       reactions={item.reactions}
       eventId={item.event_id}
-      {roomId}
-      {members}
+      roomId={target.roomId}
+      members={target.members}
       {currentUserId}
-      {canRedactOwn}
-      {canRedactOthers}
+      canRedactOwn={redact.canRedactOwn}
+      canRedactOthers={redact.canRedactOthers}
       {onReply}
       onMemberProfile={onSenderProfile}
     />
@@ -236,7 +266,7 @@
       bind:open={() => true, setOpen}
       readers={readers(item).filter((readerId) => readerId !== currentUserId)}
       timestamps={receiptTimestamps(item)}
-      {members}
+      members={target.members}
       onMemberProfile={onSenderProfile}
     />
   {/if}

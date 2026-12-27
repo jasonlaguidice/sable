@@ -5,6 +5,7 @@
   import PlayIcon from 'phosphor-svelte/lib/PlayIcon';
 
   import { useCoreClient } from '#lib/core/context.js';
+  import { mergedAttachmentsPager } from '#lib/features/merge/merge-attachments-source.js';
   import { i18n } from '#lib/i18n.js';
   import MediaImage from '#lib/ui/MediaImage.svelte';
   import { formatDate } from '#lib/ui/date-time.js';
@@ -37,7 +38,8 @@
 
   const STILL_MIMES = new Set(['image/gif', 'image/webp', 'image/apng', 'image/avif']);
 
-  const pager = new RoomAttachmentsPager(useCoreClient(), 'media');
+  const core = useCoreClient();
+  const pager = mergedAttachmentsPager(core, 'media') ?? new RoomAttachmentsPager(core, 'media');
 
   let viewerItems = $derived(pager.items.map((item) => mediaItem(item)));
 

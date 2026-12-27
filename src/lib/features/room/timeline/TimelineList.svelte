@@ -16,6 +16,7 @@
   import { dismissKeyboardOnScroll, keepKeyboardOnTap } from '#lib/platform/keyboard.js';
   import { windowActivity } from '#lib/platform/window-activity.js';
   import { childCumulativeReadBy } from '#lib/features/merge/merge-read-receipts.js';
+  import { mergedRedactPermissions } from '#lib/features/merge/merge-redact-permissions.svelte.js';
   import type { TimelineSnapshot } from '#lib/rooms/timeline.svelte.js';
   import { preferences } from '#lib/settings/preferences.svelte.js';
   import { AppLayout } from '#lib/ui/app-layout.svelte.js';
@@ -267,6 +268,11 @@
   function resolveItemEncrypted(itemRoomId: string | undefined): boolean | null {
     return encryptedFor && itemRoomId !== undefined ? encryptedFor(itemRoomId) : encrypted;
   }
+  // A merged timeline interleaves child rooms that each grant their own redact
+  // rights; rows, dialogs and the batch bar read them through this resolver. A
+  // real single-room timeline has no child rooms, so the timeline-wide
+  // `canRedactOwn`/`canRedactOthers` props still answer everywhere.
+  const redactPermissions = untrack(() => itemRoomIds) ? mergedRedactPermissions() : undefined;
   const rowModel = new TimelineRows({
     timeline: () => timeline,
     readOnly: () => readOnly,
@@ -1301,6 +1307,10 @@
 {#snippet timelineItem(item: TimelineItemView, collapsed = false, unreadCount = 0)}
   {@const edited = editEventId !== null && item.event_id === editEventId}
   {@const effectiveRoomId = resolveItemRoomId(item)}
+  {@const redact =
+    redactPermissions && effectiveRoomId !== undefined
+      ? redactPermissions(effectiveRoomId)
+      : undefined}
   {@const sourceBadge = itemRoomIds ? (sourceBadges?.get(effectiveRoomId ?? '') ?? null) : null}
   <TimelineItem
     {item}
@@ -1316,8 +1326,8 @@
     editor={edited ? inlineEditor : undefined}
     {...callbacks}
     {currentUserId}
-    {canRedactOwn}
-    {canRedactOthers}
+    canRedactOwn={redact?.canRedactOwn ?? canRedactOwn}
+    canRedactOthers={redact?.canRedactOthers ?? canRedactOthers}
     {canPin}
     encrypted={resolveItemEncrypted(effectiveRoomId)}
     members={resolveItemMembers(effectiveRoomId)}
@@ -1353,6 +1363,9 @@
   {events}
   {roomId}
   {members}
+  roomOf={resolveItemRoomId}
+  {membersFor}
+  redactPermissionsFor={redactPermissions}
   {currentUserId}
   readers={itemReaders}
   {canRedactOwn}
@@ -1399,6 +1412,7 @@
       {threadRootId}
       {members}
       membersFor={resolveItemMembers}
+      redactPermissionsFor={redactPermissions}
       {selectableCount}
       canEdit={callbacks.onEdit !== undefined}
       canDelete={callbacks.onDelete !== undefined}

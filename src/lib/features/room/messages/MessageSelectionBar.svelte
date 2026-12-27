@@ -69,6 +69,9 @@
     canDelete: boolean;
     canRedactOwn: boolean;
     canRedactOthers: boolean;
+    // Redact rights for the room one selected message lives in. Without it
+    // the two flat flags answer, as everywhere before merged timelines.
+    redactPermissionsFor?: (roomId: string) => { canRedactOwn: boolean; canRedactOthers: boolean };
     onExit?: () => void;
   }
 
@@ -85,6 +88,7 @@
     canDelete,
     canRedactOwn,
     canRedactOthers,
+    redactPermissionsFor,
     onExit,
   }: Props = $props();
 
@@ -122,6 +126,7 @@
       canDelete,
       canRedactOwn,
       canRedactOthers,
+      redactPermissionsFor,
       bookmarks,
     })
   );

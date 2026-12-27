@@ -1,12 +1,15 @@
 <script lang="ts">
-  import { onMount, untrack } from 'svelte';
+  import { onDestroy, onMount, untrack } from 'svelte';
   import { MediaQuery } from 'svelte/reactivity';
   import { resolve } from '$app/paths';
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
   import BackIcon from 'phosphor-svelte/lib/CaretLeftIcon';
   import InfoIcon from 'phosphor-svelte/lib/InfoIcon';
+  import ImagesIcon from 'phosphor-svelte/lib/ImagesIcon';
   import MagnifyingGlassIcon from 'phosphor-svelte/lib/MagnifyingGlassIcon';
+  import PushPinIcon from 'phosphor-svelte/lib/PushPinIcon';
+  import YarnIcon from 'phosphor-svelte/lib/YarnIcon';
 
   import type {
     MembershipView,
@@ -30,6 +33,7 @@
     parseMergeThreadTarget,
     type MergeThreadTarget,
   } from '#lib/features/merge/merge-thread-link.js';
+  import { MergeThreadUnread } from '#lib/features/merge/merge-thread-unread.svelte.js';
 
   import { combineMergeMembers } from '#lib/rooms/merge-member-list.js';
   import { MergeMemberLoader } from '#lib/rooms/merge-members.svelte.js';
@@ -58,7 +62,11 @@
   import MentionProfile from './members/MentionProfile.svelte';
   import MergeHeaderMenu from './MergeHeaderMenu.svelte';
   import MergeInfoDialog from './MergeInfoDialog.svelte';
+  import MergedAttachmentsPanel from './MergedAttachmentsPanel.svelte';
+  import MergedPinsPanel from './MergedPinsPanel.svelte';
   import MergedThreadPanel from './MergedThreadPanel.svelte';
+  import MergedThreadsPanel from './MergedThreadsPanel.svelte';
+  import { notifiedRelation } from './messages/notified-relation.js';
   import type { ReplyVersion } from './messages/reply-preview.js';
   import MergeTargetPicker from '#lib/features/composer/MergeTargetPicker.svelte';
   import { PinnedEvents, providePinnedEvents } from './timeline/pinned-events.svelte.js';
@@ -121,9 +129,24 @@
   // state rather than a URL param.
   let focusEventId = $state<string | null>(null);
 
+  // The attachment jump still paging back to reach its event. Each step is a
+  // new object, so a step that is no longer the current one stops.
+  let seek = $state.raw<{ eventId: string } | null>(null);
+  let attachmentsOpen = $state(false);
+  let pinsOpen = $state(false);
+  let threadsOpen = $state(false);
+
+  // A jump asks for its own lookup under this run number. A jump that a
+  // newer jump or a merge change supersedes stops before it focuses anything.
+  let jumpRun = 0;
+
   $effect(() => {
     void mergeId;
     focusEventId = null;
+    seek = null;
+    attachmentsOpen = false;
+    pinsOpen = false;
+    threadsOpen = false;
   });
 
   function mentionUser(userId: string, name: string): void {
@@ -131,8 +154,66 @@
   }
 
   function jumpToEvent(eventId: string): void {
+    seek = null;
     focusEventId = eventId;
   }
+
+  // An attachment can be older than the loaded feed, which the timeline list
+  // cannot focus until history reaches it. An attachment posted in a thread is
+  // never in that feed, so a jump that knows the child room that listed the
+  // event reads the event's own source there first: a thread reply opens in
+  // that room's thread panel with the reply as focus instead of paging the
+  // feed, and anything else keeps the paging jump. A lookup superseded by a
+  // newer jump or a merge change stops instead.
+  async function jumpToAttachment(eventId: string, childRoomId: string | undefined): Promise<void> {
+    const run = ++jumpRun;
+    const mergeAtJump = mergeId;
+    if (childRoomId !== undefined) {
+      let threadRoot: string | null = null;
+      try {
+        const { source } = await core.rpc.timeline.eventSource({
+          room_id: childRoomId,
+          event_id: eventId,
+          include_original: false,
+        });
+        const relation = notifiedRelation(source);
+        if (relation?.thread) threadRoot = relation.eventId;
+      } catch (error) {
+        console.debug('[sable merged room] attachment jump source lookup failed', error);
+      }
+      if (run !== jumpRun || mergeAtJump !== mergeId) return;
+      if (threadRoot !== null) {
+        thread = { roomId: childRoomId, rootEventId: threadRoot };
+        threadEventId = eventId;
+        return;
+      }
+    }
+    // The list focuses a new target by itself; a repeated one needs asking.
+    if (focusEventId === eventId) timelineList?.jumpToEvent(eventId);
+    jumpToEvent(eventId);
+    seek = { eventId };
+  }
+
+  // A page that reveals nothing ends the search, which covers a failed request.
+  async function pageBackFor(step: { eventId: string }): Promise<void> {
+    const loaded = timeline.items.length;
+    await timeline.paginateBackward(25);
+    if (seek !== step) return;
+    seek = timeline.items.length > loaded ? { eventId: step.eventId } : null;
+  }
+
+  $effect(() => {
+    const step = seek;
+    if (step === null) return;
+    // Another history request is in flight; its completion re-runs this.
+    if (timeline.backwardPagination === 'loading') return;
+    const found = timeline.items.some((item) => item.event_id === step.eventId);
+    if (found || timeline.backwardPagination === 'end') {
+      seek = null;
+      return;
+    }
+    untrack(() => void pageBackFor(step));
+  });
 
   // Mirrors RoomView.svelte's handleMatrixLink for room/event links, whose
   // target room is already embedded in the link and needs no per-item
@@ -201,6 +282,30 @@
     };
   });
 
+  // Each child's unread threads come from its own ThreadRoots, kept running
+  // while that child is in the merge, so the threads button shows one count
+  // for the conversation. Keyed on the joined id string like the timeline
+  // above, so a merge document that changes nothing about the child set
+  // restarts no trackers.
+  const threadUnread = new MergeThreadUnread(core);
+  let threadsUnread = $derived(threadUnread.count);
+
+  $effect(() => {
+    const key = childRoomIdsKey;
+    const childRoomIds = key === '' ? [] : key.split(',');
+    untrack(() => threadUnread.sync(childRoomIds));
+  });
+
+  onDestroy(() => {
+    threadUnread.stop();
+  });
+
+  // The threads list lists every child's threads with that child's display
+  // name, resolved the way the room sections name their rooms.
+  let threadsChildren = $derived(
+    childRoomIds.map((roomId) => ({ roomId, name: roomList.labelFor(roomId) }))
+  );
+
   // A thread is addressed by its root event plus the child room that hosts
   // it; the panel reads its state from that child, so the pair is enough to
   // open one.
@@ -213,6 +318,45 @@
   let desktop = $derived(sidePanels.current);
   let threadInPanel = $derived(desktop && preferences.threadPresentation === 'panel');
 
+  function toggleAttachments(): void {
+    if (!attachmentsOpen && thread !== null) closeThread();
+    attachmentsOpen = !attachmentsOpen;
+    if (attachmentsOpen) {
+      pinsOpen = false;
+      threadsOpen = false;
+    }
+  }
+
+  function togglePins(): void {
+    if (!pinsOpen && thread !== null) closeThread();
+    pinsOpen = !pinsOpen;
+    if (pinsOpen) {
+      attachmentsOpen = false;
+      threadsOpen = false;
+    }
+  }
+
+  // Opening the threads list replaces the attachments and pins panels. It
+  // leaves an open thread alone: the list feeds the thread view, which
+  // replaces the list when opened from it.
+  function toggleThreads(): void {
+    threadsOpen = !threadsOpen;
+    if (threadsOpen) {
+      attachmentsOpen = false;
+      pinsOpen = false;
+    }
+  }
+
+  // The thread and the attachments, pins and threads panels share the side of
+  // the page.
+  $effect(() => {
+    if (thread !== null) {
+      attachmentsOpen = false;
+      pinsOpen = false;
+      threadsOpen = false;
+    }
+  });
+
   // Opens the thread of rootEventId in the child room that carries the root.
   // A root the merged feed does not carry opens nothing: there is no
   // fallback to the primary child or the send target.
@@ -221,6 +365,14 @@
     if (roomId === null) return;
     thread = { roomId, rootEventId };
     threadEventId = targetEventId;
+  }
+
+  // Opens the thread the threads list clicked: the list carries the child
+  // room and root together, so this works for roots older than the loaded
+  // feed, which the feed-lookup above would miss.
+  function openChildThread(roomId: string, rootEventId: string): void {
+    thread = { roomId, rootEventId };
+    threadEventId = null;
   }
 
   // ?thread=<root>&threadRoom=<child> addresses a thread from outside the
@@ -774,6 +926,38 @@
           <MagnifyingGlassIcon />
         </IconButton>
         <IconButton
+          class="attachments-button"
+          variant="ghost"
+          size="small"
+          label={i18n.t('timeline.attachmentsTitle')}
+          aria-pressed={attachmentsOpen}
+          onclick={toggleAttachments}
+        >
+          <ImagesIcon weight={attachmentsOpen ? 'fill' : 'regular'} />
+        </IconButton>
+        <IconButton
+          class="pins-button"
+          variant="ghost"
+          size="small"
+          label={i18n.t('room.pinsTitle')}
+          aria-pressed={pinsOpen}
+          onclick={togglePins}
+        >
+          <PushPinIcon weight={pinsOpen ? 'fill' : 'regular'} />
+        </IconButton>
+        <IconButton
+          class="threads-button"
+          variant="ghost"
+          size="small"
+          label={threadsUnread > 0
+            ? i18n.t('timeline.threadsUnread', { count: threadsUnread })
+            : i18n.t('timeline.threadsTitle')}
+          aria-pressed={threadsOpen}
+          onclick={toggleThreads}
+        >
+          <YarnIcon weight={threadsOpen ? 'fill' : 'regular'} />
+        </IconButton>
+        <IconButton
           class="merge-info-button"
           variant="ghost"
           size="small"
@@ -888,6 +1072,38 @@
         }}
       />
     {/key}
+  {/if}
+
+  {#if attachmentsOpen && merge}
+    <MergedAttachmentsPanel
+      primaryRoomId={merge.primary}
+      {childRoomIds}
+      {members}
+      modal={!desktop}
+      onJump={jumpToAttachment}
+      onMatrixLink={handleMatrixLink}
+      onClose={() => (attachmentsOpen = false)}
+    />
+  {/if}
+
+  {#if pinsOpen && merge}
+    <MergedPinsPanel
+      {childRoomIds}
+      membersFor={memberLoader.membersFor}
+      modal={!desktop}
+      onJump={jumpToAttachment}
+      onClose={() => (pinsOpen = false)}
+    />
+  {/if}
+
+  {#if threadsOpen && merge}
+    <MergedThreadsPanel
+      children={threadsChildren}
+      membersFor={memberLoader.membersFor}
+      onOpenThread={openChildThread}
+      modal={!desktop}
+      onClose={() => (threadsOpen = false)}
+    />
   {/if}
 </main>
 
